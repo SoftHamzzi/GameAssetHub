@@ -8,11 +8,27 @@
 
 ![솔리드와 사각 와이어프레임, 애셋 폴더를 함께 보여 주는 스튜디오](docs/screenshots/wireframe-studio.png)
 
-| 애셋 폴더와 지오메트리 | 최근 파일과 리뷰 첨부 |
+## 화면 미리보기
+
+| 3D 모델과 와이어프레임 | 애셋 폴더와 `.blend` 미리보기 |
 | --- | --- |
-| ![Blender 파일, 렌더 이미지와 지오메트리 정보](docs/screenshots/asset-hierarchy.png) | ![소속 애셋 배지가 있는 최근 파일과 리뷰 첨부](docs/screenshots/recent-and-review.png) |
+| ![사각 모서리와 지오메트리 정보를 표시한 3D 랜턴](docs/screenshots/wireframe-studio.png) | ![Blender 썸네일, 콘셉트 아트, 모델 정보를 보여 주는 캐릭터 폴더](docs/screenshots/asset-hierarchy.png) |
+| **애니메이션과 뼈대 재생** | **오디오 파형 데크** |
+| ![뼈대를 겹쳐 표시한 기사와 클립 선택, 재생 위치 조절](docs/screenshots/animation-skeleton.png) | ![검 휘두르는 소리의 파형, 재생과 반복 조절](docs/screenshots/audio-deck.png) |
+| **이미지 스케치와 영역 따기** | **A/B 이미지 비교** |
+| ![화살표, 타원, 텍스트로 검수 의견을 표시한 콘셉트 아트](docs/screenshots/image-sketch-editor.png) | ![슬라이더로 겹쳐 비교하는 캐릭터 콘셉트 두 버전](docs/screenshots/image-compare.png) |
+| **리뷰 패널** | **한 번에 AI 전달 및 MCP 연결** |
+| ![수정요청 상태, 메모, 3D 스케치와 레퍼런스 첨부](docs/screenshots/review-inspector.png) | ![연결된 AI 대상, 전달 대기 리뷰, MCP 설정 탭](docs/screenshots/ai-delivery-mcp.png) |
 
 ## 빠른 시작
+
+### 방법 1 (추천): AI 에이전트에게 그대로 붙여넣기
+
+```text
+https://github.com/SoftHamzzi/GameAssetHub.git 저장소를 클론해서 현재 프로젝트의 아트·오디오 폴더에 맞게 hub_config.json을 만들고, 내 AI 클라이언트에 game-asset-hub MCP 서버를 등록한 뒤 로컬 에셋 허브 서버를 실행해 줘.
+```
+
+### 방법 2: 터미널에서 직접 실행하기
 
 소스를 내려받고 해당 폴더에서 터미널을 엽니다. Python 3.11 이상에서 다음 명령을 실행하세요.
 
@@ -107,5 +123,7 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 소스 폴더에서 `python -B test_asset_hub.py`를 실행합니다. Node.js가 설치되어 있으면 브라우저 모듈의 문법 검사도 실행됩니다. Python Playwright, Microsoft Edge, 인터넷 연결이 있으면 `ASSETHUB_BROWSER_TESTS=1`로 GLB/glTF 재생과 이미지 스케치의 영역 따기도 검사합니다.
 
 스튜디오 화면은 [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager)를 참고했습니다. 3D 뷰어는 [Three.js](https://threejs.org/)를 사용하고, Blender 썸네일은 [Blender의 `.blend` 헤더와 블록 형식](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py)을 읽습니다. 스크린샷에는 절차적으로 만든 예제 애셋을 사용했습니다.
+
+[GameDevHub](https://github.com/SoftHamzzi/GameDevHub)는 이 스튜디오를 게임 제작 워크플로와 ProjectMap 대시보드에 연결합니다.
 
 [MIT 라이선스](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)

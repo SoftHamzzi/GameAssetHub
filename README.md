@@ -8,13 +8,29 @@ A local game-asset browser and review studio. Point it at an ordinary folder to 
 
 ![Split studio with a solid quad wireframe and asset folders](docs/screenshots/wireframe-studio.png)
 
-| Asset hierarchy and geometry | Recent files and review attachments |
+## Visual Tour
+
+The current UI is in Korean. The labels in this guide match the screen.
+
+| 3D models and wireframe | Asset hierarchy and `.blend` previews |
 | --- | --- |
-| ![Blender files, renders, and geometry inspector](docs/screenshots/asset-hierarchy.png) | ![Recent files with parent badges and review attachments](docs/screenshots/recent-and-review.png) |
+| ![Solid lantern with quad-style edges and geometry details](docs/screenshots/wireframe-studio.png) | ![Character library with a Blender thumbnail, concept art, and model details](docs/screenshots/asset-hierarchy.png) |
+| **Animation and skeleton playback** | **Audio waveform deck** |
+| ![Animated knight with bone overlay, clip picker, and timeline](docs/screenshots/animation-skeleton.png) | ![Sword sound in the waveform deck with playback and loop controls](docs/screenshots/audio-deck.png) |
+| **Image sketch and crop studio** | **A/B image compare** |
+| ![Concept art marked up with an arrow, ellipse, and text](docs/screenshots/image-sketch-editor.png) | ![Two versions of the character concept aligned on an overlay slider](docs/screenshots/image-compare.png) |
+| **Review inspector** | **One-click AI delivery and MCP** |
+| ![Changes-requested review with a note, 3D sketch, and reference](docs/screenshots/review-inspector.png) | ![Live AI target, queued reviews, and MCP setup tabs](docs/screenshots/ai-delivery-mcp.png) |
 
-The current UI is in Korean. The labels below match the screen.
+## Quick Start
 
-## Quickstart
+### Option 1 (Recommended): Ask your AI agent
+
+```text
+Clone https://github.com/SoftHamzzi/GameAssetHub.git, create hub_config.json for this project's art and audio folders, register its game-asset-hub MCP server for my AI client, and start the local asset hub server.
+```
+
+### Option 2: Run it from the terminal
 
 Download or clone the source, then open a terminal in its folder. With Python 3.11+:
 
@@ -109,5 +125,7 @@ The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `upda
 Run `python -B test_asset_hub.py` from the source folder. Install Node.js to include the browser-module syntax checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also test GLB/glTF playback and the image sketch-to-crop flow.
 
 The studio layout was inspired by [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager). The 3D viewer uses [Three.js](https://threejs.org/), and the embedded thumbnail reader follows [Blender’s `.blend` file header and block format](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py). The screenshots use procedural demo assets.
+
+[GameDevHub](https://github.com/SoftHamzzi/GameDevHub) integrates this studio with a game-development workflow and the ProjectMap dashboard.
 
 [MIT License](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)
