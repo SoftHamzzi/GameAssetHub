@@ -69,7 +69,7 @@ function orientation(T, viewport, bind) {
   };
 }
 
-export function mountViewerControls(host, viewer, file, asset, {overlay, expand, notify, bind, clips, T}) {
+export function mountViewerControls(host, viewer, file, asset, {overlay, expand, notify, bind, clips, T, canToggleSkeleton}) {
   const overlayActions = element('div', '', 'overlay-buttons');
   const grow = button('⛶'); grow.title = '크게 보기 (F)'; grow.setAttribute('aria-label', '크게 보기');
   bind(grow, 'large', {expand: () => expand(grow)}); grow.dataset.expandModel = '';
@@ -96,6 +96,15 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
   xRay.setAttribute('aria-pressed', 'false'); xRay.title = '가려진 모서리도 표시';
   wire.parentElement.classList.add('wireframe-controls'); wire.append(xRay);
   view.setAttribute('role', 'group'); view.setAttribute('aria-label', '3D 표시 모드');
+  if (canToggleSkeleton) {
+    const skeleton = button('뼈대', () => {
+      const on = skeleton.getAttribute('aria-pressed') !== 'true';
+      skeleton.setAttribute('aria-pressed', String(on)); viewer.setSkeleton(on);
+    });
+    skeleton.setAttribute('aria-pressed', 'false');
+    skeleton.title = '메시에 가려진 뼈대도 표시';
+    view.append(skeleton);
+  }
   segmented(host, 'ENVIRONMENT', ['None', 'Day', 'Sunset', 'Night'].map(name => [name, name.toLowerCase()]), 'none', viewer.setSky);
   const grid = segmented(host, 'GRID', [['Off', 'off'], ['On', 'on']], 'on', value => {
     hud.hidden = value === 'off'; viewer.setOverlay('grid', value === 'on');

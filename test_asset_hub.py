@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from catalog import Catalog, Paths, read_json  # noqa: E402
 from server import MAX_IMAGE, MAX_TEXT, create_server, valid_png  # noqa: E402
-from thumbnails import MAX_THUMB, extract_blend_preview, thumb_key  # noqa: E402
+from thumbnails import MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
 ART = 'Project/SourceArt'
 AUDIO = 'Project/SourceAudio'
@@ -1270,6 +1270,96 @@ class StaticIntegrity(HTTPFixture):
             result = subprocess.run([sys.executable, '-X', f'pycache_prefix={cache}', '-m', 'py_compile',
                                      *map(str, HERE.glob('*.py'))], capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+
+@unittest.skipUnless(os.environ.get('ASSETHUB_BROWSER_TESTS') == '1',
+                     'Set ASSETHUB_BROWSER_TESTS=1 with Playwright, Edge, and internet access')
+class PreviewBrowser(HTTPFixture):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        super().setUpClass()
+        playwright = sync_playwright().start()
+        cls.addClassCleanup(playwright.stop)
+        cls.browser = playwright.chromium.launch(channel='msedge', args=['--enable-unsafe-swiftshader'])
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.page = self.browser.new_page(viewport={'width': 1440, 'height': 900}, ignore_https_errors=True)
+        self.addCleanup(self.page.close)
+        self.errors = []
+        self.page.on('pageerror', lambda error: self.errors.append(str(error)))
+        self.page.on('console', lambda message: self.errors.append(message.text) if message.type == 'error' else None)
+
+    def open_preview(self, path):
+        query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
+
+    def test_image_sketch_opens_full_image_then_crops_in_draw_mode(self):
+        path = f'{ALPHA}/Renders/Preview.png'
+        fixture(self.root, path, preview_png(120, 80, bytes((44, 108, 96, 255)) * 120 * 80))
+        self.open_preview(path)
+        self.page.get_by_role('button', name='✎ 스케치', exact=True).click()
+        self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '120 × 80 px'")
+        crop = self.page.get_by_role('button', name='✂ 영역 따기', exact=True)
+        draw = self.page.locator('#studio-draw')
+        self.assertEqual(draw.get_attribute('aria-pressed'), 'true')
+        crop.click()
+        box = self.page.locator('#studio-base').bounding_box()
+        x, y, w, h = (box[key] for key in ('x', 'y', 'width', 'height'))
+        mouse = self.page.mouse
+        mouse.move(x + w / 4, y + h / 4)
+        mouse.down()
+        mouse.move(x + w * .75, y + h * .75, steps=4)
+        mouse.up()
+        self.page.get_by_role('heading', name='Preview.png · 영역 스케치').wait_for()
+        self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent.includes('px')")
+        width, height = map(int, re.findall(r'\d+', self.page.locator('#studio-resolution').inner_text()))
+        self.assertTrue(59 <= width <= 62 and 39 <= height <= 42, (width, height))
+        self.assertEqual(draw.get_attribute('aria-pressed'), 'true')
+        self.page.locator('#studio-viewport').click()
+        self.assertTrue(self.page.locator('#studio-undo').is_enabled())
+        self.assertEqual(self.errors, [])
+
+    def test_meshless_transform_animation_autoplays_and_scrubs(self):
+        # A meshless scene with two keyed transforms and one static bridge.
+        payload = struct.pack('<14f', 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, .7, 1.2, 0)
+        model = {
+            'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}],
+            'nodes': [{'name': 'Anchor', 'children': [1]}, {'name': 'Bridge', 'children': [2], 'translation': [0, .25, 0]},
+                      {'name': 'Tip'}],
+            'buffers': [{'byteLength': len(payload)}],
+            'bufferViews': [{'buffer': 0, 'byteOffset': offset, 'byteLength': length}
+                            for offset, length in ((0, 8), (8, 24), (32, 24))],
+            'accessors': [{'componentType': 5126, 'count': 2, 'bufferView': i, 'type': kind}
+                          for i, kind in enumerate(('SCALAR', 'VEC3', 'VEC3'))],
+            'animations': [{'name': 'Reach', 'samplers': [{'input': 0, 'output': 1}, {'input': 0, 'output': 2}],
+                            'channels': [{'sampler': sampler, 'target': {'node': node, 'path': 'translation'}}
+                                         for sampler, node in ((0, 0), (1, 2))]}],
+        }
+        doc = json.dumps(model).encode()
+        doc += b' ' * (-len(doc) % 4)
+        glb = struct.pack('<4sIII4s', b'glTF', 2, 28 + len(doc) + len(payload), len(doc), b'JSON')
+        glb += doc + struct.pack('<I4s', len(payload), b'BIN\0') + payload
+        model['buffers'][0]['uri'] = 'data:application/octet-stream;base64,' + b64encode(payload).decode()
+        for suffix, contents in (('glb', glb), ('gltf', model)):
+            with self.subTest(format=suffix):
+                path = f'{BETA}/Reach.{suffix}'
+                fixture(self.root, path, contents)
+                self.open_preview(path)
+                self.page.get_by_text('Skeleton · Bones 3 · Clips 1', exact=True).wait_for()
+                self.page.wait_for_function("() => Number(document.querySelector('[aria-label=\"클립 탐색\"]').value) > .15")
+                play = self.page.get_by_role('button', name='클립 재생 / 정지')
+                self.assertEqual(play.get_attribute('aria-pressed'), 'true')
+                play.click()
+                scrub = self.page.get_by_role('slider', name='클립 탐색')
+                canvas = self.page.locator('#stage-surface canvas')
+                scrub.press('Home')
+                first = canvas.screenshot()
+                scrub.press('End')
+                self.assertNotEqual(first, canvas.screenshot())
+                self.assertEqual(self.errors, [])
 
 
 class ProjectAndCLI(unittest.TestCase):

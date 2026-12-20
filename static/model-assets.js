@@ -1,3 +1,5 @@
+import {prepareFbx} from './fbx-animation.js';
+
 const pin = 'https://esm.sh/three@0.170.0';
 export const three = () => import(`${pin}?target=es2022`);
 export const moduleAt = path => import(`${pin}/examples/jsm/${path}.js?target=es2022`);
@@ -168,35 +170,62 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
     manager.onLoad = releaseBlobs;
     signal.addEventListener('abort', releaseBlobs, {once: true});
     // Resolve the loader's basename requests against .fbm per file, then the FBX directory.
-    manager.setURLModifier(candidate => {
+    function fbxTexture(candidate) {
       if (localBlob(candidate)) { blobs.add(candidate); return candidate; }
       if (/^data:/i.test(candidate)) return candidate;
       const safe = localURL(candidate, folder);
-      if (!safe) return reject(candidate, '텍스처');
-      if (safe.startsWith(folder)) {
-        const name = filename(safe);
-        if (files.has(companion + name)) return new URL(encodeURIComponent(name), companionURL).href;
-      }
-      return safe;
+      if (!safe) { resourceNotice(candidate, '텍스처', true); return null; }
+      const name = filename(safe);
+      if (safe.startsWith(folder) && files.has(companion + name)) return new URL(encodeURIComponent(name), companionURL).href;
+      if (files.has(decodeURIComponent(new URL(safe).pathname.slice(denied.length)))) return safe;
+      if (name === 'undefined') tell('FBX 텍스처에 연결된 이미지가 없음 · 해당 텍스처 없이 표시');
+      else resourceNotice(safe, '텍스처');
+      return null;
+    }
+    // The native loader still needs a URL for a texture with no image.
+    const emptyImage = 'data:,';
+    const onError = manager.onError;
+    manager.onError = candidate => { if (candidate !== emptyImage) onError(candidate); };
+    manager.setURLModifier(candidate => fbxTexture(candidate) ?? emptyImage);
+    const tga = new TGALoader(manager);
+    manager.addHandler(/\.tga$/i, {
+      path: '', setPath(value) { this.path = value; },
+      load(value) {
+        const resolved = fbxTexture(this.path ? new URL(String(value), this.path).href : value);
+        return resolved ? tga.load(resolved) : new T.Texture();
+      },
     });
-    manager.addHandler(/\.tga$/i, new TGALoader(manager));
     for (const ext of ['tif', 'tiff', 'exr', 'dds', 'hdr', 'ktx2']) manager.addHandler(new RegExp(`\\.${ext}$`, 'i'), {
       setPath() {}, load(value) {
         tell(`${filename(value || ext)} · FBX 텍스처 .${ext} 미지원 · 텍스처 없이 표시. PNG/JPEG 포함 GLB로 다시 내보내세요.`);
         return new T.Texture();
       },
     });
-    let object;
-    try { object = fbxLoader.parse(bytes, folder); }
+    const decoder = new TextDecoder();
+    const text = decoder.decode(new Uint8Array(bytes, 0, Math.min(22, bytes.byteLength))).startsWith('Kaydara FBX Binary')
+      ? null : decoder.decode(bytes);
+    let root, upAxis, upSign;
+    try {
+      const prepared = prepareFbx(bytes, text);
+      ({upAxis, upSign} = prepared);
+      root = fbxLoader.parse(prepared.buffer, folder);
+    }
     catch (error) { releaseBlobs(); throw new Error(`${error.message} · 지원되는 FBX 또는 GLB로 다시 내보내세요.`); }
-    const prefix = new TextDecoder().decode(bytes.slice(0, 22));
-    if (!prefix.startsWith('Kaydara FBX Binary')) {
-      const shading = new Set([...new TextDecoder().decode(bytes).matchAll(/^\s*ShadingModel:\s*"([^"]+)"/gm)]
+    if (text !== null) {
+      const shading = new Set([...text.matchAll(/^\s*ShadingModel:\s*"([^"]+)"/gm)]
         .map(match => match[1]).filter(name => !/^(?:lambert|phong)$/i.test(name)));
       if (shading.size) tell(`FBX 셰이딩 미지원: ${[...shading].join(', ')} · 대체 재질로 표시됩니다. 정확한 미리보기가 필요하면 GLB로 다시 내보내세요.`);
     }
-    const cm = object.userData.unitScaleFactor;
-    return {object, root: object, clips: object.animations, metres: Number.isFinite(cm) && cm > 0 ? cm / 100 : null};
+    // FBXLoader can unwrap a single Group, leaving the global settings on its parent.
+    const cm = root.userData.unitScaleFactor ?? root.parent?.userData.unitScaleFactor;
+    let object = root;
+    if ([0, 1, 2].includes(upAxis) && Math.abs(upSign) === 1 && (upAxis !== 1 || upSign < 0)) {
+      object = new T.Group();
+      object.quaternion.setFromUnitVectors(new T.Vector3().setComponent(upAxis, upSign), new T.Vector3(0, 1, 0));
+      object.updateMatrixWorld();
+      object.add(root);
+    }
+    return {object, root, clips: root.animations, metres: Number.isFinite(cm) && cm > 0 ? cm / 100 : null};
   }
   const [{OBJLoader}, {MTLLoader}, source] = await Promise.all([
     moduleAt('loaders/OBJLoader'), moduleAt('loaders/MTLLoader'), fetchFile(url, true),
@@ -223,11 +252,17 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
   const object = loader.parse(source); return {object, root: object, clips: [], metres: null};
 }
 
-export function analyze(T, root) {
+export function analyze(T, root, clips = []) {
   root.updateWorldMatrix(true, true);
   const bounds = new T.Box3(), moved = new T.Box3();
   const point = new T.Vector3();
-  const materials = new Set(), bones = new Set(), original = new Map();
+  const materials = new Set(), joints = new Set(), original = new Map();
+  const nodes = [];
+  root.traverse(node => {
+    nodes.push(node);
+    if (node.isBone) joints.add(node);
+    if (node.skeleton) for (const bone of node.skeleton.bones) joints.add(bone);
+  });
   let meshes = 0, slots = 0, base = 0, rendered = 0, instances = 0, missingUV = 0;
   root.traverseVisible(node => {
     const geometry = node.geometry, position = geometry?.attributes.position;
@@ -251,7 +286,6 @@ export function analyze(T, root) {
       if (node.isInstancedMesh) instances += node.count;
       if (!geometry.attributes.uv) missingUV++;
       original.set(node, node.material);
-      if (node.skeleton) for (const bone of node.skeleton.bones) bones.add(bone);
       node.castShadow = node.receiveShadow = true;
     }
     if (node.isInstancedMesh) {
@@ -263,5 +297,47 @@ export function analyze(T, root) {
       bounds.union(moved.copy(geometry.boundingBox).applyMatrix4(node.matrixWorld));
     }
   });
-  return {bounds, materials, original, meshes, slots, base, rendered, instances, bones: bones.size, missingUV};
+  if (!meshes) {
+    const targets = new Set();
+    const plain = node => node.type === 'Object3D' || node.isGroup;
+    for (const clip of clips) for (const {name} of clip.tracks) {
+      const {nodeName, objectName, propertyName} = T.PropertyBinding.parseTrackName(name);
+      if (objectName || !['position', 'quaternion', 'scale', 'rotation'].includes(propertyName)) continue;
+      const node = T.PropertyBinding.findNode(root, nodeName);
+      if (node && plain(node)) targets.add(node);
+    }
+    for (const node of targets) joints.add(node);
+    // Join tracked transforms through unkeyed joints, without including scene wrappers or unrelated props.
+    for (const node of targets) {
+      const chain = [];
+      let parent = node.parent;
+      for (; parent && !joints.has(parent) && parent !== root && plain(parent); parent = parent.parent) chain.push(parent);
+      if (joints.has(parent)) for (const joint of chain) joints.add(joint);
+    }
+  }
+  const jointNodes = nodes.filter(node => joints.delete(node));
+  jointNodes.push(...joints);
+  const skeletonOnly = meshes === 0 && jointNodes.length > 0;
+  if (skeletonOnly) {
+    // Sample with the same binding/interpolation as playback, then restore the import pose.
+    const sample = clips.length ? new T.AnimationMixer(root) : null;
+    if (sample) {
+      sample.clipAction(clips[0]).play();
+      sample.update(0);
+      root.updateWorldMatrix(true, true);
+    }
+    bounds.makeEmpty();
+    for (const joint of jointNodes) bounds.expandByPoint(point.setFromMatrixPosition(joint.matrixWorld));
+    if (sample) {
+      sample.stopAllAction();
+      root.updateWorldMatrix(true, true);
+    }
+    bounds.getSize(point);
+    const minimum = Math.max(1e-6, Math.max(point.x, point.y, point.z) * 1e-4);
+    for (const axis of ['x', 'y', 'z']) {
+      const padding = Math.max(0, (minimum - point[axis]) / 2);
+      bounds.min[axis] -= padding; bounds.max[axis] += padding;
+    }
+  }
+  return {bounds, materials, original, meshes, slots, base, rendered, instances, bones: jointNodes.length, jointNodes, skeletonOnly, missingUV};
 }

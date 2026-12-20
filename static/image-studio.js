@@ -86,14 +86,13 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
     catch (error) { if (wanted()) status(error.message, true); }
   });
   const crop = imageCrop({
-    view, image: base, select: $('crop'), capture: $('capture'),
+    view, image: base, select: $('crop'),
     ready: () => Boolean(assetId && loaded && !saving && !gesture),
     layers: () => inspect.captureLayers(inspection, drawing ? paint : null),
-    receive(blob, cropped) {
+    receive(blob) {
       const file = current();
-      const name = cropped ? '영역 스케치' : '현재 화면 스케치';
       const attachment = file.attachment ?? {kind: 'image_markup', source: file.path};
-      open([{name: `${file.name} · ${name}`, blob, attachment}], null, assetId, true, true);
+      open([{name: `${file.name} · 영역 스케치`, blob, attachment}], null, assetId, true, true);
     },
     error: text => status(text, true),
   });
@@ -131,7 +130,7 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
     $('markup').hidden = !assetId;
     $('version').hidden = $('overwrite').hidden = attachmentOnly;
     $('compare').hidden = local;
-    $('crop').hidden = $('capture').hidden = !assetId;
+    $('crop').hidden = !assetId;
     $('note-field').hidden = tool !== 't';
     $('guide').textContent = drawing ? '휠로 확대 · Space 또는 가운데 버튼을 누르고 이동 · Esc 닫기' : '휠로 확대 · 드래그로 이동 · Esc 닫기';
     $('close').disabled = saving;

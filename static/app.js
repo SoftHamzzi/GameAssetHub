@@ -406,7 +406,7 @@ const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, op
   pinImage, action, jump: jumpToAsset,
   modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
 const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, linksSection, uploadSection,
-  stageNames, mutate: mutateReviews, action, openImage, grow: largePreview,
+  stageNames, mutate: mutateReviews, action, grow: largePreview,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
 const batchTools = makeBatchTools({
   el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,

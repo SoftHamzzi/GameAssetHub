@@ -1,7 +1,6 @@
 import {showVideo} from './review-media.js';
 import {showText} from './media-text.js';
 import {imageInspection} from './image-inspect.js';
-import {imageCrop} from './image-crop.js';
 
 const $ = id => document.getElementById(id);
 
@@ -50,14 +49,14 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   }
   function image(file) {
     common(file);
-    const draw = button('✎ 그리기', () => openImage(file, true), 'primary');
+    const sketch = button('✎ 스케치', () => openImage(file, true), 'primary');
     const channel = el('select'); channel.setAttribute('aria-label', '이미지 채널');
     channel.append(...['RGB', 'R', 'G', 'B', 'A', 'Flip G'].map(value => new Option(value)));
     const compare = el('select'); compare.setAttribute('aria-label', '비교 핀');
     compare.append(new Option('비교 핀', ''), new Option('A 이미지 지정', '0'), new Option('B 이미지 지정', '1'));
     compare.onchange = () => { if (compare.value) pinImage(Number(compare.value), file); compare.value = ''; };
     const fit = button('맞춤', () => resetImage?.());
-    tools.prepend(draw, channel, fit, compare);
+    tools.prepend(sketch, channel, fit, compare);
     surface.classList.add('image-surface'); surface.tabIndex = 0;
     const sheet = el('div', 'inspect-sheet'), img = el('img'); img.alt = file.name; img.draggable = false;
     const info = el('small', 'image-stage-info'), pixel = el('small', 'image-stage-info');
@@ -77,13 +76,6 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     resetImage = () => { zoom = 1; x = y = 0; layout(); };
     const resize = new ResizeObserver(layout); resize.observe(surface);
     const listeners = new AbortController(), opts = {signal: listeners.signal};
-    const select = button('✂ 영역 따서 스케치'), capture = button('현재 화면 따기');
-    if (canAttach(file)) draw.after(select, capture);
-    const crop = imageCrop({view: surface, image: img, select, capture, signal: listeners.signal,
-      layers: () => inspect.captureLayers(state), ready: () => Boolean(img.naturalWidth && !pan),
-      receive: (blob, cropped) => openSketch(blob, file, 'image_markup', cropped ? '영역 스케치' : '현재 화면 스케치'),
-      error: text => notify(text, true)});
-    crop.refresh();
     surface.addEventListener('wheel', event => {
       event.preventDefault();
       const bounds = surface.getBoundingClientRect(), px = event.clientX - bounds.left - bounds.width / 2, py = event.clientY - bounds.top - bounds.height / 2;
@@ -92,22 +84,22 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     }, {...opts, passive: false});
     surface.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
-      surface.setPointerCapture(event.pointerId); pan = [event.clientX - x, event.clientY - y]; crop.refresh();
+      surface.setPointerCapture(event.pointerId); pan = [event.clientX - x, event.clientY - y];
     }, opts);
     surface.addEventListener('pointermove', event => {
       if (pan) { x = event.clientX - pan[0]; y = event.clientY - pan[1]; layout(); }
       else inspect.hover(event, scale, false);
     }, opts);
-    surface.addEventListener('lostpointercapture', () => { pan = null; crop.refresh(); }, opts);
+    surface.addEventListener('lostpointercapture', () => { pan = null; }, opts);
     surface.addEventListener('pointerleave', inspect.leave, opts);
     channel.onchange = () => {
       state.flip = channel.value === 'Flip G'; state.channel = state.flip || channel.value === 'RGB' ? 'RGBA' : channel.value;
       inspect.update(state, file); layout();
     };
-    img.onload = () => { layout(); inspect.update(state, file); crop.refresh(); onImage(file, img.naturalWidth, img.naturalHeight); };
+    img.onload = () => { layout(); inspect.update(state, file); onImage(file, img.naturalWidth, img.naturalHeight); };
     img.onerror = () => describe('이미지를 읽을 수 없습니다.');
     img.src = file.media_url ?? fileURL(file.path, file.version);
-    cleanup = () => { img.onload = img.onerror = null; crop.reset(); listeners.abort(); resize.disconnect(); inspect.clear(); surface.removeAttribute('tabindex'); };
+    cleanup = () => { img.onload = img.onerror = null; listeners.abort(); resize.disconnect(); inspect.clear(); surface.removeAttribute('tabindex'); };
   }
   function modelTools(file, blend, valid) {
     if (canAttach(file)) {

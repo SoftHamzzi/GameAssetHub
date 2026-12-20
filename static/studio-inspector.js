@@ -6,7 +6,7 @@ const colors = {0: 'Grayscale', 2: 'RGB', 3: 'Indexed', 4: 'Grayscale + Alpha', 
 const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|export[_. -]?report).*\.json$/i;
 
 export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, linksSection, uploadSection,
-  stageNames, mutate, action, openImage, grow, star, getAsset}) {
+  stageNames, mutate, action, grow, star, getAsset}) {
   const info = $('inspector-info'), review = $('inspector-review'), footer = $('inspector-footer');
   const sync = $('sync-status'), reviewDot = $('review-dot');
   let file, folder, local, detail, geometry, imageSize, request, textRequest, imageRequest;
@@ -56,9 +56,14 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     if (!geometryArea) return;
     const fields = el('dl', 'meta-grid');
     if (geometry) {
-      field(fields, 'TRIS (삼각형)', number.format(geometry.triangles));
-      field(fields, 'VERTS (정점)', number.format(geometry.vertices));
-      field(fields, 'MESHES (메시)', number.format(geometry.meshes));
+      if (geometry.skeletonOnly) {
+        field(fields, '형식', '메시 없는 뼈대');
+        field(fields, 'CLIPS (클립)', number.format(geometry.clips));
+      } else {
+        field(fields, 'TRIS (삼각형)', number.format(geometry.triangles));
+        field(fields, 'VERTS (정점)', number.format(geometry.vertices));
+        field(fields, 'MESHES (메시)', number.format(geometry.meshes));
+      }
       if (geometry.materials?.length) field(fields, 'MATERIALS', number.format(geometry.materials.length));
       if (geometry.bones) field(fields, 'BONES (본)', number.format(geometry.bones));
       field(fields, 'BOUNDING BOX', geometry.bounds.map(n => number.format(n)).join(' × ') + ' units');
@@ -119,7 +124,6 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     const controls = el('div', 'actions');
     if (address) controls.append(button('폴더 열기', () => action('folder', address)));
     if (file?.previewable) controls.append(button('크게 보기', grow));
-    if (!folder && file?.kind === 'image') controls.append(button('그리기 / 마크업', () => openImage(file, true), 'primary'));
     footer.replaceChildren(controls, sync);
   }
   function updateReview(data, error) {

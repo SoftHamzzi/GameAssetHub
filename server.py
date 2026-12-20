@@ -38,6 +38,7 @@ ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.web
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/viewer.js': 'viewer.js', '/viewer-controls.js': 'viewer-controls.js', '/model-assets.js': 'model-assets.js',
+          '/fbx-animation.js': 'fbx-animation.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
           '/media-text.js': 'media-text.js', '/actions-menu.js': 'actions-menu.js', '/catalog-query.js': 'catalog-query.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',

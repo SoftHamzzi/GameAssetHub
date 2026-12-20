@@ -358,7 +358,6 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .handoff-body details textarea,.handoff-body details button {margin-top:6px}
 
 .crop-frame {position:absolute;pointer-events:none;z-index:1;border:1px solid #fff;background:#6d9fff39;box-shadow:0 0 0 1px #101319}
-.preview[data-cropping],.studio-viewport[data-cropping] {cursor:crosshair}
 
 .studio,.model-dialog{max-width:none;max-height:none}
 .studio{width:92vw;height:90dvh}
@@ -385,6 +384,8 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .studio-viewport[data-pointer=panning]{cursor:grabbing}
 .studio-viewport[data-pointer=paint]{cursor:crosshair}
 .studio-viewport[data-pointer=text]{cursor:text}
+.studio-viewport[data-cropping]{cursor:crosshair}
+.studio-viewport[data-cropping] .studio-cursor{display:none}
 .studio-sheet{position:absolute;left:50%;top:50%;transform-origin:center;pointer-events:none;box-shadow:0 0 0 1px #65708870,0 8px 32px #0007;background:repeating-conic-gradient(#272b35 0% 25%,#393e4a 0% 50%) 0 0/16px 16px}
 .studio-sheet img,.studio-sheet canvas{display:block;position:absolute;inset:0;width:100%;height:100%}
 .studio-message{position:absolute;inset:0;margin:auto;width:fit-content;height:fit-content;padding:0 12px;color:var(--muted);pointer-events:none}

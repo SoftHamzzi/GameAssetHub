@@ -1,6 +1,6 @@
 import {boundedCanvas} from './download.js';
 
-export function imageCrop({view, image, select, capture, layers, ready, receive, error, signal}) {
+export function imageCrop({view, image, select, layers, ready, receive, error}) {
   const box = document.createElement('span');
   box.className = 'crop-frame'; box.hidden = true; box.setAttribute('aria-hidden', 'true'); view.append(box);
   let active = false, drag, encoding = false, generation = 0;
@@ -11,7 +11,7 @@ export function imageCrop({view, image, select, capture, layers, ready, receive,
     if (id !== undefined && view.hasPointerCapture(id)) view.releasePointerCapture(id);
   }
   function refresh() {
-    select.disabled = capture.disabled = encoding || !ready();
+    select.disabled = encoding || !ready();
     if (select.disabled && active) finish();
   }
   function reset() { generation++; encoding = false; finish(); }
@@ -22,7 +22,7 @@ export function imageCrop({view, image, select, capture, layers, ready, receive,
   function selection(x, y) {
     return {left: Math.min(drag.x, x), top: Math.min(drag.y, y), right: Math.max(drag.x, x), bottom: Math.max(drag.y, y)};
   }
-  async function take(bounds, cropped) {
+  async function take(bounds) {
     if (encoding || !ready()) return;
     const base = image.getBoundingClientRect(), {display, tiles, ink, solid} = layers();
     const w = image.naturalWidth, h = image.naturalHeight, sx = w / base.width, sy = h / base.height;
@@ -50,7 +50,7 @@ export function imageCrop({view, image, select, capture, layers, ready, receive,
       if (ink) ctx.drawImage(ink, -x, -y);
       const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
       if (!blob) throw new Error('캡처 이미지에서 PNG를 만들 수 없습니다.');
-      if (ticket === generation) receive(blob, cropped);
+      if (ticket === generation) receive(blob);
     } catch (err) { if (ticket === generation) error(err.message); }
     finally {
       if (canvas) canvas.width = canvas.height = 0;
@@ -63,8 +63,7 @@ export function imageCrop({view, image, select, capture, layers, ready, receive,
   };
   select.setAttribute('aria-pressed', 'false');
   select.title = '이미지 위에서 영역을 드래그하세요. Esc로 취소';
-  capture.onclick = () => { finish(); take(view.getBoundingClientRect(), false); };
-  const options = {capture: true, signal};
+  const options = {capture: true};
   view.addEventListener('pointerdown', event => {
     if (!active || event.button !== 0 || drag) return;
     event.preventDefault(); event.stopImmediatePropagation();
@@ -86,7 +85,7 @@ export function imageCrop({view, image, select, capture, layers, ready, receive,
     const rect = selection(event.clientX, event.clientY);
     finish();
     if (rect.right - rect.left < 3 || rect.bottom - rect.top < 3) { error('스케치할 영역을 드래그하세요.'); return; }
-    take(rect, true);
+    take(rect);
   }, options);
   for (const type of ['lostpointercapture', 'pointercancel']) view.addEventListener(type, event => {
     if (drag?.id === event.pointerId) finish();

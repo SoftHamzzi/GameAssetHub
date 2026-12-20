@@ -54,9 +54,9 @@ Run `python server.py` without `--dir`. It looks for `hub_config.json` in the wo
 ## Features
 
 - **Browse and organize:** Physical folder tree, split studio or grid-only layout, grid/list views, recent files with parent badges, search and filters, stars, nine themes, bulk review, virtual collections, saved filters, and disk-change notifications. Collections do not move files.
-- **Inspect and compare:** WebGL previews for GLB, glTF, FBX, and OBJ with geometry, bounds, textures, materials, animation clips, turntable, lighting, and local HDR. Wireframe mode distinguishes visible outlines and quad-style edges from every triangle; X-Ray reveals hidden edges. Uncompressed/gzip `.blend` files can show embedded thumbnails without opening Blender. Install Blender for interactive `.blend` conversion; use `BLENDER_EXE` to point at an executable if discovery fails. Three.js loads from `esm.sh` on first 3D use; 3D viewing requires an internet connection and WebGL 2. The Python server itself needs no packages.
+- **Inspect and compare:** WebGL previews for GLB, glTF, FBX, and OBJ with geometry, bounds, textures, materials, animation clips, turntable, lighting, and local HDR. Animation-only FBX, GLB, and glTF show the skeleton and auto-play the first clip. On a skinned mesh, **뼈대** shows joints through the mesh. Wireframe mode distinguishes visible outlines and quad-style edges from every triangle; X-Ray reveals hidden edges. Uncompressed/gzip `.blend` files can show embedded thumbnails without opening Blender. Install Blender for interactive `.blend` conversion; use `BLENDER_EXE` to point at an executable if discovery fails. Three.js loads from `esm.sh` on first 3D use; 3D viewing requires an internet connection and WebGL 2. The Python server itself needs no packages.
 - **Review media:** Image A/B comparison (split or slider), pixel/channel inspection, zoom and tiling, audio A/B and waveform, video playback and frame capture, and bounded, read-only text/Markdown previews. Media playback depends on browser codec support. File and folder opening from the UI is Windows-only.
-- **Draw and attach:** Sketch on a 3D angle, image crop, or the whole image. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
+- **Draw and attach:** Click **✎ 스케치** to draw on the full image. In Image Studio, select **✂ 영역 따기** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
 - **Deliver:** Preview and download selected files or collections as ZIP, print a contact sheet, check exact duplicates, or export review JSON. Upload to asset folders or the Tripo inbox without unpacking archives.
 
 ## AI Review Handoff
@@ -81,7 +81,7 @@ Run `python server.py` without `--dir`. It looks for `hub_config.json` in the wo
 
 ## Tests and credits
 
-Run `python -B test_asset_hub.py` from the source folder. Install Node.js to include the browser-module syntax checks.
+Run `python -B test_asset_hub.py` from the source folder. Install Node.js to include the browser-module syntax checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also test GLB/glTF playback and the image sketch-to-crop flow.
 
 The studio layout was inspired by [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager). The 3D viewer uses [Three.js](https://threejs.org/), and the embedded thumbnail reader follows [Blender’s `.blend` file header and block format](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py). The screenshots use procedural demo assets.
 

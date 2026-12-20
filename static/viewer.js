@@ -8,6 +8,7 @@ export function release(root) {
   const geometries = new Set(), materials = new Set(), textures = new Set(), skeletons = new Set(), bitmaps = new Set();
   root.traverse(node => {
     if (node.geometry) geometries.add(node.geometry);
+    if (node.isInstancedMesh) node.dispose();
     if (node.skeleton) skeletons.add(node.skeleton);
     if (node.material) for (const material of [node.material].flat()) materials.add(material);
   });
@@ -65,11 +66,48 @@ export async function createViewer(fileURL) {
   let quality, light, background, view, unit, overlays, brightness, blur, intensity, rotation, sky;
   let checker, diagnostics = new Set();
   const wireLines = [], wireGeometries = new Map(), deformingLines = [];
-  let wireBase, wireEdges, wirePoseDirty, wireTris, xRay;
+  let wireBase, wireEdges, wirePoseDirty, wireTris, xRay, rig, rigPoseDirty;
   const posedPoint = new T.Vector3();
+  function createRig() {
+    const nodes = stats.jointNodes, ids = new Map(nodes.map((node, i) => [node, i]));
+    const edges = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const parent = ids.get(nodes[i].parent);
+      if (parent !== undefined) edges.push(parent, i);
+    }
+    const group = new T.Group(), geometry = new T.BufferGeometry();
+    const position = new T.BufferAttribute(new Float32Array(nodes.length * 3), 3).setUsage(T.DynamicDrawUsage);
+    geometry.setAttribute('position', position); geometry.setIndex(edges);
+    const style = {transparent: true, depthTest: stats.skeletonOnly, depthWrite: false, toneMapped: false};
+    const sticks = new T.LineSegments(geometry, new T.LineBasicMaterial({color: 0x6ee7ff, ...style}));
+    const markers = new T.InstancedMesh(new T.SphereGeometry(Math.max(size.x, size.y, size.z) * .006, 8, 6),
+      new T.MeshBasicMaterial({color: 0xffd166, ...style}), nodes.length);
+    markers.instanceMatrix.setUsage(T.DynamicDrawUsage);
+    sticks.frustumCulled = markers.frustumCulled = false;
+    sticks.renderOrder = 3; markers.renderOrder = 4;
+    group.add(sticks, markers); model.add(group);
+    const inverse = new T.Matrix4(), matrix = new T.Matrix4();
+    return {group, update() {
+      inverse.copy(model.matrixWorld).invert();
+      for (let i = 0; i < nodes.length; i++) {
+        posedPoint.setFromMatrixPosition(nodes[i].matrixWorld).applyMatrix4(inverse);
+        position.setXYZ(i, posedPoint.x, posedPoint.y, posedPoint.z);
+        markers.setMatrixAt(i, matrix.setPosition(posedPoint));
+      }
+      position.needsUpdate = markers.instanceMatrix.needsUpdate = true;
+    }};
+  }
+  function setSkeleton(on) {
+    if (on) { rig ??= createRig(); rigPoseDirty = true; }
+    if (rig) rig.group.visible = on;
+    paint();
+  }
   function render() {
-    if (wirePoseDirty && deformingLines.length) {
-      model.updateMatrixWorld(true);
+    const updateRig = rigPoseDirty && rig?.group.visible;
+    const updateWire = wirePoseDirty && deformingLines.length;
+    if (updateRig || updateWire) model.updateMatrixWorld(true);
+    if (updateRig) { rig.update(); rigPoseDirty = false; }
+    if (updateWire) {
       for (const {mesh, position, indices} of deformingLines) {
         for (let i = 0; i < indices.length; i++) {
           mesh.getVertexPosition(indices[i], posedPoint);
@@ -90,7 +128,7 @@ export async function createViewer(fileURL) {
       const dt = lastFrame ? Math.min(.05, (now - lastFrame) / 1000) : 0;
       lastFrame = now;
       if (orbit.autoRotate) orbit.update(dt);
-      if (playing) { mixer.update(dt); wirePoseDirty = true; controls.clipTime(clip.time, clip.getClip().duration); }
+      if (playing) { mixer.update(dt); wirePoseDirty = rigPoseDirty = true; controls.clipTime(clip.time, clip.getClip().duration); }
       render();
       if (playing || orbit.autoRotate) paint(); else lastFrame = 0;
     });
@@ -170,7 +208,7 @@ export async function createViewer(fileURL) {
     clearWire();
     for (const material of diagnostics) material.dispose();
     diagnostics.clear(); checker?.dispose(); checker = null;
-    if (!stats) return;
+    if (!stats?.meshes) { controls?.diagnostic(''); paint(); return; }
     const cache = new Map();
     if (next === 'Wireframe') {
       wireBase = new T.MeshStandardMaterial({color: 0x545565, roughness: .9, side: T.DoubleSide,
@@ -346,7 +384,7 @@ export async function createViewer(fileURL) {
   }
   function seek(time) {
     if (!clip) return;
-    clip.enabled = true; clip.time = time; mixer.update(0); wirePoseDirty = true;
+    clip.enabled = true; clip.time = time; mixer.update(0); wirePoseDirty = rigPoseDirty = true;
     controls.clipTime(clip.time, clip.getClip().duration); paint();
   }
   function loop(on) {
@@ -391,6 +429,7 @@ export async function createViewer(fileURL) {
     costume('Lit'); hdrTarget?.dispose(); hdrTarget = null; scene.environment = scene.background = null;
     if (key.shadow.map) { key.shadow.map.dispose(); key.shadow.map = null; }
     if (model.children.length) { release(model); model.clear(); renderer.renderLists.dispose(); }
+    rig = null; rigPoseDirty = false;
     for (const node of Object.values(helpers)) node.visible = false;
     host?.classList.remove('checker'); canvas.remove();
     host = controls = file = stats = size = extent = null;
@@ -404,7 +443,8 @@ export async function createViewer(fileURL) {
     loadHDR, setHDRSettings(values) { ({brightness, blur, intensity, rotation} = values); refreshLighting(); },
     setMode(value) { view = value; costume(value); },
     setWireTopology(value) { if (wireTris !== value) { wireTris = value; costume(view); } },
-    setWireXRay(value) { xRay = value; tuneWire(); paint(); },
+    setWireXRay(value) { xRay = value; if (wireBase) tuneWire(); paint(); },
+    setSkeleton,
     setOverlay(key, on) { overlays[key] = on; layout(key === 'human' && on); },
     setUnit(value) { unit = value; layout(overlays.human); },
     clipSelect, clipLoop: loop, clipSpeed: rate => clip?.setEffectiveTimeScale(rate), seek,
@@ -420,29 +460,37 @@ export async function createViewer(fileURL) {
       refreshLighting(); observer.observe(host); intersection.observe(host); resize();
       const loaded = await readModel(T, fileURL, file, asset, signal, value => { if (!signal.aborted) warning(value); });
       if (signal.aborted) { release(loaded.object); return; }
-      root = loaded.root; stats = analyze(T, root);
+      root = loaded.root; clips = loaded.clips; stats = analyze(T, root, clips);
       if (stats.bounds.isEmpty()) { release(loaded.object); stats = null; throw new Error('표시할 모델 형상을 찾을 수 없습니다.'); }
       size = stats.bounds.getSize(new T.Vector3());
       const span = Math.max(size.x, size.y, size.z);
       meterScale = loaded.metres ?? (file.dimensions && span ? Math.max(...file.dimensions.cm) / span / 100 : null);
-      model.add(loaded.object); clips = loaded.clips;
+      model.add(loaded.object);
       if (clips.length) {
         mixer = new T.AnimationMixer(root);
         mixer.addEventListener('finished', () => { playing = false; controls.playing(false); });
       }
-      controls = mountViewerControls(toolbar, viewer, selected, asset, {overlay, expand, notify, bind, clips, T});
-      const hudParts = [
-        `Tris ${integer.format(stats.rendered)}`,
-        `Verts ${integer.format(stats.slots)}`,
-        `Meshes ${integer.format(stats.meshes)}`,
-      ];
-      if (stats.bones) hudParts.push(`Bones ${integer.format(stats.bones)}`);
-      controls.stats(hudParts.join(' · '),
-        `삼각형(Tris) ${integer.format(stats.rendered)} · 정점(Verts) ${integer.format(stats.slots)} · 메시 ${integer.format(stats.meshes)}개 · 재질 ${integer.format(stats.materials.size)}개`);
-      if (clips.length) clipSelect(0, {speed: 1, loop: true});
+      controls = mountViewerControls(toolbar, viewer, selected, asset, {
+        overlay, expand, notify, bind, clips, T, canToggleSkeleton: !stats.skeletonOnly && stats.bones > 0,
+      });
+      const bonesText = `Bones ${integer.format(stats.bones)}`;
+      if (stats.skeletonOnly) {
+        setSkeleton(true);
+        controls.stats(`Skeleton · ${bonesText} · Clips ${integer.format(clips.length)}`, '메시 없이 관절과 애니메이션 뼈대를 표시합니다.');
+      } else {
+        const hudParts = [`Tris ${integer.format(stats.rendered)}`, `Verts ${integer.format(stats.slots)}`, `Meshes ${integer.format(stats.meshes)}`];
+        if (stats.bones) hudParts.push(bonesText);
+        controls.stats(hudParts.join(' · '),
+          `삼각형(Tris) ${integer.format(stats.rendered)} · 정점(Verts) ${integer.format(stats.slots)} · 메시 ${integer.format(stats.meshes)}개 · 재질 ${integer.format(stats.materials.size)}개`);
+      }
+      if (clips.length) {
+        clipSelect(0, {speed: 1, loop: true});
+        if (stats.skeletonOnly) playback(true);
+      }
       layout(); pointCamera(6, true); costume(view);
       ready({bounds: size.toArray(), meshes: stats.meshes, vertices: stats.slots, triangles: stats.rendered,
-        bones: stats.bones, materials: [...stats.materials].map((material, i) => ({
+        bones: stats.bones, skeletonOnly: stats.skeletonOnly, clips: clips.length,
+        materials: [...stats.materials].map((material, i) => ({
           name: material.name || `재질 ${i + 1}`,
           textures: Object.entries(material).filter(([, value]) => value?.isTexture).map(([slot, texture]) => {
             const src = texture.source?.data?.currentSrc || texture.source?.data?.src;
