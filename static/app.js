@@ -5,14 +5,15 @@ import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
 import {makeInspector} from './studio-inspector.js';
-import {attachmentBadge, makeReviewAttachments} from './review-attachments.js';
+import {makeReviewAttachments} from './review-attachments.js';
+import {makeAIDelivery} from './ai-delivery.js';
 
 const $ = id => document.getElementById(id);
 const stageNames = {concept: '콘셉트', tripo: 'Tripo', blender: 'Blender', render: '렌더', audio: '오디오', ue: 'UE연동'};
 const statuses = {unreviewed: '미검토', approved: '승인', changes: '수정요청', hold: '보류'};
 const categoryNames = {Props: '소품', Monsters: '몬스터', Character: '캐릭터', Environment: '환경', UI: 'UI',
   Concept: '콘셉트', Fx: '이펙트', SourceAudio: '오디오', ArtDocs: '아트 문서', Tripo: 'Tripo 받은 파일함', Other: '기타 소스'};
-const timeFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'short', timeStyle: 'short'});
+const reviewOrder = ['changes', 'approved', 'hold', 'unreviewed'];
 const kinds = {'': '전체', model: '3D', image: '이미지', audio: '오디오', video: '비디오', text: '문서'};
 const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', starred: false, members: null};
 const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
@@ -46,10 +47,11 @@ function dot(status) {
 function fileURL(path, stamp) {
   return '/api/file/' + path.split('/').map(encodeURIComponent).join('/') + (stamp ? `?v=${stamp}` : '');
 }
-async function api(path, options) {
+async function api(path, options, onResponse) {
   const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? `요청 실패 (${response.status})`);
+  onResponse?.(response.headers);
   return data;
 }
 const jsonPost = data => ({method: 'POST', headers: {'X-Asset-Hub': '1', 'Content-Type': 'application/json'}, body: JSON.stringify(data)});
@@ -405,7 +407,7 @@ const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
 const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner,
   pinImage, action, jump: jumpToAsset,
   modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
-const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, linksSection, uploadSection,
+const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
   stageNames, mutate: mutateReviews, action, grow: largePreview,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
 const batchTools = makeBatchTools({
@@ -418,6 +420,15 @@ const batchTools = makeBatchTools({
   quickActions: () => actionRegistry.available(['view-toggle', 'lightbox', 'model-expand', 'draw', 'duplicates', 'zip', 'contact']),
 });
 
+let unsentReviews = 0;
+const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
+  beforeSend: () => reviewWrite, countsChanged(count) {
+    unsentReviews = count;
+    const stamp = $('review-save-status');
+    if (stamp?.dataset.saved === 'true') stamp.textContent = savedReviewMessage();
+  }});
+function savedReviewMessage() { return `저장됨 · AI 전달 대기 ${unsentReviews}건`; }
+
 function protectsInspector() {
   return activeModal() || drafts.has(selectedId) || reviewWrite;
 }
@@ -427,8 +438,10 @@ async function readCatalog(reopen = false) {
   try {
     if (reviewWrite) await reviewWrite;
     if (ticket !== catalogSeq) return;
+    const reviewRevision = aiDelivery.revision();
     const data = await api('/api/assets');
     if (ticket !== catalogSeq) return;
+    aiDelivery.setCounts(data, reviewRevision);
     assets = data.assets; assetById = new Map(assets.map(asset => [asset.id, asset]));
     for (const asset of assets) updateSearch(asset);
     signature = data.signature; modelDetails.clear();
@@ -439,7 +452,7 @@ async function readCatalog(reopen = false) {
     markupPrefix = data.markup_prefix;
     ueEnabled = data.ue_enabled;
     const reviewLabel = ueEnabled ? '리뷰 · UE' : '리뷰';
-    $('review-tab-label').textContent = $('review-guide-tab').textContent = reviewLabel;
+    $('review-tab-label').textContent = reviewLabel;
     const sync = $('sync-status');
     sync.hidden = !ueEnabled;
     sync.dataset.state = data.ue_sync;
@@ -450,7 +463,7 @@ async function readCatalog(reopen = false) {
     const tree = await api('/api/tree');
     if (ticket !== catalogSeq) return;
     browser.setTree(tree);
-    renderRail(); pendingCount();
+    renderRail();
     const location = browser.current();
     if (!location) await browser.openInitial();
     else await browser.refresh({preserve: true, choose: reopen && !protectsInspector()});
@@ -464,11 +477,12 @@ async function readCatalog(reopen = false) {
 }
 async function pollDisk() {
   if (document.hidden || polling || catalogReading || !signature) return;
-  const ticket = catalogSeq;
+  const ticket = catalogSeq, reviewRevision = aiDelivery.revision();
   polling = true;
   try {
     const result = await api('/api/catalog/signature');
     if (ticket !== catalogSeq || document.hidden) return;
+    aiDelivery.setCounts(result, reviewRevision);
     const changed = result.signature !== signature;
     if (changed && $('disk-change').hidden) $('announcement').textContent = $('disk-change').textContent;
     $('disk-change').hidden = !changed;
@@ -503,11 +517,22 @@ async function changeAttachments(id, work, redraw = true) {
   if (reviewWrite || catalogReading) throw new Error('앞선 읽기 또는 저장이 끝난 뒤 다시 시도하세요.');
   return queueReviewWrite(async () => {
     const result = await work();
+    const statusChanged = assetById.get(id)?.status !== result.review.status;
+    aiDelivery.setCounts(result); applyReview(id, result.review);
+    const draft = drafts.get(id);
+    if (draft && draft.base_updated_at === result.previous_updated_at) draft.base_updated_at = result.review.updated_at;
+    const promoteDraft = result.attachment && draft?.status === 'unreviewed';
+    if (promoteDraft) draft.status = 'changes';
     if (detail?.id === id) {
-      detail.review.markups = result.markups;
-      const list = $('review-markups');
-      if (redraw && list) attachments.render(list, detail);
+      detail.review = result.review;
+      if (statusChanged || promoteDraft) inspector.updateReview(detail);
+      else {
+        const list = $('review-markups'), stamp = $('review-save-status');
+        if (redraw && list) attachments.render(list, detail);
+        if (stamp && !draft) { stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage(); }
+      }
     }
+    if (statusChanged) await browser.refresh({choose: false});
     return result;
   });
 }
@@ -518,12 +543,13 @@ function mutateReviews(ids, fields) {
   if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
   return writeReview(async () => {
     try {
-      const {reviews, updated} = await api('/api/reviews/batch', jsonPost({asset_ids: ids, ...fields}));
+      const result = await api('/api/reviews/batch', jsonPost({asset_ids: ids, ...fields}));
+      const {reviews, updated} = result; aiDelivery.setCounts(result);
       for (const [id, review] of Object.entries(reviews)) applyReview(id, review);
       if (detail && Object.hasOwn(reviews, detail.id)) {
         detail.review = reviews[detail.id]; inspector.updateReview(detail);
       }
-      await browser.refresh({choose: false}); renderRail(); pendingCount();
+      await browser.refresh({choose: false}); renderRail();
       notify(updated ? `리뷰 ${updated}개를 변경했습니다.` : '변경할 항목이 없습니다.');
       return true;
     } finally {
@@ -542,25 +568,42 @@ function section(title, corner) {
   return box;
 }
 
+function reviewExtra(title, ...content) {
+  const extra = el('details', 'review-extra');
+  extra.append(el('summary', '', title), ...content);
+  return extra;
+}
+
 function reviewSection(data) {
   const draft = drafts.get(data.id) ?? {status: data.review.status ?? 'unreviewed', notes: data.review.notes ?? '',
     tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null};
-  function remember() { drafts.set(data.id, draft); stamp.textContent = '저장되지 않은 변경'; }
-  const box = section('사람 리뷰'), list = el('div', 'actions review-buttons'), notes = el('textarea', 'review-notes');
+  function remember() {
+    drafts.set(data.id, draft); stamp.dataset.saved = 'false'; stamp.textContent = '저장되지 않은 변경';
+  }
+  const box = el('section', 'review-editor'), list = el('div', 'review-buttons'), notes = el('textarea', 'review-notes');
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
+  list.role = 'group'; list.setAttribute('aria-label', '리뷰 상태');
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
-  const controls = el('div', 'actions review-foot'), stamp = el('span');
-  const date = () => draft.base_updated_at ? `저장 ${timeFormat.format(new Date(draft.base_updated_at))}` : '아직 저장하지 않음';
-  stamp.textContent = drafts.has(data.id) ? '저장되지 않은 변경' : date();
-  const statusButtons = Object.entries(statuses).map(([key, value]) => {
+  const stamp = el('p', 'section-info');
+  stamp.id = 'review-save-status'; stamp.role = 'status';
+  stamp.dataset.saved = String(!drafts.has(data.id) && Boolean(draft.base_updated_at));
+  stamp.textContent = drafts.has(data.id) ? '저장되지 않은 변경' :
+    draft.base_updated_at ? savedReviewMessage() : '아직 저장하지 않음';
+  const statusButtons = reviewOrder.map(key => {
     const node = button('', () => { draft.status = key; renderStatus(); remember(); });
-    node.append(dot(key), el('span', '', value)); node.dataset.status = key;
+    node.append(dot(key), el('span', '', statuses[key])); node.dataset.status = key;
     return node;
   });
   function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
   list.append(...statusButtons); renderStatus();
   notes.value = draft.notes; notes.maxLength = 12000; notes.placeholder = '관찰한 점, 기대하는 결과, 수정할 부분을 적어 주세요.';
-  notes.setAttribute('aria-label', '리뷰 메모'); notes.oninput = () => { draft.notes = notes.value; remember(); };
+  notes.id = 'review-notes';
+  const noteLabel = el('label', 'review-label', '리뷰 메모'); noteLabel.htmlFor = notes.id;
+  notes.oninput = () => {
+    draft.notes = notes.value;
+    if (draft.notes.trim() && draft.status === 'unreviewed') { draft.status = 'changes'; renderStatus(); }
+    remember();
+  };
   const template = button('수정 메모 틀', () => {
     if (!notes.value.trim()) { notes.value = '관찰:\n기대:\n수정할 점:'; notes.oninput(); }
     notes.focus();
@@ -590,14 +633,19 @@ function reviewSection(data) {
     const sent = {status: draft.status, notes: draft.notes, tags: [...draft.tags], base_updated_at: draft.base_updated_at};
     return writeReview(async () => {
       try {
-        const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}));
+        const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}), headers => aiDelivery.setCounts({
+          unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
+          pending_count: Number(headers.get('X-Asset-Hub-Pending-Count')),
+        }));
         const changedInFlight = draft.status !== sent.status || draft.notes !== sent.notes ||
           draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim());
-        draft.base_updated_at = saved.updated_at; data.review = saved; attachments.render(markups, data);
-        if (!changedInFlight) { drafts.delete(data.id); stamp.textContent = date(); }
+        draft.base_updated_at = saved.updated_at; data.review = saved;
+        if (!changedInFlight) {
+          drafts.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
+        }
         applyReview(data.id, saved);
         if (!changedInFlight && data === detail) inspector.updateReview(data);
-        await browser.refresh({choose: false}); renderRail(); pendingCount();
+        await browser.refresh({choose: false}); renderRail();
         notify('리뷰를 저장했습니다.');
       } finally { save.disabled = false; }
     });
@@ -605,7 +653,14 @@ function reviewSection(data) {
   save.id = 'save-review';
   const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data);
   const handoff = button('이 에셋 수정 지시 복사', () => copyAssetHandoff(data.id), 'quiet');
-  controls.append(stamp, save); box.append(list, notes, template, tags, tagLine, controls, handoff, attachments.zone(data.id), markups);
+  const attach = attachments.zone(data.id, () => {
+    if (selectedFile?.asset_id === data.id && stage.sketch(selectedFile.path)) return true;
+    const image = previewImage();
+    if (!image || attachmentOwner(image) !== data.id) return false;
+    openImage(image, true); return true;
+  });
+  box.append(list, noteLabel, notes, attach, markups, save, stamp, reviewExtra('태그와 리뷰 도구',
+    tags, tagLine, template, handoff));
   return box;
 }
 function linksSection(data) {
@@ -630,7 +685,7 @@ function dropZone(node, receive) {
   node.ondrop = event => { if (accept(event)) { event.preventDefault(); node.classList.remove('is-over'); receive(event.dataTransfer.files); } };
 }
 function uploadSection(data, path) {
-  const box = section('파일 가져오기'), form = el('div', 'upload-target'), choose = el('select');
+  const form = el('div', 'upload-target'), choose = el('select');
   choose.setAttribute('aria-label', '가져올 폴더');
   const targets = path ? [['folder', '현재 폴더']] : [];
   if (data?.writable) targets.push(...(data.category === 'SourceAudio' ? [['root', '애셋 폴더'], ['audio', '가져온 클립 / Import']] :
@@ -641,8 +696,8 @@ function uploadSection(data, path) {
   const select = button('파일 선택', () => fileInput.click());
   const drop = button('선택한 하위 폴더로 파일 놓기', () => fileInput.click(), 'dropzone');
   fileInput.onchange = () => { receive([...fileInput.files]); fileInput.value = ''; };
-  dropZone(drop, receive); form.append(choose, select, drop, fileInput); box.append(form);
-  return box;
+  dropZone(drop, receive); form.append(choose, select, drop, fileInput);
+  return form;
 }
 async function ingest(input, target) {
   const files = [...input];
@@ -668,11 +723,12 @@ async function ingest(input, target) {
 $('category-filter').append(opt('', '모든 카테고리'), ...Object.entries(categoryNames).map(([id, label]) => opt(id, label)));
 $('category-filter').onchange = event => { filters.category = event.target.value; renderFilters(); browser.paint(); };
 $('clear-filters').onclick = clearFilters;
-bind($('quick-open'), 'palette');
-for (const [kind, id] of Object.entries(delivery)) {
-  const control = bind($(id), kind), invoke = control.onclick;
+function bindMore(id, actionId) {
+  const control = bind($(id), actionId), invoke = control.onclick;
   control.onclick = () => { $('tools-menu').hidePopover(); invoke(); };
 }
+bindMore('quick-open', 'palette');
+for (const [kind, id] of Object.entries(delivery)) bindMore(id, kind);
 let beforeFavorites;
 $('star-filter').onclick = () => {
   const scope = $('search-scope'), current = browser.current();
@@ -705,8 +761,7 @@ $('batch-copy').onclick = async () => {
     const reviews = await api('/api/reviews/export', jsonPost({asset_ids: ids}));
     const text = JSON.stringify(reviews, null, 2);
     if (!await copy(text, `선택한 리뷰 ${ids.length}개의 AI용 JSON을 복사했습니다.`) && !activeModal()) {
-      renderHandoff({reviews: [], markdown: ''}, {title: '선택한 리뷰', machine: text, count: ids.length});
-      $('pending-dialog').showModal();
+      aiDelivery.showPreview('선택한 리뷰', {machine: text});
     }
   } catch (error) { notify(error.message, true); }
   finally { control.disabled = false; }
@@ -725,84 +780,20 @@ $('auto-refresh').onchange = event => {
 };
 document.addEventListener('visibilitychange', pollDisk);
 setInterval(pollDisk, 5000);
-bind($('compare-pins'), 'compare');
-$('compare-pins').onclick = () => { $('tools-menu').hidePopover(); compareOpen(); };
-bind($('help-shortcuts'), 'help');
+bindMore('compare-pins', 'compare');
+bindMore('help-shortcuts', 'help');
 bind($('audio-play'), 'play', {play: audio.toggle});
 bind(audio.muteButton, 'mute', {mute: audio.mute});
 for (const slot of ['a', 'b']) bind($(`play-${slot}`), `deck-${slot}`);
-const handoffLabels = {changes: '수정요청', hold: '보류', all: '전체 리뷰'};
-let handoffScope = 'changes', handoffRequest = 0, handoffMarkdown = '';
-function handoffCard(review) {
-  const card = el('article', 'handoff-card'), head = el('div', 'handoff-card-head'), status = el('span', 'handoff-status');
-  status.append(dot(review.status), el('span', '', statuses[review.status] ?? review.status));
-  head.append(el('h3', '', review.asset_id), status);
-  card.append(head, el('p', 'handoff-notes', review.notes || '리뷰 메모 없음'));
-  for (const item of review.markups) {
-    const row = el('div', 'handoff-attachment'), image = el('img'), body = el('div');
-    image.loading = 'lazy'; image.src = fileURL(item.path); image.alt = '';
-    body.append(attachmentBadge(el, item.kind), el('p', '', item.note || '첨부 메모 없음'), el('code', '', item.absolute_path));
-    row.append(image, body); card.append(row);
-  }
-  return card;
-}
-function renderHandoff({reviews, markdown}, {title, machine, count = reviews.length} = {}) {
-  const single = Boolean(title);
-  handoffMarkdown = markdown;
-  $('pending-title').textContent = title ?? 'AI 수정 요청 전달함';
-  $('pending-filters').hidden = single;
-  $('pending-guide').hidden = single || handoffScope !== 'changes' || count > 0;
-  $('pending-count').textContent = `${title ?? handoffLabels[handoffScope]} ${count}건`;
-  $('pending-cards').replaceChildren(...reviews.map(handoffCard));
-  $('pending-empty').hidden = single || handoffScope === 'changes' || count > 0;
-  $('pending-markdown-copy').disabled = !markdown;
-  $('pending-preview').hidden = true;
-  $('pending-preview').value = markdown;
-  $('pending-text').value = machine ?? JSON.stringify(reviews, null, 2);
-  $('pending-raw').open = machine !== undefined;
-  const filters = $('pending-filters').querySelectorAll('button');
-  for (const control of filters) pressed(control, control.dataset.status === handoffScope);
-}
-async function loadHandoff(status) {
-  const ticket = ++handoffRequest;
-  handoffScope = status;
-  renderHandoff({reviews: [], markdown: ''});
-  $('pending-guide').hidden = $('pending-empty').hidden = true;
-  $('pending-count').textContent = '저장된 리뷰를 불러오는 중…';
-  try {
-    const result = await api('/api/reviews/handoff?' + new URLSearchParams({status}));
-    if (ticket === handoffRequest) renderHandoff(result);
-  } catch (error) { if (ticket === handoffRequest) $('pending-count').textContent = error.message; }
-}
 async function copyAssetHandoff(id) {
   try {
     if (reviewWrite) await reviewWrite;
     const result = await api('/api/reviews/handoff?' + new URLSearchParams({id}));
     if (!await copy(result.markdown, '이 애셋의 저장된 수정 지시를 복사했습니다.') && !activeModal()) {
-      renderHandoff(result, {title: '이 애셋 수정 지시'});
-      $('pending-dialog').showModal();
-      showHandoffPreview();
+      aiDelivery.showPreview('이 애셋 수정 지시', {markdown: result.markdown, machine: JSON.stringify(result.reviews, null, 2)});
     }
   } catch (error) { notify(error.message, true); }
 }
-function showHandoffPreview() {
-  const field = $('pending-preview'); field.hidden = false; field.focus(); field.select();
-}
-function pendingCount() {
-  const count = assets.filter(asset => asset.status === 'changes').length;
-  $('pending-badge').textContent = count; $('pending-badge').hidden = !count;
-}
-$('pending').onclick = () => { $('pending-dialog').showModal(); loadHandoff('changes'); };
-$('pending-dialog').onclose = () => { if (!$('pending-dialog').open) handoffRequest++; };
-$('pending-filters').onclick = event => {
-  const status = event.target.closest('button')?.dataset.status;
-  if (status && status !== handoffScope) loadHandoff(status);
-};
-$('pending-close').onclick = () => $('pending-dialog').close();
-$('pending-markdown-copy').onclick = async () => {
-  if (!await copy(handoffMarkdown, '채팅용 수정 지시를 복사했습니다.')) showHandoffPreview();
-};
-$('pending-copy').onclick = () => copy($('pending-text').value, '기계용 JSON을 복사했습니다.');
 $('inbox').onclick = () => { $('tools-menu').hidePopover(); $('inbox-files').click(); };
 $('inbox-files').onchange = event => { ingest(event.target.files, {target: 'inbox'}); event.target.value = ''; };
 dropZone($('inbox'), files => ingest(files, {target: 'inbox'}));
@@ -814,14 +805,11 @@ const themes = {'cyberpunk': 'Cyberpunk', dark: 'Dark', forest: 'Forest', gray: 
 function theme(value) {
   const next = Object.hasOwn(themes, value) ? value : 'dark';
   document.documentElement.dataset.theme = next; preference('asset-hub-theme', next);
-  $('theme-button').title = `테마 · ${themes[next]}`;
-  for (const control of $('theme-menu').children) pressed(control, control.dataset.theme === next);
+  $('theme-select').value = next;
   if (modelActive()) stage.viewer().refreshLighting();
 }
-for (const [id, name] of Object.entries(themes)) {
-  const choice = button(name, () => { theme(id); $('theme-menu').hidePopover(); $('theme-button').focus(); });
-  choice.dataset.theme = id; $('theme-menu').append(choice);
-}
+$('theme-select').append(...Object.entries(themes).map(([id, name]) => opt(id, name)));
+$('theme-select').onchange = event => theme(event.target.value);
 theme(preference('asset-hub-theme'));
 function setInspector(show) {
   $('inspector').hidden = $('resizer').hidden = !show;
@@ -833,10 +821,15 @@ setInspector(preference('asset-hub-inspector') !== 'false');
 
 function setLayout(mode) {
   workspace.dataset.layout = mode;
-  $('layout-mode').value = mode; preference('asset-hub-layout', mode);
+  const toggle = $('layout-mode');
+  pressed(toggle, mode === 'grid');
+  toggle.textContent = mode === 'grid' ? '▤' : '▦';
+  toggle.title = mode === 'grid' ? '스튜디오 분할 보기' : '그리드 전용 보기';
+  toggle.setAttribute('aria-label', toggle.title);
+  preference('asset-hub-layout', mode);
   if (mode === 'grid') stage.viewer()?.turntable(false);
 }
-$('layout-mode').onchange = event => setLayout(event.target.value);
+$('layout-mode').onclick = () => setLayout(workspace.dataset.layout === 'studio' ? 'grid' : 'studio');
 setLayout(preference('asset-hub-layout') === 'grid' ? 'grid' : 'studio');
 function splitter(id, prop, fallback, min, max, position, axis, reverse = false) {
   const node = $(id);

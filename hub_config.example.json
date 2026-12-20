@@ -1,6 +1,7 @@
 {
   "title": "GameAssetHub",
   "state_dir": ".assethub",
+  "ai_dispatch": null,
   "roots": {
     "Assets": "assets",
     "Audio": "audio"

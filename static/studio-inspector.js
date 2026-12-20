@@ -5,7 +5,7 @@ const number = new Intl.NumberFormat('ko-KR', {maximumFractionDigits: 3});
 const colors = {0: 'Grayscale', 2: 'RGB', 3: 'Indexed', 4: 'Grayscale + Alpha', 6: 'RGBA'};
 const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|export[_. -]?report).*\.json$/i;
 
-export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, linksSection, uploadSection,
+export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
   stageNames, mutate, action, grow, star, getAsset}) {
   const info = $('inspector-info'), review = $('inspector-review'), footer = $('inspector-footer');
   const sync = $('sync-status'), reviewDot = $('review-dot');
@@ -135,12 +135,13 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     review.replaceChildren();
     if (data) {
       const stages = el('div', 'stages'); for (const stage of data.stages) stages.append(el('span', 'stage', stageNames[stage]));
-      review.append(stages, reviewSection(data));
+      review.append(reviewSection(data));
+      if (stages.childElementCount) review.append(reviewExtra('작업 단계', stages));
       const links = linksSection(data);
-      if (links) review.append(links);
+      if (links) review.append(reviewExtra('외부 연결', links));
       if (data.warnings.length) review.append(el('p', 'banner', data.warnings.join(' · ')));
     } else review.append(el('p', 'section-info', error ?? '이 위치에는 연결된 애셋 리뷰가 없습니다.'));
-    if (address || data?.writable) review.append(uploadSection(data, address));
+    if (address || data?.writable) review.append(reviewExtra('파일 가져오기', uploadSection(data, address)));
     paintTags(); paintFooter(); paintModel(); text();
     const starButton = info.querySelector('[data-star-owner]');
     if (starButton && owner) { starButton.textContent = owner.starred ? '♥' : '♡'; pressed(starButton, owner.starred); }

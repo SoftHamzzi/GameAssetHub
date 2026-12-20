@@ -47,7 +47,7 @@ Copy [`hub_config.example.json`](hub_config.example.json) to `hub_config.json` a
 
 Run `python server.py` without `--dir`. It looks for `hub_config.json` in the working directory, then next to the script. Without config, it browses the working directory, excluding hidden folders, `node_modules`, and `__pycache__`. Library paths are relative to the project root and must not overlap. By default, the config folder is the project root; use `--config path/to/hub_config.json` to select a file or `--repo-root path/to/project` to set another base. An embedded legacy config beside the script can infer the enclosing Git checkout.
 
-`state_dir` may be project-relative or absolute. It stores `reviews.json`, `markups/`, `thumbs/`, `collections.json`, and `saved_filters.json`. Back up the state directory if you want to keep reviews, attachments, and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. If an existing project uses `_AssetHub/reviews.json` or `organization.json`, the old files are read until their replacement state is first written; they are not modified.
+`state_dir` may be project-relative or absolute. It stores `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, and `saved_filters.json`. Back up the state directory to keep reviews, attachments and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. Older `reviews.json` in the state directory, `_AssetHub/reviews.json`, and `organization.json` are read until their replacement is first written and are not modified.
 
 **Optional Unreal Engine integration:** instead of `roots`, you can configure any of `source_art`, `source_audio`, and `art_docs` for the legacy layout. With either root format, add `qa` (manifest directory), `content` (the UE Content directory), or both to show **리뷰 · UE**. Only `qa` enables reading `ContentPaths.json`, `C3_ItemModels.json`, and `C4_DeviceModels.json`; `content` lets the hub check package presence on disk. With neither key, there is no Unreal section or sync indicator. Linking is read-only and does not import assets or validate them in the engine.
 
@@ -61,10 +61,35 @@ Run `python server.py` without `--dir`. It looks for `hub_config.json` in the wo
 
 ## AI Review Handoff
 
-1. In **리뷰** (Review), select **수정요청** (Changes requested), describe the issue and expected result, and add sketches or reference images if useful.
-2. Click **리뷰 저장** (Save review). Attachments do not change the review status on their own.
-3. Open **AI 전달** (AI Handoff). Copy the Markdown instructions for your chat, or use the JSON output for tooling. You can also copy instructions for just the selected asset. `GET /api/reviews/pending` returns saved changes-requested reviews.
-4. Share only what you intend. Handoff output includes saved notes and can list **absolute local paths** for source files and attachments. It does not send anything to an AI provider; a tool on another machine cannot resolve your local paths automatically.
+1. In **리뷰** (Review), write the issue and expected result. The first note or attachment switches an unreviewed asset to **수정요청** (Changes requested). Add a sketch, photo, or reference through **+ 첨부**; attachments save immediately. Save the note and status with **리뷰 저장** or `Ctrl+Enter`.
+2. Saved Changes requested and Hold reviews that haven't been sent count toward the red badge. Open your AI CLI in [Tern](https://github.com/stencil-hq/tern) with the project as its working directory and make sure the native `tern` executable is on `PATH`.
+3. Click **AI 전달** (Send to AI) to paste and submit the queued reviews to the recommended live project block. Open **▾** to inspect or change the target, resend one review, or **프롬프트 복사** (Copy prompt). After pasting manually, click **복사한 리뷰 전달 완료** (Mark copied reviews sent). Editing a pending review queues it again.
+4. The prompt contains saved notes, relative asset paths and **absolute local attachment paths**, not the attachment bytes. Send to a trusted target. A “sent” result means Tern accepted paste and Enter, or a configured webhook returned success; it does not mean the AI read or completed the work.
+
+No Tern connection is required for manual copy or MCP. Tern discovery uses the window selected by `tern ls` and doesn't automatically send to an unrelated project or a generic terminal. A configured `ai_dispatch` can instead offer an explicitly selected webhook target. Replace the example's `null` with `{"webhook_url":"https://example.com/review-inbox","label":"Team AI"}` to enable it. The hub posts JSON `{"text":"..."}` to the exact URL without following redirects. Use HTTPS (loopback HTTP is allowed for local services), without URL credentials, a query, or a fragment.
+
+For local automation, `GET /api/ai/status` lists available targets and queue counts; `GET /api/reviews` lists queue entries. `POST /api/ai/send` accepts `target_id`, `status`, `unsent_only`, `asset_ids` and `dry_run`. A dry run returns the prompt and `review_versions` without sending anything; after manual delivery, post `{"mark_sent":true,"review_versions":...}` to mark only those versions. `GET /api/ai/mcp-config` returns the same snippets as the dialog. Mutating requests need `X-Asset-Hub: 1`, like other hub API writes.
+
+### Connect over MCP
+
+Open **AI 연결 · 전달함 → MCP 연결 설정** (AI Delivery → MCP setup) and copy the snippet for your client. Merge it into that client's MCP configuration and reload the client:
+
+| Client | Configuration |
+| --- | --- |
+| omp | `.omp/mcp.json` |
+| Claude Code | `.mcp.json` |
+| Codex | `~/.codex/config.toml` (TOML) |
+| Cursor | `.cursor/mcp.json` |
+
+To print a JSON config from the command line:
+
+```bash
+python -B mcp_server.py --config path/to/hub_config.json --print-config claude
+```
+
+Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, use the dialog's native TOML snippet if editing `config.toml` directly. The MCP process uses Python 3.11+ with no packages to install. It accepts standard newline-delimited JSON and `Content-Length`-framed stdio on MCP `2024-11-05` or `2025-03-26`. Config lookup is `--config`, then `GAMEASSETHUB_CONFIG`, then `hub_config.json` under `--root` or beside the script. Pass `--root` if the web server uses `--repo-root`; the generated snippets preserve the web server's active project and state settings.
+
+The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
 
 ## Keyboard shortcuts
 

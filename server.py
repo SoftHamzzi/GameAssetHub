@@ -17,23 +17,25 @@ import stat
 import struct
 import subprocess
 import tempfile
-from threading import RLock
+from threading import Lock, RLock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import webbrowser
 import zlib
 
+from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt
 from batch_tools import FileTools, Organization, checked_location, checked_path, open_record
 from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, FolderBrowser, HubError, Paths, catalog_signature, directory_tree, is_text, read_json,
                      relative_parts, visible_ref)
+from hub_config import cli_overrides, mcp_snippets
 from image_headers import PNG_COLORS, image_header
 from thumbnails import (MAX_THUMB, ThumbnailCache, ThumbnailLocationError, extract_blend_preview,
                         glb_key, thumb_key)
 
 HOME = Path(__file__).resolve().parent
-STATUS_LABELS = {'unreviewed': '미검토', 'approved': '승인', 'changes': '수정요청', 'hold': '보류'}
 STATUSES = STATUS_LABELS.keys()
-ATTACHMENT_LABELS = {'3d_sketch': '3D 스케치', 'image_markup': '그림 마크업', 'reference': '레퍼런스', 'photo': '사진'}
+PENDING_STATUSES = frozenset(('changes', 'hold'))
+REVIEW_FILE = '.asset_hub_reviews.json'
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
@@ -44,7 +46,7 @@ STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
-          '/review-attachments.js': 'review-attachments.js'}
+          '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js'}
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg',
          '.flac': 'audio/flac', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
          '.obj': 'text/plain', '.mtl': 'text/plain', '.fbx': 'application/octet-stream', '.tga': 'image/x-tga',
@@ -315,11 +317,20 @@ def iso_time(value=None):
 
 def review_event(previous, fields):
     event = {**fields, 'updated_at': iso_time()}
-    return {**previous, **event, 'history': [*previous.get('history', [])[-9:], event]}
+    return {**previous, **event, 'sent_at': None, 'history': [*previous.get('history', [])[-9:], event]}
+
+
+def review_counts(reviews):
+    pending = unsent = 0
+    for review in reviews.values():
+        if review.get('status') in ('changes', 'hold'):
+            pending += 1
+            unsent += not review.get('sent_at')
+    return dict(pending_count=pending, unsent_count=unsent)
 
 
 class Hub:
-    def __init__(self, paths):
+    def __init__(self, paths, config_path=None, *, state_override=None, title_override=None):
         self.paths = paths
         self.snapshot = None
         self.lock = RLock()
@@ -327,6 +338,10 @@ class Hub:
         self.file_tools = FileTools(paths, self.organization)
         self.thumbs = ThumbnailCache(paths.state_dir / 'thumbs')
         self.blend_lock = RLock()
+        self.dispatch_lock = Lock()
+        self.bridge = AIBridge(paths.repo, paths.ai_dispatch)
+        self.config_path = config_path
+        self.mcp_configs = mcp_snippets(paths.repo, config_path, state_dir=state_override, title=title_override)
 
     def config(self):
         return dict(title=self.paths.title, ue_enabled=self.paths.ue_enabled, markup_prefix=self.paths.markup_prefix)
@@ -413,17 +428,48 @@ class Hub:
                     temp.unlink(missing_ok=True)
 
     def review_path(self, *, read=False):
-        root = self.paths.state_dir
-        path, info = checked_location(root / 'reviews.json', root, allow_missing=True)
+        state = self.paths.state_dir
+        path, info = checked_location(state / REVIEW_FILE, state, allow_missing=True)
         if info is None and read:
-            # Read old state in place until the first write to the configured store.
-            root = self.paths.legacy_review_dir
-            path, info = checked_location(root / 'reviews.json', self.paths.repo, allow_missing=True)
+            # Read old state in place until the first write to the canonical store.
+            for folder, anchor in ((state, state), (self.paths.legacy_review_dir, self.paths.repo)):
+                old_path, old_info = checked_location(folder / 'reviews.json', anchor, allow_missing=True)
+                if old_info is not None:
+                    path, info = old_path, old_info
+                    break
         if info is not None and not stat.S_ISREG(info.st_mode):
             raise HubError(403, '리뷰 저장 위치는 일반 파일이어야 합니다.')
         return path
 
+    @contextmanager
+    def review_transaction(self, *, write=False):
+        # HTTP and stdio may write from different processes. The lock file stays in place
+        # while the JSON file is atomically replaced. Reads don't create state.
+        with self.lock:
+            state = self.paths.state_dir
+            path, info = checked_location(state / '.reviews.lock', state, allow_missing=True)
+            if info is None and not write:
+                yield
+                return
+            if info is not None and not stat.S_ISREG(info.st_mode):
+                raise HubError(403, '리뷰 잠금 위치는 일반 파일이어야 합니다.')
+            if write:
+                state.mkdir(parents=True, exist_ok=True)
+            with path.open('a+b' if write else 'rb') as latch:
+                if os.name == 'nt':
+                    import msvcrt
+                    latch.seek(0)
+                    msvcrt.locking(latch.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(latch.fileno(), fcntl.LOCK_EX)
+                yield
+
     def reviews(self):
+        with self.review_transaction():
+            return self.read_reviews()
+
+    def read_reviews(self):
         try:
             reviews = read_json(self.review_path(read=True))
         except FileNotFoundError:
@@ -461,17 +507,36 @@ class Hub:
                 not isinstance(tags, list) or len(tags) > 16 or
                 any(not valid_tag(tag) for tag in tags)):
             raise HubError(400, '리뷰 상태, 메모(12,000자) 또는 태그(16개, 각 32자)를 확인하세요.')
-        with self.lock:
-            reviews = self.reviews()
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
             previous = reviews.get(asset.id, {})
             if data.get('base_updated_at') != previous.get('updated_at'):
                 raise HubError(409, '다른 곳에서 리뷰를 저장했습니다. 메모를 복사한 뒤 새로고침하세요.')
             fields = dict(status=status, notes=notes.strip(), tags=sorted({tag.strip() for tag in tags}),
                           starred=previous.get('starred') is True)
             if previous and review_fields(previous) == fields:
-                return {**previous, **fields}
-            record = review_event(previous, fields)
-            reviews[asset.id] = record
+                record = previous
+            else:
+                record = reviews[asset.id] = review_event(previous, fields)
+                self.write_reviews(reviews)
+            return record, review_counts(reviews)
+
+    def update_review_status(self, asset_id, status, note=None, append_note=False):
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            previous = reviews.get(asset_id, {})
+            fields = review_fields(previous)
+            fields['status'] = status
+            if note is not None:
+                note = note.strip()
+                if append_note:
+                    note = '\n'.join(part for part in (fields['notes'], note) if part)
+                if len(note) > 12000:
+                    raise HubError(400, '리뷰 메모는 12,000자까지 저장할 수 있습니다.')
+                fields['notes'] = note
+            if previous and review_fields(previous) == fields:
+                return previous
+            record = reviews[asset_id] = review_event(previous, fields)
             self.write_reviews(reviews)
             return record
 
@@ -492,9 +557,9 @@ class Hub:
         add_tag = data.get('add_tag', '').strip()
         remove_tag = data.get('remove_tag', '').strip()
         patch = {key: data[key] for key in fields & {'status', 'starred'}}
-        with self.lock:
-            ids = self.review_asset_ids(data)
-            reviews = self.reviews()
+        ids = self.review_asset_ids(data)
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
             result = {}
             updated = 0
             for asset_id in ids:
@@ -521,7 +586,7 @@ class Hub:
                     result[asset_id] = {**previous, **before}
             if updated:
                 self.write_reviews(reviews)
-            return {'reviews': result, 'updated': updated}
+            return {'reviews': result, 'updated': updated, **review_counts(reviews)}
 
     def export_reviews(self, data):
         ids = self.review_asset_ids(data)
@@ -568,12 +633,15 @@ class Hub:
         if content_type not in ATTACHMENT_EXT:
             raise HubError(415, 'PNG, JPEG, WebP 이미지만 첨부할 수 있습니다.')
         data = image_upload(body, length, content_type)
-        with self.lock:
+        with self.review_transaction(write=True):
             folder, info = checked_location(self.paths.markup_dir, self.paths.state_dir, allow_missing=True)
             if info is not None and not stat.S_ISDIR(info.st_mode):
                 raise HubError(403, '첨부 저장 위치는 실제 폴더여야 합니다.')
-            reviews = self.reviews()
-            record = reviews.setdefault(asset.id, review_fields({}))
+            reviews = self.read_reviews()
+            previous = reviews.get(asset.id, {})
+            review = review_fields(previous)
+            if review['status'] == 'unreviewed':
+                review['status'] = 'changes'
             folder.mkdir(parents=True, exist_ok=True)
             slug = safe_name(re.sub(r'[^\w-]+', '_', asset.id)[:80])
             stem = f'{slug}_{datetime.now():%Y%m%d_%H%M%S}'
@@ -582,13 +650,15 @@ class Hub:
             with staged_image(folder, data) as temp:
                 path = numbered_file(temp, folder, names)
                 entry = dict(path=self.paths.markup_prefix + path.name, **fields, created_at=iso_time())
-                record['markups'] = [*record.get('markups', []), entry]
+                record = reviews[asset.id] = review_event(previous, review)
+                record['markups'] = [*previous.get('markups', []), entry]
                 try:
                     self.write_reviews(reviews)
                 except (OSError, HubError):
                     path.unlink()
                     raise
-            return dict(attachment=entry, markups=record['markups'], status=record.get('status', 'unreviewed'))
+            return dict(attachment=entry, markups=record['markups'], status=record['status'], review=record,
+                        previous_updated_at=previous.get('updated_at'), **review_counts(reviews))
 
     def change_attachment(self, data, delete=False):
         asset = self.catalog().asset(data.get('asset_id'))
@@ -601,16 +671,19 @@ class Hub:
             raise HubError(403, '이 위치에서는 첨부 파일을 삭제할 수 없습니다.')
         if not (delete or detach):
             fields = self.attachment_fields(data)
-        with self.lock:
-            reviews = self.reviews()
-            record = reviews.get(asset.id, {})
-            previous = record.get('markups', [])
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            original = reviews.get(asset.id, {})
+            previous = original.get('markups', [])
             entry = next((item for item in previous if item['path'] == ref), None)
             if entry is None:
                 raise HubError(404, '이 애셋의 리뷰 첨부가 아닙니다.')
+            record = original
             if not (delete or detach):
-                entry.update(fields)
-                self.write_reviews(reviews)
+                if any(entry.get(key) != value for key, value in fields.items()):
+                    record = reviews[asset.id] = review_event(original, review_fields(original))
+                    record['markups'] = [{**item, **fields} if item is entry else item for item in previous]
+                    self.write_reviews(reviews)
             else:
                 # Legacy attachments can be detached, but their source files are never unlinked.
                 path = None
@@ -624,16 +697,113 @@ class Hub:
                     if any(other_id != asset.id and any(item['path'] == ref for item in other.get('markups', []))
                            for other_id, other in reviews.items()):
                         raise HubError(409, '다른 리뷰가 사용 중인 첨부 파일입니다.')
+                record = reviews[asset.id] = review_event(original, review_fields(original))
                 record['markups'] = [item for item in previous if item['path'] != ref]
                 self.write_reviews(reviews)
                 if path is not None:
                     try:
                         path.unlink()
                     except OSError:
-                        record['markups'] = previous
+                        reviews[asset.id] = original
                         self.write_reviews(reviews)
                         raise
-            return dict(markups=record['markups'])
+            return dict(markups=record['markups'], review=record, previous_updated_at=original.get('updated_at'),
+                        **review_counts(reviews))
+
+    def review_attachments(self, record):
+        attachments = []
+        for item in record.get('markups', []):
+            try:
+                if self.paths.attachment_root(item['path']):
+                    attachments.append({**item, 'absolute_path': str(self.paths.media(item['path']))})
+            except HubError:
+                continue
+        return attachments
+
+    def review_rows(self, status='pending', include_attachments=True, unsent_only=False, asset_ids=None,
+                    *, catalog=None, reviews=None):
+        if status not in (*STATUSES, 'pending', 'all'):
+            raise HubError(400, '전달할 리뷰 상태를 확인하세요.')
+        catalog = self.catalog() if catalog is None else catalog
+        reviews = self.reviews() if reviews is None else reviews
+        rows = []
+        for asset_id, record in reviews.items():
+            if asset_ids is not None and asset_id not in asset_ids:
+                continue
+            fields = review_fields(record)
+            value = fields['status']
+            if value not in STATUSES or (status == 'pending' and value not in PENDING_STATUSES
+                                         or status not in ('all', 'pending') and status != value):
+                continue
+            if unsent_only and (value not in PENDING_STATUSES or record.get('sent_at')):
+                continue
+            asset = catalog.assets.get(asset_id)
+            row = dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id, status=value,
+                       note=fields['notes'], tags=fields['tags'], updated_at=record.get('updated_at'),
+                       sent_at=record.get('sent_at'))
+            if include_attachments:
+                row['attachments'] = self.review_attachments(record)
+            rows.append(row)
+        return sorted(rows, key=lambda row: (not row['sent_at'], row['updated_at'] or ''), reverse=True)
+
+    def ai_status(self):
+        targets = self.bridge.targets()
+        return dict(targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
+                    mcp_configs=self.mcp_configs, **review_counts(self.reviews()))
+
+    def mark_reviews_sent(self, versions):
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            stamp = iso_time()
+            count = 0
+            for asset_id, version in versions.items():
+                entry = reviews.get(asset_id)
+                if entry is not None and entry.get('updated_at') == version:
+                    entry['sent_at'] = stamp
+                    count += 1
+            if count:
+                self.write_reviews(reviews)
+            return count, review_counts(reviews)
+
+    def ai_send(self, data):
+        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
+        target_id, status = data.get('target_id'), data.get('status', 'pending')
+        dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
+        unsent_only = data.get('unsent_only', status == 'pending')
+        ids, expected = data.get('asset_ids'), data.get('review_versions')
+        if (data.keys() - args or not isinstance(status, str) or status not in (*STATUSES, 'pending', 'all')
+                or any(type(flag) is not bool for flag in (dry_run, mark_sent, unsent_only))
+                or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
+                or ('asset_ids' in data and (not isinstance(ids, list) or not ids
+                                            or any(not isinstance(item, str) for item in ids)))
+                or ('review_versions' in data and not mark_sent)
+                or (mark_sent and (dry_run or target_id is not None or not isinstance(expected, dict) or not expected
+                                   or any(value is not None and not isinstance(value, str) for value in expected.values())))):
+            raise HubError(400, 'AI 전달 요청을 확인하세요.')
+        if mark_sent:
+            stamped, counts = self.mark_reviews_sent(expected)
+            return dict(ok=True, sent_count=stamped, target_label=None, prompt='', mode='mark_sent', **counts)
+        if not self.dispatch_lock.acquire(blocking=False):
+            raise HubError(409, '앞선 AI 전달이 끝난 뒤 다시 시도하세요.')
+        try:
+            reviews = self.reviews()
+            rows = self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None, reviews=reviews)
+            versions = {row['asset_id']: row['updated_at'] for row in rows}
+            prompt = build_prompt(rows)
+            result = dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
+                          review_versions=versions, **review_counts(reviews))
+            if dry_run or not rows:
+                return dict(result, mode='dry_run' if dry_run else 'empty')
+            if target_id is None:
+                target_id = next((target['id'] for target in self.bridge.targets() if target['recommended']), None)
+            if target_id is None:
+                return dict(result, mode='no_target')
+            target = self.bridge.send(target_id, prompt)
+            stamped, counts = self.mark_reviews_sent(versions)
+            return {**result, **counts, 'sent_count': len(rows), 'stamped_count': stamped,
+                    'target_label': target['label'], 'mode': target['provider']}
+        finally:
+            self.dispatch_lock.release()
 
     def review_handoff(self, status, asset_id=None):
         if status not in ('changes', 'hold', 'all'):
@@ -656,15 +826,7 @@ class Hub:
                     if file['kind'] in ('blend', 'model', 'image', 'audio', 'video', 'text', 'manifest'):
                         primary.setdefault(file['kind'], str(self.paths.repo / file['path']))
             sources = list(primary.values())
-            attachments = []
-            for item in record.get('markups', []):
-                try:
-                    if not self.paths.attachment_root(item['path']):
-                        continue
-                    path = self.paths.media(item['path'])
-                except HubError:
-                    continue
-                attachments.append({**item, 'absolute_path': str(path)})
+            attachments = self.review_attachments(record)
             rows.append(dict(asset_id=key, **fields, sources=sources, markups=attachments,
                              updated_at=record.get('updated_at'), history=record.get('history', [])))
             markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}',
@@ -847,9 +1009,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key.replace('_', '-'), value)
         self.end_headers()
 
-    def send_json(self, status, value):
+    def send_json(self, status, value, **headers):
         data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        self.send_common(status, 'application/json; charset=utf-8', len(data))
+        self.send_common(status, 'application/json; charset=utf-8', len(data), **headers)
         if self.command != 'HEAD':
             self.wfile.write(data)
 
@@ -975,7 +1137,11 @@ class Handler(BaseHTTPRequestHandler):
                             raise HubError(400, '올바른 썸네일 PNG를 전송하세요.')
                     self.send_json(201, {'cached': True})
                 elif path == '/api/review':
-                    self.send_json(200, hub.save_review(self.read_body()))
+                    record, counts = hub.save_review(self.read_body())
+                    self.send_json(200, record, X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
+                                   X_Asset_Hub_Pending_Count=str(counts['pending_count']))
+                elif path == '/api/ai/send':
+                    self.send_json(200, hub.ai_send(self.read_body()))
                 elif path == '/api/reviews/batch':
                     self.send_json(200, hub.batch_reviews(self.read_body()))
                 elif path == '/api/reviews/export':
@@ -1068,16 +1234,25 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/file-context':
                 self.send_json(200, hub.file_context(query.get('id'), query.get('path')))
             elif path == '/api/catalog/signature':
-                self.send_json(200, catalog_signature(hub.paths))
+                self.send_json(200, {**catalog_signature(hub.paths), **review_counts(hub.reviews())})
             elif path == '/api/assets':
                 catalog = hub.catalog(refresh=query.get('refresh') != '0')
                 reviews = hub.reviews()
                 self.send_json(200, dict(assets=[a.summary(reviews.get(a.id, {})) for a in catalog.assets.values()],
                                          counts=catalog.counts(), folder_tree=catalog.folder_tree, signature=catalog.signature,
-                                         ue_sync=catalog.sync_status, warnings=catalog.warnings, **hub.config()))
+                                         ue_sync=catalog.sync_status, warnings=catalog.warnings, **hub.config(),
+                                         **review_counts(reviews)))
             elif path == '/api/asset':
                 asset_id = query.get('id')
                 self.send_json(200, hub.catalog().detail(asset_id, hub.reviews().get(asset_id, {})))
+            elif path == '/api/ai/status':
+                self.send_json(200, hub.ai_status())
+            elif path == '/api/ai/mcp-config':
+                self.send_json(200, hub.mcp_configs)
+            elif path == '/api/reviews':
+                reviews = hub.reviews()
+                self.send_json(200, dict(reviews=hub.review_rows(query.get('status', 'pending'), reviews=reviews),
+                                         **review_counts(reviews)))
             elif path == '/api/reviews/pending':
                 self.send_json(200, {k: v for k, v in sorted(hub.reviews().items()) if v.get('status') == 'changes'})
             elif path == '/api/reviews/handoff':
@@ -1105,8 +1280,8 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_DELETE = dispatch
 
 
-def create_server(repo, port=8765, config=None):
-    hub = Hub(Paths(repo, config))
+def create_server(repo, port=8765, config=None, *, config_path=None, state_override=None, title_override=None):
+    hub = Hub(Paths(repo, config), config_path, state_override=state_override, title_override=title_override)
     stop = min(port + 32, 65536) if port else 1
     for candidate in range(port, stop):
         try:
@@ -1136,10 +1311,10 @@ def main():
         parser.error('--dir cannot be combined with --config or --repo-root')
     try:
         cwd = Path.cwd()
+        config_path = args.config
         if args.dir is not None:
             repo, config = args.dir, {}
         else:
-            config_path = args.config
             if config_path is None:
                 config_path = next((folder / 'hub_config.json' for folder in (args.repo_root or cwd, HOME)
                                     if (folder / 'hub_config.json').is_file()), None)
@@ -1152,11 +1327,9 @@ def main():
                 repo = next((folder for folder in HOME.parents if (folder / '.git').exists()), HOME)
         if not repo.is_dir():
             raise ValueError(f'Asset directory does not exist: {repo}')
-        if args.state_dir is not None:
-            config['state_dir'] = args.state_dir
-        if args.title is not None:
-            config['title'] = args.title
-        server = create_server(repo, args.port, config)
+        config = cli_overrides(config, args.state_dir, args.title)
+        server = create_server(repo, args.port, config, config_path=config_path.resolve() if config_path else None,
+                               state_override=args.state_dir, title_override=args.title)
     except (HubError, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'GameAssetHub: {exc}\n')
     with server:

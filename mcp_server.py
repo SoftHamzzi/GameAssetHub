@@ -1,0 +1,341 @@
+"""GameAssetHub's dependency-free MCP server. Stdout is reserved for JSON-RPC."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, catalog_signature, read_json, relative_parts
+from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
+from server import Hub, STATUSES, review_counts, review_fields
+
+VERSIONS = ('2025-03-26', '2024-11-05')
+REVIEW_STATUSES = list(STATUSES)
+SCOPES = [*REVIEW_STATUSES, 'pending', 'all']
+SORTS = ['mtime-desc', 'mtime-asc', 'name-asc', 'name-desc', 'size-desc', 'size-asc', 'status']
+MAX_FRAME = 8 * 1024 * 1024
+
+
+def string(**fields):
+    return dict(type='string', **fields)
+
+
+def boolean(default):
+    return dict(type='boolean', default=default)
+
+
+def tool(name, description, properties=None, required=()):
+    schema = dict(type='object', properties=properties or {}, additionalProperties=False)
+    if required:
+        schema['required'] = list(required)
+    return dict(name=name, description=description, inputSchema=schema)
+
+
+ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-relative folder/file, or absolute local path.')
+TOOLS = [
+    tool('list_pending_reviews', 'List saved reviews, with local attachment paths and delivery timestamps.', {
+        'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; all includes every saved status.'),
+        'include_attachments': boolean(True), 'unsent_only': boolean(False),
+    }),
+    tool('get_asset_review', 'Read full catalog metadata, the saved review, and local attachments.',
+         {'asset_id_or_path': ASSET_REF}, ('asset_id_or_path',)),
+    tool('update_review_status', 'Set a review status and optionally replace or append its note.', {
+        'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
+        'note': {'type': ['string', 'null'], 'maxLength': 12000, 'default': None}, 'append_note': boolean(False),
+    }, ('asset_id_or_path', 'status')),
+    tool('list_assets', 'Search the catalog by folder, file kind, name, path, or review tag.', {
+        'folder': string(default='', maxLength=4096), 'kind': string(default='', maxLength=64),
+        'query': string(default='', maxLength=512), 'sort': string(enum=SORTS, default='mtime-desc'),
+        'limit': dict(type='integer', minimum=1, maximum=500, default=50),
+    }),
+    tool('get_hub_status', 'Show project/library roots, catalog and queue counts, and effective configuration.'),
+]
+SCHEMAS = {entry['name']: entry['inputSchema'] for entry in TOOLS}
+
+
+class RPCError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def tool_arguments(schema, supplied):
+    if not isinstance(supplied, dict) or supplied.keys() - schema['properties'].keys():
+        raise RPCError(-32602, 'Unexpected tool arguments')
+    if set(schema.get('required', ())) - supplied.keys():
+        raise RPCError(-32602, 'Missing required tool arguments')
+    types = {'string': str, 'boolean': bool, 'integer': int, 'null': type(None)}
+    for name, value in supplied.items():
+        spec = schema['properties'][name]
+        allowed = spec['type'] if isinstance(spec['type'], list) else [spec['type']]
+        if (type(value) not in [types[kind] for kind in allowed] or 'enum' in spec and value not in spec['enum'] or
+                isinstance(value, str) and not spec.get('minLength', 0) <= len(value) <= spec.get('maxLength', MAX_FRAME) or
+                type(value) is int and not spec.get('minimum', value) <= value <= spec.get('maximum', value)):
+            raise RPCError(-32602, f'Invalid argument: {name}')
+    return supplied
+
+
+class Tools:
+    def __init__(self, hub):
+        self.hub = hub
+
+    def catalog(self):
+        hub = self.hub
+        if hub.snapshot is not None and hub.snapshot.signature == catalog_signature(hub.paths)['signature']:
+            return hub.snapshot
+        return hub.catalog(refresh=True)
+
+    def relative_ref(self, ref):
+        path = Path(ref)
+        if path.is_absolute():
+            try:
+                ref = path.relative_to(self.hub.paths.repo).as_posix()
+            except ValueError as exc:
+                raise HubError(404, 'The path is outside this GameAssetHub project.') from exc
+        elif os.name == 'nt':
+            ref = ref.replace('\\', '/')
+        if ref != '.':
+            relative_parts(ref)
+        return os.path.normcase(ref)
+
+    def asset_id(self, catalog, ref):
+        if ref in catalog.assets:
+            return ref
+        path = self.relative_ref(ref)
+        matches = [asset.id for asset in catalog.assets.values()
+                   if os.path.normcase(asset.folder_ref) == path or
+                   any(os.path.normcase(file['path']) == path for file in asset.files)]
+        if len(matches) != 1:
+            raise HubError(404 if not matches else 409, 'Use an asset ID or a path that identifies exactly one asset.')
+        return matches[0]
+
+    def list_pending_reviews(self, status='changes', include_attachments=True, unsent_only=False):
+        return {'reviews': self.hub.review_rows(status, include_attachments, unsent_only, catalog=self.catalog())}
+
+    def get_asset_review(self, asset_id_or_path):
+        catalog = self.catalog()
+        asset_id = self.asset_id(catalog, asset_id_or_path)
+        record = self.hub.reviews().get(asset_id, {})
+        asset = catalog.detail(asset_id, record)
+        del asset['review']
+        return dict(asset=asset, review=self.review(record), attachments=self.hub.review_attachments(record))
+
+    def update_review_status(self, asset_id_or_path, status, note=None, append_note=False):
+        asset_id = self.asset_id(self.catalog(), asset_id_or_path)
+        record = self.hub.update_review_status(asset_id, status, note, append_note)
+        return dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
+
+    @staticmethod
+    def review(record):
+        return {**record, **review_fields(record), 'note': record.get('notes', ''),
+                'sent_at': record.get('sent_at'), 'updated_at': record.get('updated_at')}
+
+    def list_assets(self, folder='', kind='', query='', sort='mtime-desc', limit=50):
+        folder = self.relative_ref(folder) if folder else ''
+        terms = query.casefold().split()
+        kind = kind.casefold()
+        catalog = self.catalog()
+        reviews = self.hub.reviews()
+
+        def within(ref):
+            ref = os.path.normcase(ref)
+            return ref == folder or ref.startswith(folder + os.sep)
+
+        def matches(asset):
+            if folder not in ('', '.') and not (within(asset.folder_ref) or within(asset.id) or
+                                                 any(within(ref) for ref in asset.folders)):
+                return False
+            if kind and not any(kind in (file['kind'], BROWSE_KINDS.get(file['kind']), file['ext'],
+                                         'image' if file['ext'] in IMAGE_SOURCES else None) for file in asset.files):
+                return False
+            if not terms:
+                return True
+            review = reviews.get(asset.id, {})
+            searchable = ' '.join((asset.id, asset.name, asset.folder_ref, *review.get('tags', ()),
+                                   *(file['path'] for file in asset.files))).casefold()
+            return all(term in searchable for term in terms)
+
+        def key(asset):
+            if sort.startswith('name'):
+                return asset.name.casefold()
+            if sort.startswith('size'):
+                return sum(file['size'] for file in asset.files)
+            if sort == 'status':
+                return -REVIEW_RANK.get(reviews.get(asset.id, {}).get('status', 'unreviewed'), 0)
+            return max(file['mtime'] for file in asset.files)
+
+        assets = sorted(filter(matches, catalog.assets.values()), key=key, reverse=sort.endswith('-desc'))
+        return dict(assets=[asset.summary(reviews.get(asset.id, {})) for asset in assets[:limit]], total=len(assets))
+
+    def get_hub_status(self):
+        hub = self.hub
+        paths, catalog = hub.paths, self.catalog()
+        return dict(root=str(paths.repo), roots={name: str(root) for name, root in paths.libraries.values()},
+                    asset_count=len(catalog.assets), counts=catalog.counts(), **review_counts(hub.reviews()),
+                    config={**hub.config(), 'config_path': str(hub.config_path) if hub.config_path else None,
+                            'state_dir': str(paths.state_dir), 'review_store': str(hub.review_path(read=True)),
+                            'custom_dispatch': bool(paths.ai_dispatch)})
+
+
+def error_response(request_id, code, message):
+    return dict(jsonrpc='2.0', id=request_id, error=dict(code=code, message=message))
+
+
+class MCP:
+    def __init__(self, tools):
+        self.tools = tools
+
+    def call(self, method, params):
+        if method == 'initialize':
+            requested = params.get('protocolVersion')
+            return dict(protocolVersion=requested if requested in VERSIONS else VERSIONS[0],
+                        capabilities={'tools': {}}, serverInfo=dict(name=TOOL_NAME, version='1.0.0'))
+        if method == 'ping':
+            return {}
+        if method == 'tools/list':
+            return {'tools': TOOLS}
+        if method == 'tools/call':
+            name = params.get('name')
+            if not isinstance(name, str) or name not in SCHEMAS:
+                raise RPCError(-32602, 'Unknown tool')
+            supplied = tool_arguments(SCHEMAS[name], params.get('arguments', {}))
+            try:
+                result = getattr(self.tools, name)(**supplied)
+            except HubError as exc:
+                return dict(content=[dict(type='text', text=str(exc))], isError=True)
+            return dict(content=[dict(type='text', text=json.dumps(result, ensure_ascii=False, separators=(',', ':')))])
+        raise RPCError(-32601, 'Method not found')
+
+    def dispatch_one(self, request):
+        if not isinstance(request, dict) or request.get('jsonrpc') != '2.0' or not isinstance(request.get('method'), str):
+            return error_response(None, -32600, 'Invalid request')
+        if 'id' not in request:
+            # MCP initialized/cancelled notifications and future notifications have no response.
+            return None
+        request_id = request['id']
+        if request_id is not None and type(request_id) not in (int, str):
+            return error_response(None, -32600, 'Invalid request ID')
+        params = request.get('params', {})
+        if not isinstance(params, dict):
+            return error_response(request_id, -32602, 'Expected object parameters')
+        try:
+            return dict(jsonrpc='2.0', id=request_id, result=self.call(request['method'], params))
+        except RPCError as exc:
+            return error_response(request_id, exc.code, str(exc))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f'{TOOL_NAME}: {exc}', file=sys.stderr)
+            return error_response(request_id, -32603, 'GameAssetHub could not read or write project data')
+
+    def dispatch(self, message):
+        if isinstance(message, list) and message:
+            return [response for request in message if (response := self.dispatch_one(request)) is not None] or None
+        return self.dispatch_one(message)
+
+
+def bad_json_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
+
+
+def read_frames(stream):
+    while line := stream.readline(MAX_FRAME + 1):
+        if len(line) > MAX_FRAME:
+            yield False, None
+            return
+        if not line.strip():
+            continue
+        framed = line.lower().startswith((b'content-length:', b'content-type:'))
+        if framed:
+            length = None
+            for _ in range(16):
+                if line in (b'\r\n', b'\n'):
+                    break
+                name, separator, value = line.partition(b':')
+                if not separator or len(line) > 8192:
+                    yield True, None
+                    return
+                if name.lower() == b'content-length':
+                    if length is not None or not re.fullmatch(rb'[0-9]{1,8}', value.strip()):
+                        yield True, None
+                        return
+                    length = int(value)
+                line = stream.readline(8193)
+            else:
+                yield True, None
+                return
+            if length is None or length > MAX_FRAME:
+                yield True, None
+                return
+            body = stream.read(length)
+            if len(body) != length:
+                yield True, None
+                return
+        else:
+            body = line
+        yield framed, body
+
+
+def serve(mcp, source, output):
+    for framed, body in read_frames(source):
+        if body is None:
+            response = error_response(None, -32700, 'Invalid message framing')
+        else:
+            try:
+                message = json.loads(body.decode('utf-8'), parse_constant=bad_json_constant)
+            except (ValueError, RecursionError):
+                response = error_response(None, -32700, 'Parse error')
+            else:
+                response = mcp.dispatch(message)
+                if response is None:
+                    continue
+        data = json.dumps(response, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+        output.write(f'Content-Length: {len(data)}\r\n\r\n'.encode('ascii') + data if framed else data + b'\n')
+        output.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, help='Read this hub_config.json (overrides GAMEASSETHUB_CONFIG)')
+    parser.add_argument('--root', type=Path, help='Project root; also look here for hub_config.json')
+    parser.add_argument('--no-config', action='store_true', help='Use generic folder mode, without config discovery')
+    parser.add_argument('--state-dir', help='Override the state directory, as in server.py')
+    parser.add_argument('--title', help='Override the display title, as in server.py')
+    parser.add_argument('--print-config', choices=CLIENTS, nargs='?', const='generic', help='Print client config JSON and exit')
+    args = parser.parse_args()
+    if args.no_config and args.config:
+        parser.error('--no-config cannot be combined with --config')
+    try:
+        config_path = None
+        if not args.no_config:
+            env_config = os.environ.get('GAMEASSETHUB_CONFIG')
+            config_path = args.config or (Path(env_config) if env_config else None)
+            if config_path is None:
+                default = (args.root or HOME) / 'hub_config.json'
+                config_path = default if default.is_file() else None
+            if config_path is not None:
+                config_path = config_path.resolve()
+        config = read_json(config_path) if config_path else {}
+        if not isinstance(config, dict):
+            raise ValueError('hub_config.json must contain a JSON object.')
+        root = (args.root or (config_path.parent if config_path else Path.cwd())).resolve()
+        if (args.root is None and config_path is not None
+                and LEGACY_LIBRARIES.keys() & config.keys() and not (config_path.parent / '.git').exists()):
+            root = next((folder for folder in config_path.parent.parents if (folder / '.git').exists()), root)
+        if not root.is_dir():
+            raise ValueError('The project root is not a directory.')
+        config = cli_overrides(config, args.state_dir, args.title)
+        hub = Hub(Paths(root, config), config_path, state_override=args.state_dir, title_override=args.title)
+        if args.print_config:
+            print(json.dumps(mcp_config(args.print_config, root, config_path, state_dir=args.state_dir, title=args.title), indent=2))
+        else:
+            serve(MCP(Tools(hub)), sys.stdin.buffer, sys.stdout.buffer)
+    except BrokenPipeError:
+        return 0
+    except (HubError, OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f'{TOOL_NAME}: {exc}\n')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

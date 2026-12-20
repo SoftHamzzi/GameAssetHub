@@ -29,7 +29,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     closeModal(); viewer?.close(); video?.close(); video = null; cleanup?.(); cleanup = resetImage = null;
     if (!keepAudio) audio.close();
     audioAnchor.after(audio.element);
-    tools.replaceChildren(); overlay.replaceChildren(); warn('');
+    tools.replaceChildren(); overlay.replaceChildren(); warn(''); captureSketch = null;
     delete surface.dataset.viewer; delete tools.dataset.viewer; delete overlay.dataset.viewer;
     surface.className = 'preview'; frame.dataset.kind = '';
   }
@@ -101,16 +101,19 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     img.src = file.media_url ?? fileURL(file.path, file.version);
     cleanup = () => { img.onload = img.onerror = null; listeners.abort(); resize.disconnect(); inspect.clear(); surface.removeAttribute('tabindex'); };
   }
+  let captureSketch;
   function modelTools(file, blend, valid) {
     if (canAttach(file)) {
-      const sketch = button('✎ 이 각도 스케치', async () => {
+      captureSketch = async () => {
+        if (sketch.disabled) return;
         sketch.disabled = true;
         try {
           const blob = await viewer.png({scale: 1, includeBackground: true, includeHelpers: true});
           if (valid()) openSketch(blob, file, '3d_sketch', '3D 스케치');
         } catch (error) { if (valid()) notify(error.message, true); }
         finally { sketch.disabled = false; }
-      }, 'primary');
+      };
+      const sketch = button('✎ 이 각도 스케치', captureSketch, 'primary');
       tools.prepend(sketch);
     }
     if (blend) tools.prepend(button('Blender에서 열기', () => action('blender', blend.path), 'primary'));
@@ -207,5 +210,9 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     if (!event.persisted) { stop(); pendingViewer?.then(engine => engine.dispose(), () => {}); }
   });
   return {show, grow, modal, closeModal, stop, video: () => video, viewer: () => viewer, resetImage: () => resetImage?.(),
+    sketch(path) {
+      if (current?.path !== path || !captureSketch) return false;
+      captureSketch(); return true;
+    },
     modelActive: () => Boolean(overlay.querySelector('[data-expand-model]'))};
 }

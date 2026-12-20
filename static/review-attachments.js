@@ -7,7 +7,7 @@ function asImage(item) {
   return {path: item.path, name: item.path.split('/').at(-1), kind: 'image',
     attachment: {kind: item.kind, note: item.note, source: item.source ?? item.path}};
 }
-export function attachmentBadge(el, kind) {
+function attachmentBadge(el, kind) {
   const badge = el('span', 'attachment-badge', attachmentKinds[kind]); badge.dataset.kind = kind;
   return badge;
 }
@@ -70,16 +70,23 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
   dropZone($('studio-viewport'), files => receive(files, studio.owner()));
 
   function render(list, data) {
-    const entries = data.review.markups ?? [], files = entries.map(asImage);
-    const count = el('p', 'attachment-count', `리뷰 첨부 · ${entries.length}개`);
-    list.replaceChildren(count);
+    const entries = data.review.markups ?? [];
+    const wasOpen = list.querySelector('details')?.open;
+    list.replaceChildren();
+    if (!entries.length) return;
+    const files = entries.map(asImage), chips = el('div', 'attachment-chips'), manage = el('details', 'attachment-manage');
+    manage.append(el('summary', '', `첨부 관리 · ${entries.length}개`)); manage.open = Boolean(wasOpen);
     const prefix = markupPrefix();
     for (const [index, item] of entries.entries()) {
       const file = files[index], row = el('article', 'attachment-card');
       const view = () => studio.open(files, file, data.id);
       const image = el('img'); image.src = fileURL(item.path); image.alt = ''; image.loading = 'lazy';
       const thumb = button('', view, 'attachment-thumb'); thumb.append(image);
-      thumb.title = file.name; thumb.setAttribute('aria-label', `${file.name} 크게 보기`);
+      function nameChip(kind, memo) {
+        thumb.title = `${attachmentKinds[kind]} · ${memo || file.name}`;
+        thumb.setAttribute('aria-label', `${thumb.title} 크게 보기`);
+      }
+      nameChip(item.kind, item.note); chips.append(thumb);
       const body = el('div', 'attachment-body'), top = el('div', 'attachment-top');
       const badge = attachmentBadge(el, item.kind);
       const actions = el('div', 'actions attachment-actions'), edit = el('div', 'attachment-edit');
@@ -95,7 +102,7 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
           const saved = result.markups.find(entry => entry.path === item.path);
           badge.dataset.kind = saved.kind; badge.textContent = attachmentKinds[saved.kind];
           file.attachment.kind = saved.kind; file.attachment.note = note.value = saved.note;
-          notify('첨부 종류와 메모를 저장했습니다.');
+          nameChip(saved.kind, saved.note); notify('첨부 종류와 메모를 저장했습니다.');
         } catch (error) { notify(error.message, true); }
         finally { update.disabled = type.disabled = note.disabled = false; }
       });
@@ -116,15 +123,22 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
       }, 'quiet studio-danger');
       top.append(badge, type);
       edit.append(note, update);
-      actions.append(button('크게 보기', view, 'quiet'), button('다시 스케치', () => studio.open(files, file, data.id, true), 'quiet'),
+      actions.append(button('다시 스케치', () => studio.open(files, file, data.id, true), 'quiet'),
         button('파일 위치', () => action('explorer', item.path), 'quiet'), remove);
-      body.append(top, edit); row.append(thumb, body, actions); list.append(row);
+      body.append(top, edit); row.append(body, actions); manage.append(row);
     }
+    list.append(chips, manage);
   }
-  function zone(id) {
-    const node = el('div', 'attachment-drop');
-    node.append(el('strong', '', '사진 · 레퍼런스 첨부'),
-      el('small', '', 'Ctrl+V로 붙여넣거나 이미지를 끌어오세요.'), button('이미지 파일 선택', () => pick(id), 'quiet'));
+  function zone(id, openSketch) {
+    const node = el('details', 'attachment-drop');
+    const toggle = el('summary', '', '+ 첨부');
+    toggle.title = '이미지를 끌어오거나 Ctrl+V로 붙여넣을 수 있어요.';
+    const choices = el('div', 'actions');
+    choices.append(button('스케치', () => {
+      node.open = false;
+      if (!openSketch()) pick(id);
+    }, 'quiet'), button('사진 · 레퍼런스', () => { node.open = false; pick(id); }, 'quiet'));
+    node.append(toggle, choices);
     dropZone(node, files => receive(files, id));
     return node;
   }

@@ -45,7 +45,7 @@ git clone https://github.com/SoftHamzzi/GameAssetHub.git
 
 `--dir` 없이 `python server.py`를 실행합니다. 작업 폴더에서 먼저 `hub_config.json`을 찾고, 없으면 스크립트 옆을 확인합니다. 설정이 없다면 작업 폴더를 열며 숨김 폴더, `node_modules`, `__pycache__`는 제외합니다. 보관함 경로는 프로젝트 루트에 대한 상대 경로이며 서로 겹치면 안 됩니다. 기본 프로젝트 루트는 설정 파일이 있는 폴더입니다. `--config path/to/hub_config.json`으로 파일을, `--repo-root path/to/project`로 기준 폴더를 지정할 수 있습니다. 스크립트 옆에 기존 방식의 설정이 있으면 상위 Git 작업 폴더를 찾아 기준으로 삼을 수 있습니다.
 
-`state_dir`에는 프로젝트 기준 상대 경로나 절대 경로를 쓸 수 있습니다. 이곳에 `reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`이 저장되며 보관함 검색에는 나타나지 않습니다. 리뷰와 첨부, 모음과 필터를 보존하려면 상태 폴더를 백업하세요. 썸네일 캐시는 다시 만들 수 있습니다. 기존 `_AssetHub/reviews.json` 또는 `organization.json`은 해당 항목을 새 경로에 처음 저장할 때까지 읽기만 하며 원본을 바꾸지 않습니다.
+`state_dir`에는 프로젝트 기준 상대 경로나 절대 경로를 쓸 수 있습니다. 이곳에 `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`이 저장되며 보관함 검색에는 나타나지 않습니다. 리뷰와 첨부, 모음과 필터를 보존하려면 상태 폴더를 백업하세요. 썸네일 캐시는 다시 만들 수 있습니다. 이전 상태 폴더의 `reviews.json`과 `_AssetHub/reviews.json`, `organization.json`은 새 경로에 처음 저장할 때까지 읽기만 하며 원본은 바꾸지 않습니다.
 
 **Unreal Engine 연동은 선택 사항입니다.** 이전 폴더 구조를 쓰려면 `roots` 대신 `source_art`, `source_audio`, `art_docs` 중 필요한 키를 설정합니다. 어느 방식에서든 `qa`(명부 폴더) 또는 `content`(UE Content 폴더)를 추가하면 **리뷰 · UE** 탭을 표시합니다. `ContentPaths.json`, `C3_ItemModels.json`, `C4_DeviceModels.json`은 `qa`가 있을 때만 읽고, `content`는 디스크에 패키지 파일이 있는지 확인하는 데 씁니다. 둘 다 없으면 UE 영역과 동기화 표시를 숨깁니다. 연동은 읽기 전용이며 엔진에서 임포트하거나 로드를 검증하지 않습니다.
 
@@ -59,10 +59,35 @@ git clone https://github.com/SoftHamzzi/GameAssetHub.git
 
 ## AI 리뷰 전달
 
-1. 오른쪽 **리뷰**에서 **수정요청**을 선택하고 문제와 기대하는 결과를 적습니다. 필요하면 스케치나 레퍼런스를 첨부합니다.
-2. **리뷰 저장**을 누릅니다. 이미지를 첨부하는 것만으로는 리뷰 상태가 바뀌지 않습니다.
-3. **AI 전달**을 열고 채팅에 붙여넣을 Markdown 지시를 복사하거나 자동화용 JSON을 사용합니다. 리뷰에서 현재 애셋의 지시만 복사할 수도 있습니다. `GET /api/reviews/pending`은 저장된 수정요청 리뷰를 반환합니다.
-4. 공유할 내용을 직접 확인하세요. 전달 내용에는 저장한 메모와 원본·첨부의 **로컬 절대 경로**가 포함될 수 있습니다. 프로그램이 AI 서비스에 직접 전송하지는 않으며, 다른 컴퓨터에서는 같은 경로를 바로 열 수 없습니다.
+1. 오른쪽 **리뷰**에서 문제와 기대하는 결과를 적습니다. 미검토 애셋에 메모를 쓰거나 첨부를 저장하면 **수정요청**으로 바뀝니다. **+ 첨부**에서 스케치나 사진·레퍼런스를 넣고, 메모와 상태는 **리뷰 저장** 또는 `Ctrl+Enter`로 저장하세요.
+2. 저장한 수정요청·보류 리뷰 중 아직 보내지 않은 건수가 빨간 배지에 표시됩니다. 프로젝트 폴더에서 Tern으로 AI CLI를 열고 네이티브 `tern` 명령이 `PATH`에 있는지 확인하세요.
+3. **AI 전달**을 누르면 추천된 프로젝트의 AI 세션에 리뷰를 붙여넣고 제출합니다. **▾**로 전달함을 열어 대상을 바꾸거나 개별 리뷰를 다시 전달할 수 있습니다. **프롬프트 복사**로 직접 붙여넣은 다음 **복사한 리뷰 전달 완료**를 누르세요. 대기 리뷰를 편집하면 다시 배지에 나타납니다.
+4. 프롬프트에는 저장된 메모, 애셋 상대 경로, 첨부의 **로컬 절대 경로**가 들어갑니다. 첨부 파일 자체는 보내지 않습니다. 신뢰하는 대상으로만 보내세요. 전달 완료는 Tern의 붙여넣기와 Enter 또는 웹훅 수신 성공을 뜻하며, AI가 검토를 끝냈다는 뜻은 아닙니다.
+
+Tern이 없어도 수동 복사와 MCP는 사용할 수 있습니다. Tern은 `tern ls`가 선택한 창에서 세션을 찾으며, 다른 프로젝트나 일반 터미널로는 자동 전달하지 않습니다. 설정 예시의 `ai_dispatch: null` 값을 `{"webhook_url":"https://example.com/review-inbox","label":"팀 AI"}`로 바꾸면 직접 선택할 수 있는 웹훅이 추가됩니다. 허브는 리디렉션을 따르지 않고 해당 URL로 `{"text":"..."}` JSON을 보냅니다. HTTPS 주소(로컬 서비스는 루프백 HTTP도 가능)를 사용하고 URL에 인증 정보, 쿼리, 프래그먼트를 넣지 마세요.
+
+로컬 자동화에서는 `GET /api/ai/status`로 연결 대상과 대기 건수를, `GET /api/reviews`로 전달할 리뷰를 확인할 수 있습니다. `POST /api/ai/send`의 `dry_run`은 실제 전송 없이 프롬프트와 `review_versions`를 돌려줍니다. 수동으로 전달한 후 `{"mark_sent":true,"review_versions":...}`를 보내면 해당 버전만 전달 완료로 표시합니다. `GET /api/ai/mcp-config`는 전달함과 같은 연결 설정을 돌려줍니다. 변경 요청에는 다른 허브 API와 마찬가지로 `X-Asset-Hub: 1`이 필요합니다.
+
+### MCP 연결
+
+**AI 연결 · 전달함 → MCP 연결 설정**에서 클라이언트를 고르고 설정을 복사합니다. 기존 설정 파일에 합친 다음 클라이언트를 다시 불러오세요.
+
+| 클라이언트 | 설정 파일 |
+| --- | --- |
+| omp | `.omp/mcp.json` |
+| Claude Code | `.mcp.json` |
+| Codex | `~/.codex/config.toml` (TOML) |
+| Cursor | `.cursor/mcp.json` |
+
+명령줄에서 JSON 설정을 출력할 수도 있습니다.
+
+```bash
+python -B mcp_server.py --config path/to/hub_config.json --print-config claude
+```
+
+출력 대상은 `omp`, `claude`, `codex`, `cursor`, `generic`(기본)입니다. Codex의 `config.toml`을 직접 편집할 때는 전달함의 TOML을 복사하세요. MCP 서버는 Python 3.11 이상만 필요합니다. MCP `2024-11-05` 및 `2025-03-26`의 줄 구분 JSON과 `Content-Length` 프레이밍을 지원합니다. 설정은 `--config`, `GAMEASSETHUB_CONFIG`, `--root` 안이나 스크립트 옆의 `hub_config.json` 순서로 찾습니다. 웹 서버에서 `--repo-root`를 사용했다면 `--root`를 함께 지정하세요. 전달함에서 복사한 설정에는 현재 프로젝트와 상태 경로가 반영됩니다.
+
+`game-asset-hub`의 도구는 `list_pending_reviews`, `get_asset_review`, `update_review_status`, `list_assets`, `get_hub_status`입니다. 웹과 같은 카탈로그와 리뷰 파일을 사용하므로, 로컬 애셋 정보를 읽고 리뷰를 변경해도 되는 클라이언트에만 연결하세요.
 
 ## 단축키
 

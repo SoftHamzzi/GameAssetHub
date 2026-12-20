@@ -19,9 +19,10 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from threading import Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.parse import urlencode
 import wave
 from zipfile import ZipFile
@@ -29,8 +30,9 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from catalog import Catalog, Paths, read_json  # noqa: E402
-from server import MAX_IMAGE, MAX_TEXT, create_server, valid_png  # noqa: E402
+from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
+from catalog import Catalog, HubError, Paths, read_json  # noqa: E402
+from server import MAX_IMAGE, MAX_TEXT, REVIEW_FILE, create_server, valid_png  # noqa: E402
 from thumbnails import MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
 ART = 'Project/SourceArt'
@@ -38,7 +40,7 @@ AUDIO = 'Project/SourceAudio'
 QA = 'Project/Scripts/QA'
 CONTENT = 'Project/Content'
 STATE = 'Project/Saved/AssetHub'
-STORE = f'{STATE}/reviews.json'
+STORE = f'{STATE}/{REVIEW_FILE}'
 LEGACY_STORE = f'{ART}/_AssetHub/reviews.json'
 MARKUPS = f'{STATE}/markups'
 CACHE_PATH = Path(STATE) / 'thumbs'
@@ -394,7 +396,8 @@ class ImageSaveAPI(HTTPFixture):
         self.get('/api/assets')
         review = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes', 'notes': '기존 메모'})[0]
         first = self.attach(asset_id, kind='3d_sketch', source=source)['attachment']
-        second = self.attach(asset_id, kind='3d_sketch', data=self.original)['attachment']
+        latest = self.attach(asset_id, kind='3d_sketch', data=self.original)
+        second = latest['attachment']
         self.assertNotEqual(first['path'], second['path'])
         for item, pixels in ((first, self.edited), (second, self.original)):
             path = item['path']
@@ -406,7 +409,9 @@ class ImageSaveAPI(HTTPFixture):
         self.assertEqual(first['source'], source)
         self.assertNotIn('source', second)
         self.assertEqual((self.root / source).read_bytes(), b'original model')
-        record = {**review, 'markups': [first, second]}
+        record = latest['review']
+        self.assertNotEqual(record['updated_at'], review['updated_at'])
+        self.assertEqual((record['status'], record['notes'], record['markups']), ('changes', '기존 메모', [first, second]))
         store = self.root / STORE
         self.assertEqual(json.loads(store.read_bytes())[asset_id], record)
         self.assertEqual(self.get('/api/asset', id=asset_id)['review'], record)
@@ -417,7 +422,7 @@ class ImageSaveAPI(HTTPFixture):
         self.assertEqual(store.read_bytes(), before)
         self.assertCountEqual((self.root / MARKUPS).iterdir(), (self.root / item['path'] for item in (first, second)))
         saved = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes',
-                             'notes': '수정한 메모', 'base_updated_at': review['updated_at']})[0]
+                             'notes': '수정한 메모', 'base_updated_at': record['updated_at']})[0]
         self.assertEqual(saved['markups'], [first, second])
 
     def test_reference_photo_preserves_png_jpeg_and_webp(self):
@@ -434,7 +439,7 @@ class ImageSaveAPI(HTTPFixture):
             with self.subTest(mime=mime):
                 result = self.attach(asset_id, kind=kind, content_type=mime, data=data, note='빛 방향 참고')
                 item = result['attachment']
-                self.assertEqual(result['status'], 'unreviewed')
+                self.assertEqual(result['status'], 'changes')
                 self.assertEqual((item['kind'], item['note']), (kind, '빛 방향 참고'))
                 self.assertTrue(item['path'].endswith(ext))
                 self.assertTrue(item['path'].startswith(MARKUPS + '/'))
@@ -760,14 +765,16 @@ assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
         first = self.get('/api/asset', id=self.alpha)
         self.assertEqual((first['status'], first['tags']), ('changes', ['old']))
 
-    def test_disk_signature_tracks_file_changes_without_rescanning_or_reading_reviews(self):
+    def test_disk_signature_tracks_file_changes_without_rescanning_or_mixing_review_state(self):
         endpoint = '/api/catalog/signature'
         before = self.get('/api/assets')['signature']
         with patch.object(Catalog, 'scan', side_effect=AssertionError('poll must not load the catalog')):
             unchanged = self.get(endpoint)
             self.assertEqual(unchanged['signature'], before)
-            fixture(self.root, STORE, {self.alpha: {'starred': True}})
-            self.assertEqual(self.get(endpoint), unchanged)
+            fixture(self.root, STORE, {self.alpha: {'starred': True, 'status': 'changes'}})
+            polled = self.get(endpoint)
+            self.assertEqual(polled['signature'], unchanged['signature'])
+            self.assertEqual(polled['unsent_count'], 1)
             path = fixture(self.root, f'{self.nested}/change.txt', b'first')
             self.addCleanup(path.unlink, missing_ok=True)
             added = self.get(endpoint)
@@ -1296,6 +1303,59 @@ class PreviewBrowser(HTTPFixture):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
 
+    def test_review_promotes_feedback_and_delivers_from_split_button(self):
+        from playwright.sync_api import expect
+
+        path = f'{ART}/Props/Delivery/Review.png'
+        image = fixture(self.root, path, preview_png(8, 8, bytes((44, 108, 96, 255)) * 64))
+        self.page.set_default_timeout(6000)
+        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
+                      cwd=str(self.root), score=160, recommended=True, can_send=True)
+        with patch.object(AIBridge, 'targets', return_value=[]) as discovery, patch.object(AIBridge, 'send', return_value=target) as send:
+            self.open_preview(path)
+            self.page.locator('#review-tab').click()
+            statuses = self.page.locator('.review-buttons button')
+            expect(statuses).to_have_text(['수정요청', '승인', '보류', '미검토'])
+            self.page.locator('#review-notes').fill('빛 방향 변경')
+            expect(statuses.first).to_have_attribute('aria-pressed', 'true')
+            self.page.locator('#review-notes').press('Control+Enter')
+            expect(self.page.locator('#pending-badge')).to_have_text('1')
+            expect(self.page.locator('#review-save-status')).to_have_text('저장됨 · AI 전달 대기 1건')
+
+            self.page.locator('#pending').click()
+            expect(self.page.locator('#pending-dialog')).to_be_visible()
+            expect(self.page.locator('#ai-connection-message')).to_contain_text('연결된 AI 세션이 없어요')
+            expect(self.page.locator('#pending-cards')).to_contain_text('빛 방향 변경')
+            discovery.return_value = [target]
+            self.page.locator('#ai-refresh').click()
+            expect(self.page.locator('#ai-target')).to_have_value('21')
+            self.page.locator('#mcp-setup summary').click()
+            self.page.get_by_role('tab', name='Codex').click()
+            expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'\[mcp_servers\.game-asset-hub\]'))
+            self.page.locator('#pending-close').click()
+            self.page.locator('#pending').click()
+            expect(self.page.locator('#toast')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
+            expect(self.page.locator('#pending-badge')).to_be_hidden()
+            expect(self.page.locator('#pending-dialog')).to_be_hidden()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], '21')
+            self.assertIn('빛 방향 변경', send.call_args.args[1])
+
+            statuses.last.click()
+            self.page.locator('#save-review').click()
+            expect(statuses.last).to_have_attribute('aria-pressed', 'true')
+            expect(self.page.locator('#toast')).to_have_text('리뷰를 저장했습니다.')
+            self.page.locator('.attachment-drop summary').click()
+            with self.page.expect_file_chooser() as chooser:
+                self.page.get_by_role('button', name='사진 · 레퍼런스', exact=True).click()
+            chooser.value.set_files(str(image))
+            self.page.locator('#reference-attach').click()
+            expect(self.page.locator('#reference-dialog')).to_be_hidden()
+            expect(statuses.first).to_have_attribute('aria-pressed', 'true')
+            expect(self.page.locator('#pending-badge')).to_have_text('1')
+            expect(self.page.locator('.attachment-chips img')).to_be_visible()
+        self.assertEqual(self.errors, [])
+
     def test_image_sketch_opens_full_image_then_crops_in_draw_mode(self):
         path = f'{ALPHA}/Renders/Preview.png'
         fixture(self.root, path, preview_png(120, 80, bytes((44, 108, 96, 255)) * 120 * 80))
@@ -1450,7 +1510,7 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual([folder['path'] for folder in self.fetch(connection, '/api/folder?path=.')['folders']], ['Props'])
             self.assertEqual(self.fetch(connection, '/api/ue-sync')['content_paths_present'], False)
             result = self.fetch(connection, '/api/review', dict(asset_id='Props/Bench', status='approved'))
-            self.assertEqual(read_json(root / '.assethub' / 'reviews.json')['Props/Bench'], result)
+            self.assertEqual(read_json(root / '.assethub' / REVIEW_FILE)['Props/Bench'], result)
         self.assertFalse((root / 'hub_config.json').exists())
 
     def test_config_sets_title_state_and_optional_ue_links(self):
@@ -1471,6 +1531,11 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual(result['links'], [{'path': '/Game/Props/Alpha/SM_Alpha', 'source': 'ContentPaths.json',
                                                 'kind': 'package', 'exists': True}])
             self.fetch(connection, '/api/review', dict(asset_id='Props/Alpha', status='approved'))
+            snippet = self.fetch(connection, '/api/ai/mcp-config')['omp']
+            entry = json.loads(snippet)['mcpServers']['game-asset-hub']
+            response, = mcp_exchange([entry['command'], *entry['args']], [mcp_call(1, 'get_asset_review',
+                                                                                  asset_id_or_path='Props/Alpha')])
+            self.assertEqual(mcp_result(response)['review']['status'], 'approved')
         self.assertEqual(read_json(root / STORE)['Props/Alpha']['status'], 'approved')
         self.assertEqual(read_json(root / LEGACY_STORE)['Props/Alpha']['status'], 'hold')
 
@@ -1490,7 +1555,7 @@ class ProjectAndCLI(unittest.TestCase):
             file = state / 'markups' / ref.rsplit('/', 1)[1]
             self.assertEqual(file.read_bytes(), pixels)
             self.assertEqual(self.fetch(connection, '/api/file?' + urlencode({'path': ref})), pixels)
-            self.assertEqual(read_json(state / 'reviews.json')['Props/Lamp']['markups'], [item])
+            self.assertEqual(read_json(state / REVIEW_FILE)['Props/Lamp']['markups'], [item])
             self.fetch(connection, '/api/review-attachment?' + urlencode({'asset_id': 'Props/Lamp', 'path': ref}),
                        method='DELETE')
             self.assertFalse(file.exists())
@@ -1511,6 +1576,369 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual(result['ue_sync'], 'unconfigured')
             recent = self.fetch(connection, '/api/recent?root=Drafts')
             self.assertEqual([file['path'] for file in recent['files']], ['drafts/Props/Bench/Bench.obj'])
+
+
+def mcp_message(method, request_id=None, **params):
+    return {'jsonrpc': '2.0', 'method': method, 'params': params,
+            **({'id': request_id} if request_id is not None else {})}
+
+
+def mcp_call(request_id, name, **arguments):
+    return mcp_message('tools/call', request_id, name=name, arguments=arguments)
+
+
+def mcp_exchange(command, messages, *, framed=False, env=None, cwd=None):
+    def packet(message):
+        body = json.dumps(message, ensure_ascii=False).encode()
+        return f'Content-Length: {len(body)}\r\n\r\n'.encode() + body if framed else body + b'\n'
+
+    request = b''.join(packet(message) if not isinstance(message, bytes) else message for message in messages)
+    result = subprocess.run(command, input=request, capture_output=True, timeout=6, env=env, cwd=cwd, check=True)
+    if result.stderr:
+        raise AssertionError(result.stderr.decode(errors='replace'))
+    if not framed:
+        return [json.loads(line) for line in result.stdout.splitlines()]
+    replies = []
+    stream = BytesIO(result.stdout)
+    while header := stream.readline():
+        length = int(header.removeprefix(b'Content-Length: '))
+        if stream.readline() != b'\r\n':
+            raise AssertionError('Missing MCP header separator')
+        replies.append(json.loads(stream.read(length)))
+    return replies
+
+
+def mcp_result(reply):
+    item, = reply['result']['content']
+    return json.loads(item['text'])
+
+
+class MCPServer(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        self.command = [sys.executable, '-B', str(HERE / 'mcp_server.py')]
+        self.alpha = 'Props/Alpha'
+        self.beta = 'Props/Beta'
+        self.model = fixture(self.root, f'{ALPHA}/Work/Alpha.obj')
+        fixture(self.root, f'{BETA}/Renders/Beta.png')
+        self.markups = []
+        for kind in ('3d_sketch', 'image_markup', 'reference', 'photo'):
+            ref = f'{MARKUPS}/{kind}.png'
+            fixture(self.root, ref, png((10, 20, 30)))
+            self.markups.append(dict(path=ref, kind=kind))
+        # Exercise migration from the previous store inside the configured state directory.
+        self.old_store = fixture(self.root, f'{STATE}/reviews.json', {
+            self.alpha: dict(status='changes', notes='초기 메모', tags=['재질'], markups=self.markups),
+            self.beta: dict(status='hold', sent_at='2026-01-01T00:00:00Z'),
+        })
+
+    def test_stdio_tools_share_catalog_and_preserve_previous_store(self):
+        for framed, version in ((False, '2025-03-26'), (True, '2024-11-05')):
+            with self.subTest(framed=framed):
+                client = self.command + ['--config', str(self.config)] if framed else self.command + ['--root', str(self.root)]
+                # Leave the status and note in their original state for the next transport.
+                messages = [mcp_message('initialize', 1, protocolVersion=version, capabilities={}, clientInfo={'name': 'test', 'version': '1'}),
+                            mcp_message('notifications/initialized'), mcp_message('ping', 'ping'), mcp_message('tools/list', 2),
+                            mcp_call(3, 'list_pending_reviews'), mcp_call(4, 'get_asset_review', asset_id_or_path=str(self.model)),
+                            mcp_call(5, 'list_assets', folder='Props', kind='model', query='재질 Alpha', sort='name-asc', limit=1),
+                            mcp_call(6, 'get_hub_status'),
+                            mcp_call(7, 'update_review_status', asset_id_or_path=f'{ALPHA}/Work/Alpha.obj',
+                                     status='hold', note='메모 추가', append_note=True),
+                            mcp_call(8, 'list_pending_reviews', status='hold', include_attachments=False, unsent_only=True),
+                            mcp_call(9, 'update_review_status', asset_id_or_path=self.alpha, status='changes', note='초기 메모')]
+                responses = {reply['id']: reply for reply in mcp_exchange(client, messages, framed=framed)}
+                self.assertEqual(set(responses), {1, 'ping', 2, 3, 4, 5, 6, 7, 8, 9})
+                self.assertEqual(responses[1]['result']['protocolVersion'], version)
+                self.assertIn('tools', responses[1]['result']['capabilities'])
+                self.assertEqual(responses['ping']['result'], {})
+                tools = {tool['name']: tool['inputSchema'] for tool in responses[2]['result']['tools']}
+                self.assertEqual(set(tools), {'list_pending_reviews', 'get_asset_review', 'list_assets',
+                                              'get_hub_status', 'update_review_status'})
+                self.assertEqual(tools['update_review_status']['required'], ['asset_id_or_path', 'status'])
+                row, = mcp_result(responses[3])['reviews']
+                self.assertEqual((row['asset_id'], row['path'], row['status'], row['note'], row['tags'], row['sent_at']),
+                                 (self.alpha, ALPHA, 'changes', '초기 메모', ['재질'], None))
+                self.assertEqual({(item['kind'], item['absolute_path']) for item in row['attachments']},
+                                 {(item['kind'], str(self.root / item['path'])) for item in self.markups})
+                detail = mcp_result(responses[4])
+                self.assertEqual(detail['asset']['files'][0]['path'], f'{ALPHA}/Work/Alpha.obj')
+                self.assertEqual(detail['attachments'], row['attachments'])
+                self.assertEqual(detail['review']['note'], row['note'])
+                listing = mcp_result(responses[5])
+                self.assertEqual([asset['id'] for asset in listing['assets']], [self.alpha])
+                self.assertEqual(listing['total'], 1)
+                status = mcp_result(responses[6])
+                self.assertEqual((status['root'], status['roots']['SourceArt'], status['asset_count']),
+                                 (str(self.root), str(self.root / ART), 2))
+                self.assertEqual((status['pending_count'], status['unsent_count']), (2, 1))
+                self.assertEqual(status['config']['config_path'], str(self.config))
+                amended = mcp_result(responses[7])['review']
+                self.assertEqual((amended['status'], amended['note'], amended['sent_at']), ('hold', '초기 메모\n메모 추가', None))
+                self.assertTrue(amended['updated_at'])
+                pending, = mcp_result(responses[8])['reviews']
+                self.assertEqual(pending['asset_id'], self.alpha)
+                self.assertNotIn('attachments', pending)
+        self.assertEqual(read_json(self.old_store)[self.alpha]['status'], 'changes')
+        saved = read_json(self.root / STORE)[self.alpha]
+        self.assertEqual((saved['status'], saved['notes'], saved['markups']), ('changes', '초기 메모', self.markups))
+        self.assertEqual(list((self.root / STATE).glob('.reviews-*.tmp')), [])
+
+    def test_protocol_and_argument_errors_are_recoverable(self):
+        messages = [b'{not JSON}\n', [], mcp_message('initialize', 1, protocolVersion='future'),
+                    [mcp_message('notifications/initialized'), mcp_message('unknown', 2), mcp_message('ping', 3)],
+                    mcp_call(4, 'update_review_status', asset_id_or_path=self.alpha, status='bad'),
+                    mcp_call(5, 'list_assets', limit=True), mcp_call(6, 'get_asset_review', asset_id_or_path='../outside')]
+        replies = mcp_exchange(self.command + ['--config', str(self.config)], messages)
+        self.assertEqual([reply['error']['code'] for reply in replies[:2]], [-32700, -32600])
+        self.assertEqual(replies[2]['result']['protocolVersion'], '2025-03-26')
+        self.assertEqual([(reply['id'], reply.get('error', {}).get('code')) for reply in replies[3]], [(2, -32601), (3, None)])
+        self.assertEqual([reply['error']['code'] for reply in replies[4:6]], [-32602, -32602])
+        self.assertTrue(replies[-1]['result']['isError'])
+        self.assertFalse((self.root / STORE).exists())
+
+    def test_connection_accepts_both_formats_without_stdio_noise(self):
+        body = json.dumps(mcp_message('ping', 'framed')).encode()
+        request = (json.dumps(mcp_message('ping', 'line')).encode() + b'\n' +
+                   b'Content-Type: application/json; charset=utf-8\r\n' +
+                   f'content-length: {len(body)}\r\n\r\n'.encode() + body)
+        result = subprocess.run([*self.command, '--config', str(self.config)], input=request, capture_output=True,
+                                check=True, timeout=4)
+        self.assertEqual(result.stderr, b'')
+        line, rest = result.stdout.split(b'\n', 1)
+        self.assertEqual(json.loads(line)['id'], 'line')
+        headers, payload = rest.split(b'\r\n\r\n', 1)
+        self.assertEqual(int(headers.removeprefix(b'Content-Length: ')), len(payload))
+        self.assertEqual(json.loads(payload)['id'], 'framed')
+
+    def test_environment_and_print_config_use_the_selected_config(self):
+        command = self.command + ['--print-config']
+        env = {**os.environ, 'GAMEASSETHUB_CONFIG': str(self.config)}
+        for client in ('omp', 'claude', 'codex', 'cursor', 'generic'):
+            with self.subTest(client=client):
+                output = subprocess.run([*command, client], env=env, check=True, capture_output=True, timeout=4)
+                options = json.loads(output.stdout)
+                entry = options['mcp_servers' if client == 'codex' else 'mcpServers']['game-asset-hub']
+                self.assertEqual(Path(entry['args'][1]), HERE / 'mcp_server.py')
+                self.assertEqual(entry['args'][entry['args'].index('--config') + 1], str(self.config))
+        reply, = mcp_exchange(self.command, [mcp_call(1, 'get_hub_status')], env=env)
+        self.assertEqual(mcp_result(reply)['asset_count'], 2)
+
+
+def tern_fixture(project):
+    return dict(sessions=[dict(name='Work', tabs=[dict(name='Review', blocks=[
+        dict(id=21, program='codex', title='Asset AI', live=True, cwd=str(project / 'assets'), focused=True),
+        dict(id=22, program='pwsh', title='Shell', live=True, cwd=str(project)),
+        dict(id=23, program='claude', live=True, cwd=str(project.parent / (project.name + '-other'))),
+        dict(id=24, program='omp', live=False, cwd=str(project)),
+    ]), dict(name='Lead Agent', shown=True, blocks=[
+        dict(id='block-25', program='terminal', live=True, cwd=str(project.parent)),
+        dict(id=20, program='pwsh.exe', live=True, cwd=str(project)),
+    ])])],
+                detached=[dict(id=26, program='aider', live=True, cwd=str(project))])
+
+
+class AIBridgeTests(unittest.TestCase):
+    def test_discovery_scores_live_blocks_and_avoids_recommending_other_projects(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve() / 'Project'
+            result = SimpleNamespace(returncode=0, stdout=json.dumps(tern_fixture(root)))
+            with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.subprocess.run', return_value=result) as run:
+                targets = discover_tern(root)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], ['tern', 'ls', '--json'])
+                self.assertEqual(run.call_args.kwargs['timeout'], 3)
+        self.assertEqual([(t['id'], t['score']) for t in targets],
+                         [('20', 160), ('21', 160), ('block-25', 160), ('26', 150), ('22', 100), ('23', 50)])
+        self.assertEqual([target['id'] for target in targets if target['recommended']], ['21'])
+        recommended = targets[1]
+        self.assertEqual((recommended['provider'], recommended['label'], recommended['session'], recommended['tab']),
+                         ('tern', 'Asset AI', 'Work', 'Review'))
+        self.assertFalse(targets[0]['can_send'])
+        self.assertFalse(next(target for target in targets if target['id'] == '22')['can_send'])
+
+    def test_send_checks_live_target_pastes_and_submits_without_shell(self):
+        prompt = '# 리뷰 1건\n메모: 재질 수정 & 파일 참조'
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(tern_fixture(Path.cwd())))
+        with patch('ai_bridge.tern_executable', return_value='tern'), \
+                patch('ai_bridge.tern_run', return_value=result) as run, patch('ai_bridge.time.sleep') as wait:
+            self.assertEqual(send_to_tern('21', prompt)['label'], 'Asset AI')
+            self.assertEqual(run.call_args_list, [call('tern', 'ls', '--json'), call('tern', 'send', '21', 'paste', prompt),
+                                                  call('tern', 'send', '21', 'keys', 'Enter')])
+            wait.assert_called_once_with(.12)
+        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', return_value=result) as run:
+            for block in ('20', '22', '24', '@focused'):
+                with self.assertRaises(HubError) as error:
+                    send_to_tern(block, prompt)
+                self.assertEqual(error.exception.status, 409)
+            self.assertTrue(all(invocation.args == ('tern', 'ls', '--json') for invocation in run.call_args_list))
+        with patch('ai_bridge.tern_executable', return_value='tern'), \
+                patch('ai_bridge.tern_run', side_effect=[result, SimpleNamespace(returncode=1)]) as run:
+            with self.assertRaises(HubError):
+                send_to_tern('21', prompt)
+            self.assertEqual(run.call_count, 2)  # Never send Enter after a failed paste.
+
+    def test_missing_timeout_and_invalid_json_discovery_fail_closed(self):
+        with patch('ai_bridge.shutil.which', return_value=None), patch('ai_bridge.subprocess.run') as run:
+            self.assertEqual(discover_tern(Path.cwd()), [])
+            run.assert_not_called()
+        with patch('ai_bridge.tern_executable', return_value='tern'):
+            with patch('ai_bridge.subprocess.run', side_effect=subprocess.TimeoutExpired('tern', 3)):
+                self.assertEqual(discover_tern(Path.cwd()), [])
+            with patch('ai_bridge.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='log noise')):
+                self.assertEqual(discover_tern(Path.cwd()), [])
+
+    def test_custom_webhook_is_opt_in_and_does_not_follow_redirects(self):
+        for url in ('file:///tmp/fixture', 'http://example.test', 'https://token@example.test/',
+                    'https://example.test/?token=fixture', 'https://example.test:99999/'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                AIBridge(Path.cwd(), dict(webhook_url=url))
+        bridge = AIBridge(Path.cwd(), dict(webhook_url='http://127.0.0.1:9876/reviews', label='Team hook'))
+        with patch('ai_bridge.discover_tern', return_value=[]), patch('ai_bridge.build_opener') as opener:
+            target, = bridge.targets()
+            self.assertFalse(target['recommended'])
+            self.assertEqual(target['id'], 'webhook')
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 204
+            self.assertEqual(bridge.send('webhook', '리뷰')['label'], 'Team hook')
+            handler, = opener.call_args.args
+            self.assertIsNone(handler.redirect_request(None, None, 307, '', {}, 'https://example.test/'))
+            request, = opener.return_value.open.call_args.args
+            self.assertEqual(json.loads(request.data), {'text': '리뷰'})
+            self.assertEqual(opener.return_value.open.call_args.kwargs['timeout'], 3)
+
+
+class AIIntegration(HTTPFixture):
+    alpha, beta = 'Props/Alpha', 'Props/Beta'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, f'{ALPHA}/Alpha.obj')
+        fixture(cls.root, f'{BETA}/Beta.obj')
+
+    def setUp(self):
+        (self.root / STORE).unlink(missing_ok=True)
+        self.get('/api/assets')
+
+    def save(self, asset_id, status='changes', **fields):
+        return self.request('/api/review', 'POST', dict(asset_id=asset_id, status=status, **fields))[0]
+
+    def deliver(self, **body):
+        return self.request('/api/ai/send', 'POST', body)[0]
+
+    def counts(self):
+        data = self.get('/api/reviews')
+        return data['pending_count'], data['unsent_count']
+
+    def test_status_configs_and_dry_run_then_targeted_send(self):
+        self.save(self.alpha, notes='빛 방향 변경\u001b[201~', tags=['art'])
+        self.save(self.beta, 'hold', notes='비교 렌더 확인')
+        draft, headers = self.request('/api/save-markup?' + urlencode({'asset_id': self.alpha, 'kind': '3d_sketch'}),
+                                      'POST', png((9, 8, 7)), {'Content-Type': 'image/png'}, expected=201)
+        self.assertEqual(draft['unsent_count'], 2)
+        self.assertEqual(headers.get_content_type(), 'application/json')
+        configs = self.get('/api/ai/mcp-config')
+        self.assertEqual(set(configs), {'omp', 'claude', 'codex', 'cursor'})
+        self.assertIn('[mcp_servers.game-asset-hub]', configs['codex'])
+        for client in ('omp', 'claude', 'cursor'):
+            entry = json.loads(configs[client])['mcpServers']['game-asset-hub']
+            self.assertEqual(entry['args'][1], str(HERE / 'mcp_server.py'))
+        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
+        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as dispatch:
+            status = self.get('/api/ai/status')
+            self.assertEqual((status['targets'], status['recommended_id'], status['pending_count'], status['unsent_count']),
+                             ([target], '21', 2, 2))
+            self.assertEqual(status['mcp_configs'], configs)
+            preview = self.deliver(dry_run=True, asset_ids=[self.alpha])
+            self.assertEqual((preview['mode'], preview['sent_count'], preview['queued_count']), ('dry_run', 0, 1))
+            self.assertIn(ALPHA, preview['prompt'])
+            self.assertIn('수정요청', preview['prompt'])
+            self.assertIn('빛 방향 변경', preview['prompt'])
+            self.assertNotIn('\x1b', preview['prompt'])
+            self.assertIn(str(self.root / draft['attachment']['path']), preview['prompt'])
+            self.assertIn('game-asset-hub', preview['prompt'])
+            self.assertNotIn(BETA, preview['prompt'])
+            dispatch.assert_not_called()
+            sent = self.deliver(asset_ids=[self.alpha])
+            dispatch.assert_called_once_with('21', preview['prompt'])
+        self.assertEqual((sent['mode'], sent['sent_count'], sent['target_label']), ('tern', 1, 'Local AI'))
+        self.assertEqual(self.counts(), (2, 1))
+        self.assertNotEqual(self.get('/api/review', id=self.alpha)['sent_at'], None)
+        self.assertIsNone(self.get('/api/review', id=self.beta)['sent_at'])
+        self.assertEqual(self.get('/api/assets')['unsent_count'], 1)
+
+    def test_fallback_failed_send_copy_and_requeue_lifecycle(self):
+        first = self.save(self.alpha)
+        with patch.object(AIBridge, 'targets', return_value=[]), patch.object(AIBridge, 'send') as dispatch:
+            self.assertIsNone(self.get('/api/ai/status')['recommended_id'])
+            fallback = self.deliver()
+            self.assertEqual((fallback['mode'], fallback['unsent_count']), ('no_target', 1))
+            dispatch.assert_not_called()
+        with patch.object(AIBridge, 'send', side_effect=HubError(502, 'no delivery')):
+            self.request('/api/ai/send', 'POST', {'target_id': '21'}, expected=502)
+        self.request('/api/ai/send', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
+        self.request('/api/ai/send', 'POST', {'target_id': ['21']}, expected=400)
+        self.assertEqual(self.counts(), (1, 1))
+        copied = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
+        self.assertEqual((copied['mode'], copied['sent_count'], copied['unsent_count']), ('mark_sent', 1, 0))
+        updated, headers = self.request('/api/review', 'POST',
+                                        dict(asset_id=self.alpha, status='hold', notes='new note', base_updated_at=first['updated_at']))
+        self.assertEqual((headers['X-Asset-Hub-Unsent-Count'], updated['sent_at']), ('1', None))
+        ignored = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
+        self.assertEqual((ignored['sent_count'], ignored['unsent_count']), (0, 1))
+        self.deliver(mark_sent=True, review_versions={self.alpha: updated['updated_at']})
+        attachment = self.request('/api/save-markup?' + urlencode({'asset_id': self.alpha, 'kind': 'reference'}),
+                                  'POST', png((9, 8, 7)), {'Content-Type': 'image/png'}, expected=201)[0]
+        self.assertEqual((attachment['review']['status'], attachment['review']['sent_at'], attachment['unsent_count']), ('hold', None, 1))
+        self.save(self.alpha, 'approved', base_updated_at=attachment['review']['updated_at'])
+        self.assertEqual(self.counts(), (0, 0))
+        self.assertEqual(self.deliver()['mode'], 'empty')
+
+    def test_review_edited_during_delivery_stays_unsent(self):
+        first = self.save(self.alpha, notes='old note')
+
+        def edit_while_sending(target_id, prompt):
+            self.assertEqual(target_id, '21')
+            self.assertIn('old note', prompt)
+            self.save(self.alpha, notes='revised note', base_updated_at=first['updated_at'])
+            return dict(label='Local AI', provider='tern')
+
+        with patch.object(AIBridge, 'send', side_effect=edit_while_sending):
+            result = self.deliver(target_id='21')
+        self.assertEqual((result['sent_count'], result['stamped_count'], result['unsent_count']), (1, 0, 1))
+        self.assertEqual(self.get('/api/review', id=self.alpha)['notes'], 'revised note')
+
+    def test_mcp_process_can_modify_the_same_catalog_and_review_store(self):
+        first = self.save(self.alpha, notes='web note')
+        self.deliver(mark_sent=True, review_versions={self.alpha: first['updated_at']})
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        reply, = mcp_exchange(command, [mcp_call(1, 'update_review_status', asset_id_or_path=self.alpha,
+                                                status='hold', note='MCP note', append_note=True)])
+        self.assertEqual(mcp_result(reply)['review']['note'], 'web note\nMCP note')
+        self.assertEqual(self.get('/api/asset', id=self.alpha)['review']['status'], 'hold')
+        self.assertIsNone(self.get('/api/review', id=self.alpha)['sent_at'])
+        self.assertEqual(self.counts(), (1, 1))
+
+    def test_concurrent_mcp_appends_keep_both_review_notes(self):
+        self.save(self.alpha, notes='original')
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+
+        def append(note):
+            reply, = mcp_exchange(command, [mcp_call(1, 'update_review_status', asset_id_or_path=self.alpha,
+                                                    status='changes', note=note, append_note=True)])
+            return mcp_result(reply)['review']['note']
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            versions = list(pool.map(append, ('left', 'right')))
+        final = self.get('/api/review', id=self.alpha)['notes']
+        self.assertCountEqual(final.splitlines(), ['original', 'left', 'right'])
+        self.assertIn(final, versions)
+        self.assertEqual(self.counts(), (1, 1))
 
 
 if __name__ == '__main__':

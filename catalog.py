@@ -74,7 +74,7 @@ class Paths:
         self.repo = Path(repo).resolve()
         config = {} if config is None else config
         if not isinstance(config, dict) or config.keys() - (LEGACY_LIBRARIES.keys() | {
-                'roots', 'qa', 'content', 'title', 'state_dir'}):
+                'roots', 'qa', 'content', 'title', 'state_dir', 'ai_dispatch'}):
             raise ValueError('Invalid hub_config.json keys.')
         legacy = config.keys() & LEGACY_LIBRARIES.keys()
         if 'roots' in config and legacy:
@@ -111,6 +111,7 @@ class Paths:
         if not isinstance(title, str) or not title.strip() or any(ord(char) < 32 for char in title):
             raise ValueError('title must be non-empty text on one line.')
         self.title = title.strip()
+        self.ai_dispatch = config.get('ai_dispatch')
         state = config.get('state_dir', '.assethub')
         if not isinstance(state, str) or not state.strip():
             raise ValueError('state_dir must be a directory path.')

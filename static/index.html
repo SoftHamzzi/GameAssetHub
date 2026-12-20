@@ -18,14 +18,28 @@
       <div class="chrome-spacer"></div>
       <span id="asset-count" class="loaded-count"></span>
       <button id="disk-change" class="chrome-icon" title="디스크 변경 감지 · 새로고침" aria-label="디스크 변경 감지 · 새로고침" hidden>●</button>
-      <button id="refresh" class="chrome-icon" title="새로고침" aria-label="새로고침">↻</button>
-      <select id="layout-mode" class="chrome-pill" aria-label="작업 공간 보기"><option value="studio">스튜디오 분할</option><option value="grid">그리드 전용</option></select>
-      <button id="star-filter" class="chrome-icon" title="즐겨찾기만 보기" aria-label="즐겨찾기만 보기" aria-pressed="false">♡</button>
-      <div class="popover"><button id="theme-button" class="chrome-icon" popovertarget="theme-menu" title="테마" aria-label="테마">🎨</button><div id="theme-menu" class="popup theme-menu" popover aria-label="테마"></div></div>
-      <button id="pending" class="chrome-pill" title="AI 수정 요청 전달함 열기">AI 전달 <span id="pending-badge" class="count-pill" hidden></span></button>
-      <button id="quick-open" class="chrome-pill" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기 <kbd>Ctrl+K</kbd></button>
-      <button id="help-shortcuts" class="chrome-icon" title="단축키" aria-label="단축키">?</button>
-      <button id="inspector-toggle" class="chrome-icon" title="정보 패널 전환" aria-label="정보 패널 전환" aria-pressed="true">◫</button>
+      <div class="chrome-actions" role="group" aria-label="작업 공간 도구">
+        <button id="refresh" class="chrome-icon" title="새로고침" aria-label="새로고침">↻</button>
+        <button id="layout-mode" class="chrome-icon" title="그리드 전용" aria-label="그리드 전용 보기" aria-pressed="false">▦</button>
+        <button id="star-filter" class="chrome-icon" title="즐겨찾기만 보기" aria-label="즐겨찾기만 보기" aria-pressed="false">♡</button>
+        <button id="inspector-toggle" class="chrome-icon" title="정보 패널 전환" aria-label="정보 패널 전환" aria-pressed="true">◫</button>
+        <button class="chrome-icon" popovertarget="tools-menu" title="더 보기" aria-label="더 보기">⋯</button>
+        <div class="popup" id="tools-menu" popover aria-label="더 보기">
+          <label>테마 <select id="theme-select" aria-label="테마"></select></label>
+          <button id="quick-open" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기 <kbd>Ctrl+K</kbd></button>
+          <button id="help-shortcuts" aria-haspopup="dialog">단축키 <kbd>?</kbd></button>
+          <button id="compare-pins">이미지 비교</button>
+          <button id="export-zip" disabled>안전 ZIP 내보내기</button><button id="contact-sheet" disabled>컨택트 시트 인쇄</button>
+          <button id="find-duplicates" disabled>SHA-256 중복 검사</button>
+          <button id="inbox">Tripo 파일함 업로드</button><button id="clear-thumbs">썸네일 캐시 비우기</button>
+          <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
+        </div>
+      </div>
+      <div class="ai-split" role="group" aria-label="AI 리뷰 전달">
+        <button id="pending" class="primary" title="AI에 검토 대기 리뷰 바로 전달">AI 전달</button>
+        <button id="pending-open" class="primary" aria-label="AI 연결 · 전달함 열기" aria-haspopup="dialog" title="AI 연결 · 전달함 열기">▾</button>
+        <span id="pending-badge" aria-hidden="true" hidden></span>
+      </div>
     </div>
     <div class="chrome-sub">
       <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="현재 폴더 검색…" aria-label="파일 이름, 경로, 태그 검색" maxlength="512" autocomplete="off"><kbd>/</kbd></label>
@@ -45,14 +59,6 @@
         <option value="name-asc">이름 ↑</option><option value="name-desc">이름 ↓</option>
         <option value="size-desc">크기 ↓</option><option value="size-asc">크기 ↑</option><option value="status">리뷰 상태</option>
       </select>
-      <div class="popover"><button class="chrome-pill" popovertarget="tools-menu">도구 ▾</button>
-        <div class="popup" id="tools-menu" popover>
-          <button id="export-zip" disabled>안전 ZIP 내보내기</button><button id="contact-sheet" disabled>컨택트 시트 인쇄</button>
-          <button id="find-duplicates" disabled>SHA-256 중복 검사</button><button id="compare-pins">이미지 비교</button>
-          <button id="inbox">Tripo 파일함 업로드</button><button id="clear-thumbs">썸네일 캐시 비우기</button>
-          <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
-        </div>
-      </div>
       <input type="file" id="inbox-files" multiple hidden>
     </div>
   </header>
@@ -174,31 +180,45 @@
     </div>
   </dialog>
   <dialog id="pending-dialog" class="pending-dialog" aria-labelledby="pending-title">
-    <header class="compare-head"><div><span class="eyebrow">저장된 사람 리뷰</span><h2 id="pending-title">AI 수정 요청 전달함</h2></div><button id="pending-close" class="quiet square" aria-label="전달함 닫기" autofocus>×</button></header>
+    <header class="compare-head"><h2 id="pending-title">AI 연결 · 전달함</h2><button id="pending-close" class="quiet square" aria-label="전달함 닫기" autofocus>×</button></header>
     <div class="handoff-body">
-      <div class="handoff-bar">
-        <div id="pending-filters" class="segmented" role="group" aria-label="리뷰 상태 필터">
-          <button data-status="changes" aria-pressed="true">수정요청</button><button data-status="hold" aria-pressed="false">보류</button><button data-status="all" aria-pressed="false">전체 리뷰</button>
+      <div id="pending-queue" class="handoff-queue">
+        <div class="ai-connection">
+          <i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i>
+          <select id="ai-target" aria-label="전달할 AI 대상" hidden></select>
+          <p id="ai-connection-message" role="status"></p>
+          <button id="ai-refresh" class="quiet square" title="AI 연결 새로고침" aria-label="AI 연결 새로고침">↻</button>
         </div>
-        <span id="pending-count" role="status"></span>
+        <div class="handoff-bar">
+          <div id="pending-filters" class="segmented" role="group" aria-label="리뷰 상태 필터">
+            <button data-status="pending" aria-pressed="true">전달함</button><button data-status="changes" aria-pressed="false">수정요청</button>
+            <button data-status="hold" aria-pressed="false">보류</button><button data-status="all" aria-pressed="false">전체 리뷰</button>
+          </div>
+          <span id="pending-count" role="status"></span>
+        </div>
+        <p id="pending-empty" class="muted" hidden>이 보기에 저장된 리뷰가 없어요.</p>
+        <div id="pending-cards" class="handoff-cards"></div>
+        <div class="actions ai-deliver-actions">
+          <button id="pending-send" class="primary">지금 바로 AI에 전달</button>
+          <button id="pending-markdown-copy">프롬프트 복사</button>
+          <button id="pending-mark-sent" class="quiet" hidden>복사한 리뷰 전달 완료</button>
+        </div>
+        <p id="pending-feedback" class="section-info" role="status"></p>
+        <details id="mcp-setup"><summary>MCP 연결 설정</summary>
+          <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
+          <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
+          <div id="mcp-panel" role="tabpanel">
+            <p id="mcp-location" class="section-info"></p>
+            <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
+            <button id="mcp-copy">설정 복사</button>
+          </div>
+        </details>
       </div>
-      <section id="pending-guide" class="handoff-guide" aria-labelledby="guide-title" hidden>
-        <h3 id="guide-title">아직 저장된 수정 요청이 없어요</h3>
-        <ol>
-          <li>오른쪽 <b id="review-guide-tab">리뷰</b> 탭에서 <b>수정요청</b> 상태를 선택하세요.</li>
-          <li>메모를 쓰고 필요한 스케치나 레퍼런스를 첨부하세요.</li>
-          <li><b>리뷰 저장</b>을 누르세요.</li>
-        </ol>
-        <p>저장하면 채팅에서 <b>“에셋 매니저 수정 요청 작업해줘”</b>라고 말하기만 해도 AI가 직접 읽을 수 있어요. 아래 버튼으로 복사해 직접 전달할 수도 있어요.</p>
-      </section>
-      <p id="pending-empty" hidden>선택한 상태로 저장된 리뷰가 없어요.</p>
-      <button id="pending-markdown-copy" class="primary" disabled>채팅용 수정 지시 복사 (추천)</button>
       <textarea id="pending-preview" rows="6" readonly aria-label="직접 복사할 채팅용 수정 지시" hidden></textarea>
       <details id="pending-raw"><summary>기계용 JSON 보기 / 복사</summary>
-        <textarea id="pending-text" rows="8" readonly aria-label="기계용 리뷰 JSON"></textarea>
+        <textarea id="pending-text" rows="6" readonly aria-label="기계용 리뷰 JSON"></textarea>
         <button id="pending-copy" class="quiet">JSON 복사</button>
       </details>
-      <div id="pending-cards" class="handoff-cards"></div>
     </div>
   </dialog>
   <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title">단축키</h2><button class="quiet square" aria-label="단축키 닫기">×</button></header><dl></dl></dialog>
