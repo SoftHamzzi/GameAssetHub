@@ -1,0 +1,873 @@
+import {makeAudioDeck, makeCompare} from './review-media.js';
+import {makeImageStudio} from './image-studio.js';
+import {makeActions} from './actions-menu.js';
+import {makeBatchTools} from './batch-tools.js';
+import {makeBrowser} from './studio-browser.js';
+import {makeStage} from './studio-stage.js';
+import {makeInspector} from './studio-inspector.js';
+import {attachmentBadge, makeReviewAttachments} from './review-attachments.js';
+
+const $ = id => document.getElementById(id);
+const stageNames = {concept: '콘셉트', tripo: 'Tripo', blender: 'Blender', render: '렌더', audio: '오디오', ue: 'UE연동'};
+const statuses = {unreviewed: '미검토', approved: '승인', changes: '수정요청', hold: '보류'};
+const categoryNames = {Props: '소품', Monsters: '몬스터', Character: '캐릭터', Environment: '환경', UI: 'UI',
+  Concept: '콘셉트', Fx: '이펙트', SourceAudio: '오디오', ArtDocs: '아트 문서', Tripo: 'Tripo 받은 파일함', Other: '기타 소스'};
+const timeFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'short', timeStyle: 'short'});
+const kinds = {'': '전체', model: '3D', image: '이미지', audio: '오디오', video: '비디오', text: '문서'};
+const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', starred: false, members: null};
+const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
+const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
+const drafts = new Map(), modelDetails = new Map();
+let assets = [], assetById = new Map(), collection;
+let selectedId = null, detail = null, selectedFile = null, detailSeq = 0, detailRead;
+let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
+let batchWriting = new Set(), toastTimer, currentRead;
+let ueEnabled = false, markupPrefix;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function button(text, click, className) {
+  const node = el('button', className, text);
+  node.type = 'button'; node.onclick = click;
+  return node;
+}
+function opt(value, text) { return new Option(text, value); }
+function pressed(node, value) { node.setAttribute('aria-pressed', String(value)); }
+function dot(status) {
+  const node = el('i', 'status-dot');
+  node.dataset.status = status;
+  node.title = statuses[status] ?? status;
+  return node;
+}
+function fileURL(path, stamp) {
+  return '/api/file/' + path.split('/').map(encodeURIComponent).join('/') + (stamp ? `?v=${stamp}` : '');
+}
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error ?? `요청 실패 (${response.status})`);
+  return data;
+}
+const jsonPost = data => ({method: 'POST', headers: {'X-Asset-Hub': '1', 'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+function notify(text, error = false) {
+  const toast = $('toast');
+  clearTimeout(toastTimer);
+  toast.textContent = text; toast.dataset.error = error; toast.hidden = false;
+  $('announcement').textContent = text;
+  toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 6500 : 3500);
+}
+async function copy(text, message) {
+  try { await navigator.clipboard.writeText(text); notify(message); return true; }
+  catch { notify('클립보드 권한이 없습니다. 텍스트를 직접 복사하세요.', true); return false; }
+}
+const compare = makeCompare(fileURL, notify);
+const audio = makeAudioDeck(fileURL, notify);
+function images() {
+  const rows = detail?.files.filter(f => f.kind === 'image') ?? browser.current()?.files.filter(f => f.kind === 'image') ?? [];
+  return selectedFile?.kind === 'image' && !rows.some(f => f.path === selectedFile.path) ? [selectedFile, ...rows] : rows;
+}
+function compareOpen() { compare.open(images(), selectedFile?.kind === 'image' ? selectedFile : null); }
+function updateCompareButton() {
+  const chosen = compare.pins.filter(Boolean).length;
+  $('compare-pins').textContent = chosen ? `이미지 비교 · ${chosen}/2` : '이미지 비교';
+}
+function pinImage(index, file, announce = true) {
+  compare.pin(index, file, announce); updateCompareButton();
+}
+const studio = makeImageStudio({
+  fileURL,
+  pin: (index, file) => pinImage(index, file, false),
+  compare: compare.open,
+  save(assetId, file, mode, blob) {
+    if (mode === 'markup') {
+      return changeAttachments(assetId, () => attachments.upload(assetId, blob,
+        file.attachment ?? {kind: 'image_markup', source: file.path}));
+    }
+    const query = new URLSearchParams({path: file.path, mode, version: file.version});
+    return api(`/api/save-image?${query}`, {
+      method: 'POST', headers: {'X-Asset-Hub': '1', 'Content-Type': blob.type}, body: blob,
+    });
+  },
+  async saved(assetId, file, mode, result, size) {
+    if (mode === 'markup') return;
+    const next = {...file, ...result, size, name: result.path.split('/').at(-1),
+      ext: mode === 'new_version' ? '.png' : file.ext};
+    if (mode === 'overwrite') compare.refresh(next);
+    await readCatalog(false);
+    if (selectedId === assetId) {
+      const owner = assets.find(asset => asset.thumbnail === next.path)?.id ?? assetId;
+      await jumpToAsset(owner, next.path, false);
+    }
+    if (mode === 'new_version') {
+      pinImage(0, file, false); pinImage(1, next, false);
+      notify('새 버전을 저장했습니다. C를 눌러 원본(A)과 새 버전(B)을 비교하세요.');
+    } else notify('원본 이미지를 교체했습니다.');
+  },
+});
+function previewImage() { return selectedFile?.kind === 'image' ? selectedFile : images()[0]; }
+function attachmentOwner(file) {
+  const id = file?.asset_id ?? detail?.id;
+  return assetById.has(id) ? id : null;
+}
+function openImage(file = previewImage(), drawing = false) {
+  if (file) studio.open(images(), file, attachmentOwner(file), drawing);
+}
+function openSketch(blob, file, kind, label) {
+  const id = attachmentOwner(file);
+  if (id) studio.open([{name: `${file.name} · ${label}`, blob, attachment: {kind, source: file.path}}], null, id, true);
+}
+
+const modelDialog = $('model-dialog');
+const activeModal = () => document.activeElement?.closest('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
+const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, notify, studio, action, dropZone,
+  markupPrefix: () => markupPrefix,
+  change: changeAttachments, owner: () => {
+    const modal = activeModal();
+    if (modal?.id === 'image-studio') return studio.owner();
+    return !modal || modal === modelDialog ? attachmentOwner(selectedFile) : null;
+  }});
+const modelActive = () => stage.modelActive();
+const viewerFocus = target => Boolean(target?.closest('[data-viewer]'));
+function mediaFocus(target) {
+  if (!target || target.tagName === 'BUTTON' && target.dataset.action !== 'play') return null;
+  if (audio.isOpen() && audio.element.contains(target)) return audio;
+  const video = stage.video(), viewer = stage.viewer();
+  if (video?.element.contains(target)) return video;
+  if (target.closest('[data-clip]') && viewer?.hasClip()) return {toggle: viewer.toggleClip};
+  return null;
+}
+function activeMute(target) {
+  return mediaFocus(target)?.mute ?? (audio.isOpen() ? audio.mute : stage.video()?.mute);
+}
+function largePreview() { stage.grow(); }
+function closeTop(modal) {
+  if (modal === modelDialog) stage.closeModal(true);
+  else if (modal.id === 'image-studio') $('studio-close').click();
+  else modal.close();
+}
+const actionRegistry = makeActions([
+  {id: 'close', label: '메뉴 / 모달 / 정보 패널 닫기', key: 'Esc', aria: 'Escape', match: 'Escape',
+    when: () => !$('inspector').hidden, run: () => setInspector(false)},
+  {id: 'find', label: '검색으로 이동', key: '/', run: () => $('search').focus()},
+  {id: 'palette', label: '동작 찾기', key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
+    run: () => batchTools.openPalette()},
+  {id: 'view-toggle', label: '그리드 / 목록 전환', run: () => browser.toggleView()},
+  {id: 'navigate-folder', label: '폴더 들어가기', run: ({path}) => browser.openFolder(path)},
+  {id: 'lightbox', label: '이미지 크게 보기', when: () => Boolean(previewImage()), run: () => openImage()},
+  {id: 'draw', label: '그리기 / 수정 스튜디오 열기', when: () => Boolean(previewImage()), run: () => openImage(previewImage(), true)},
+  {id: 'model-expand', label: '3D 크게 보기', when: modelActive, run: largePreview},
+  {id: 'zip', label: 'ZIP 내보내기', when: () => deliveryAvailable('zip'), run: () => batchTools.run('zip')},
+  {id: 'contact', label: '연락 시트 인쇄', when: () => deliveryAvailable('contact'), run: () => batchTools.run('contact')},
+  {id: 'duplicates', label: '정확한 중복 검사 (SHA-256)', when: () => deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
+  {id: 'compare', label: '이미지 비교', key: 'C', run: compareOpen},
+  {id: 'large', label: '크게 보기', key: 'F', modal: true, when: ({modal, expand}) => Boolean(expand || (!modal || modal === modelDialog) && selectedFile?.previewable),
+    run: ({expand}) => expand ? expand() : largePreview()},
+  {id: 'fit', label: '화면 맞춤', key: 'Shift+F', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
+    run: () => modelActive() ? stage.viewer().fit() : stage.resetImage()},
+  {id: 'reset', label: '시점 초기화', key: 'Home', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
+    run: () => modelActive() ? stage.viewer().reset() : stage.resetImage()},
+  ...['Front +Z', 'Back −Z', 'Left −X', 'Right +X', 'Top +Y', 'Bottom −Y', 'Iso'].map((label, index) => ({
+    id: `view${index}`, label, key: String(index + 1), scope: '3D 초점', modal: true,
+    when: ({target}) => modelActive() && viewerFocus(target), run: () => stage.viewer().pointCamera(index),
+  })),
+  ...['a', 'b'].map((slot, index) => ({id: `deck-${slot}`, label: `${slot.toUpperCase()}로 전환`, key: slot.toUpperCase(), modal: true,
+    scope: '이미지 비교 / 오디오 데크', when: ({modal}) => modal?.id === 'compare' || !modal && audio.canSwitch(slot),
+    run: ({modal}) => modal?.id === 'compare' ? compare.switchTo(index) : (stage.video()?.pause(), audio.switchTo(slot)),
+  })),
+  {id: 'play', label: '재생 / 일시 정지', key: 'Space', match: ' ', modal: true, scope: '미디어 / 3D 클립 초점',
+    when: ({target, play}) => Boolean(play || mediaFocus(target)), run: ({target, play}) => (play ?? mediaFocus(target).toggle)()},
+  {id: 'mute', label: '미디어 음소거', key: 'M', scope: '열린 오디오 / 비디오',
+    when: ({target, mute}) => Boolean(mute || activeMute(target)), run: ({target, mute}) => (mute ?? activeMute(target))()},
+  {id: 'save-review', label: '리뷰 저장', key: 'Ctrl+Enter',
+    when: ({save}) => Boolean(save || document.querySelector('#save-review:enabled')),
+    run: ({save}) => save ? save() : $('save-review').click()},
+  {id: 'help', label: '단축키 도움말', key: '?', aria: 'Shift+/', modal: true,
+    when: ({modal}) => modal?.id !== 'shortcut-help', run: ({help}) => (help ?? actionRegistry.showHelp)()},
+  {id: 'open-file', label: '파일 열기', run: ({id, file}) => openContextFile(id, file)},
+  {id: 'open-folder', label: '탐색기에서 폴더 열기', run: ({path}) => action('folder', path)},
+  {id: 'download', label: '다운로드', run: ({path}) => {
+    const link = el('a'); link.href = fileURL(path) + '?download=1'; link.click();
+  }},
+  {id: 'reveal', label: '파일 위치', run: ({path}) => action('explorer', path)},
+  {id: 'copy-path', label: '경로 복사', run: ({path}) => copy(path, '경로를 복사했습니다.')},
+  ...[0, 1].map(index => ({id: `pin-${index}`, label: `${index ? 'B' : 'A'} 이미지 지정`, run: ({file}) => pinImage(index, file)})),
+  ...['a', 'b'].map(slot => ({id: `pin-audio-${slot}`, label: `데크 ${slot.toUpperCase()}에 지정`, run: ({file}) => {
+    stage.video()?.pause(); audio.assign(slot, file);
+  }})),
+  {id: 'capture', label: 'PNG 캡처', run: async ({id, file}) => {
+    if (selectedFile?.path !== file.path) await jumpToAsset(id, file.path);
+    await currentRead;
+    if (selectedFile?.path !== file.path || !modelActive()) return;
+    if (workspace.dataset.layout === 'grid') stage.grow();
+    const capture = document.querySelector('[data-capture]');
+    if (capture) { capture.open = true; capture.querySelector('summary').focus(); }
+  }},
+], {
+  getContext: () => ({target: document.activeElement, modal: activeModal()}),
+  getModal: activeModal, closeModal: closeTop, items: contextItems, notify,
+});
+function bind(node, id, context) { return actionRegistry.bind(node, id, context); }
+function actionButton(text, id, context, className) { return bind(el('button', className, text), id, context); }
+
+function batchIds() { return [...new Set(browser.checked().map(file => file.asset_id).filter(id => assetById.has(id)))]; }
+function selectedIds() {
+  return browser.hasChecked() ? batchIds() : assetById.has(selectedId) ? [selectedId] : [];
+}
+function deliveryAvailable(kind) {
+  return Boolean(browser.hasChecked() || browser.visible().length || kind === 'zip' && (collection || selectedFile));
+}
+function deliveryScope(kind) {
+  const checked = browser.checked();
+  if (kind === 'zip' && collection && !checked.length) {
+    return {data: {collection_id: collection.id}, label: `모음: ${collection.name} · ${collection.asset_ids.length}개 애셋`};
+  }
+  const list = checked.length ? checked : kind === 'zip' && selectedFile ? [selectedFile] : browser.visible();
+  if (!list.length) return null;
+  return {files: list, data: {file_paths: list.map(file => file.path)}, label: `${checked.length ? '선택' : '현재'} 파일 ${list.length}개`};
+}
+function snapshotFilter() {
+  return {query: $('search').value, category: filters.category, status: [...filters.reviews][0] ?? '',
+    type: filters.kind, sort: browser.sort(), starred: filters.starred, folder: browser.current()?.path ?? '',
+    scope: $('search-scope').value, stages: [...filters.stages]};
+}
+function setFilter(filter) {
+  filters.category = filter.category; filters.kind = filter.type; filters.starred = filter.starred;
+  filters.reviews = new Set(filter.status ? [filter.status] : []); filters.stages = new Set(filter.stages);
+  $('search').value = filter.query; browser.setSort(filter.sort); $('category-filter').value = filter.category;
+  renderFilters();
+}
+function applyFilter(filter) {
+  collection = undefined; filters.members = null; setFilter(filter);
+  $('search-scope').value = filter.scope ?? (filter.folder ? 'recursive' : 'all');
+  return browser.navigate(browser.legacyPath(filter.folder));
+}
+function clearFilters() {
+  const current = browser.current();
+  if (current?.recent) {
+    if (collection) batchTools.clearCollection();
+    setFilter({...defaultFilter, sort: browser.sort()});
+    browser.paint();
+  } else {
+    batchTools.useFilter({...defaultFilter, folder: current?.path ?? '', scope: $('search-scope').value, sort: browser.sort()});
+  }
+}
+async function jumpToAsset(id, path, reset = true) {
+  const asset = assetById.get(id), place = path ? path.slice(0, path.lastIndexOf('/')) : asset?.folder;
+  if (!place) { notify('파일이나 애셋이 보관함에 없습니다. 새로고침하세요.', true); return; }
+  if (reset && (narrowed() || $('search').value)) setFilter({...defaultFilter, sort: browser.sort()});
+  if (reset && collection && !filters.members.has(id)) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
+  if ($('search-scope').value === 'all') $('search-scope').value = 'current';
+  if (!path && asset && !asset.writable) path = asset.thumbnail ?? (await api('/api/asset?' + new URLSearchParams({id}))).files[0].path;
+  return browser.navigate(path ? path.slice(0, path.lastIndexOf('/')) : place, {preferred: path});
+}
+function updateDelivery() {
+  for (const [kind, id] of Object.entries(delivery)) $(id).disabled = !deliveryAvailable(kind);
+  batchTools.membership();
+}
+
+async function contextItems({id, file, folder}, signal) {
+  if (folder) return [
+    {id: 'navigate-folder', context: {path: folder.path}}, {id: 'open-folder', context: {path: folder.path}},
+    {id: 'copy-path', context: {path: folder.path}},
+  ];
+  const path = file.path;
+  let result;
+  if (id && file.media_url) {
+    try { result = await api('/api/file-context?' + new URLSearchParams({id, path}), {signal}); }
+    catch (error) { if (signal.aborted) throw error; }
+  }
+  const choices = [
+    {id: 'open-file', context: {id, file}},
+    ...(file.media_url ? [{id: 'download', context: {path}}] : []),
+    {id: 'open-folder', context: {path: file.folder}},
+    ...(result ? [{id: 'copy-path', label: '절대 경로 복사', context: {path: result.absolute}}] : []),
+    {id: 'copy-path', label: '저장소 상대 경로 복사', context: {path}},
+    ...(result?.unreal ?? []).map(path => ({id: 'copy-path', label: `복사: ${path}`, context: {path}})),
+  ];
+  if (file?.kind === 'image') for (const index of [0, 1]) choices.push({id: `pin-${index}`, context: {file}});
+  if (file?.kind === 'audio') for (const slot of ['a', 'b']) choices.push({id: `pin-audio-${slot}`, context: {file}});
+  if (file?.kind === 'model') choices.push({id: 'capture', context: {id, file}});
+  return choices;
+}
+async function openContextFile(id, file) {
+  if (file.kind === 'blend') return action('blender', file.path);
+  if (['image', 'text', 'manifest', 'audio', 'video'].includes(file.kind)) return action('open', file.path);
+  if (file.kind !== 'model') return action('explorer', file.path);
+  return jumpToAsset(id, file.path);
+}
+
+function narrowed() { return Boolean(filters.members || filters.category || filters.kind || filters.starred || filters.stages.size || filters.reviews.size); }
+function fileMatches(file, asset, terms) {
+  if (filters.members && !filters.members.has(file.asset_id) ||
+      filters.category && asset?.category !== filters.category ||
+      filters.kind && (file.kind === 'blend' ? 'model' : file.kind) !== filters.kind ||
+      filters.starred && !asset?.starred ||
+      filters.reviews.size && !filters.reviews.has(asset?.status ?? 'unreviewed') ||
+      [...filters.stages].some(stage => !(stage === 'ue' ? asset?.stages : file.stages)?.includes(stage))) return false;
+  if (!terms.length) return true;
+  const label = `${file.path} ${asset?.search ?? ''}`.toLocaleLowerCase();
+  return terms.every(term => label.includes(term));
+}
+function renderFilters() {
+  for (const [id, entries, current, change] of [
+    ['kind-filters', kinds, filters.kind, value => { filters.kind = value; }],
+    ['stage-filters', stageNames, filters.stages, value => { if (!filters.stages.delete(value)) filters.stages.add(value); }],
+    ['review-filters', statuses, filters.reviews, value => { filters.reviews = filters.reviews.has(value) ? new Set() : new Set([value]); }],
+  ]) {
+    const group = $(id), focus = group.contains(document.activeElement) ? document.activeElement.dataset.value : null;
+    group.replaceChildren(...Object.entries(entries).filter(([value]) => value !== 'ue' || ueEnabled).map(([value, name]) => {
+      const choice = button(name, () => { change(value); renderFilters(); browser.paint(); });
+      choice.dataset.value = value; pressed(choice, current instanceof Set ? current.has(value) : current === value); return choice;
+    }));
+    if (focus !== null) group.querySelector(`[data-value="${CSS.escape(focus)}"]`)?.focus();
+  }
+  pressed($('star-filter'), filters.starred); $('star-filter').textContent = filters.starred ? '♥' : '♡';
+  $('filter-button').textContent = narrowed() && !collection ? '필터 ● ▾' : '필터 ▾';
+}
+function syncSelection() {
+  const files = browser.checked(), ids = batchIds(), bar = $('batch-bar');
+  bar.hidden = !files.length;
+  $('batch-count').textContent = `${files.length} 파일 · ${ids.length} 애셋`;
+  for (const id of ['batch-status', 'batch-tag', 'batch-add-tag', 'batch-remove-tag', 'batch-star', 'batch-unstar', 'batch-copy']) $(id).disabled = !ids.length;
+  $('select-filtered').disabled = !browser.visible().length;
+  updateDelivery();
+}
+function parseRecents() {
+  try { const rows = JSON.parse(preference('asset-hub-recents')); return Array.isArray(rows) ? rows : []; }
+  catch { return []; }
+}
+let recents = parseRecents();
+function renderRail() {
+  const favorite = assets.filter(asset => asset.starred);
+  $('favorites-list').replaceChildren(...favorite.map(asset => button(asset.name, () => jumpToAsset(asset.id), 'quiet')));
+  if (!favorite.length) $('favorites-list').append(el('p', 'section-info', '즐겨찾기 없음'));
+  $('recent-list').replaceChildren(...recents.map(item => button(item.name, () => jumpToAsset(item.asset_id, item.path), 'quiet')));
+  if (!recents.length) $('recent-list').append(el('p', 'section-info', '최근 선택 없음'));
+}
+function modelContext(file, local, signal) {
+  if (assetById.has(file.asset_id)) {
+    if (!modelDetails.has(file.asset_id)) {
+      const pending = api('/api/asset?' + new URLSearchParams({id: file.asset_id}));
+      modelDetails.set(file.asset_id, pending);
+      pending.catch(() => { if (modelDetails.get(file.asset_id) === pending) modelDetails.delete(file.asset_id); });
+    }
+    return modelDetails.get(file.asset_id);
+  }
+  if (local?.path === file.folder) return {...local, folder: local.path};
+  return api('/api/folder?' + new URLSearchParams({path: file.folder}), {signal}).then(data => ({...data, folder: data.path}));
+}
+async function selectEntry(file, folder, local) {
+  const seq = ++detailSeq;
+  selectedFile = file; detail = null;
+  selectedId = folder ? folder.asset_id : file?.asset_id ?? local.asset_id;
+  let pending = Promise.resolve(null);
+  if (assetById.has(selectedId)) {
+    const id = selectedId, writing = reviewWrite;
+    pending = (async () => {
+      if (writing) await writing;
+      return api('/api/asset?' + new URLSearchParams({id}));
+    })();
+    if (file?.asset_id === id) {
+      modelDetails.set(id, pending);
+      pending.catch(() => { if (modelDetails.get(id) === pending) modelDetails.delete(id); });
+    }
+  }
+  if (file && !folder) {
+    recents = [{name: file.name, path: file.path, asset_id: file.asset_id}, ...recents.filter(entry => entry.path !== file.path)].slice(0, 12);
+    preference('asset-hub-recents', JSON.stringify(recents)); renderRail();
+  }
+  updateDelivery();
+  inspector.show(file, folder, local, pending);
+  currentRead = stage.show(file, folder, local, pending.catch(() => null)).catch(error => {
+    if (seq === detailSeq) notify(error.message, true);
+  });
+  detailRead = pending.then(data => {
+    if (seq === detailSeq) {
+      detail = data;
+      for (const image of images()) compare.refresh(image);
+    }
+  }, () => {});
+  await detailRead;
+  if (seq === detailSeq) detailRead = null;
+}
+const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
+  owner: id => assetById.get(id), matches: fileMatches, narrowed, onSelect: selectEntry, onChange: syncSelection,
+  onParent(path) {
+    if (collection) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
+    setFilter({...defaultFilter, sort: browser.sort()});
+    return browser.openFolder(path);
+  },
+  watch: actionRegistry.watch, modelContext, preference, statuses});
+const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner,
+  pinImage, action, jump: jumpToAsset,
+  modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
+const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, linksSection, uploadSection,
+  stageNames, mutate: mutateReviews, action, openImage, grow: largePreview,
+  star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
+const batchTools = makeBatchTools({
+  el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,
+  selection: selectedIds, getFilter: snapshotFilter, applyFilter, jump: jumpToAsset, showFolder: path => action('folder', path),
+  onCollection(row) {
+    collection = row; filters.members = row ? new Set(row.asset_ids) : null;
+    if (row) { $('search-scope').value = 'all'; browser.navigate(''); } else browser.paint();
+  },
+  quickActions: () => actionRegistry.available(['view-toggle', 'lightbox', 'model-expand', 'draw', 'duplicates', 'zip', 'contact']),
+});
+
+function protectsInspector() {
+  return activeModal() || drafts.has(selectedId) || reviewWrite;
+}
+async function readCatalog(reopen = false) {
+  const ticket = ++catalogSeq;
+  catalogReading = $('refresh').disabled = $('disk-change').disabled = true;
+  try {
+    if (reviewWrite) await reviewWrite;
+    if (ticket !== catalogSeq) return;
+    const data = await api('/api/assets');
+    if (ticket !== catalogSeq) return;
+    assets = data.assets; assetById = new Map(assets.map(asset => [asset.id, asset]));
+    for (const asset of assets) updateSearch(asset);
+    signature = data.signature; modelDetails.clear();
+    $('disk-change').hidden = true;
+    document.title = data.title || 'GameAssetHub';
+    $('hub-title').textContent = document.title;
+    $('hub-title').title = document.title;
+    markupPrefix = data.markup_prefix;
+    ueEnabled = data.ue_enabled;
+    const reviewLabel = ueEnabled ? '리뷰 · UE' : '리뷰';
+    $('review-tab-label').textContent = $('review-guide-tab').textContent = reviewLabel;
+    const sync = $('sync-status');
+    sync.hidden = !ueEnabled;
+    sync.dataset.state = data.ue_sync;
+    sync.textContent = ({ready: 'R3 경로 명부 연결됨', invalid: 'ContentPaths.json 읽기 실패',
+      missing: 'R3 U0b 대기 중 (ContentPaths.json 미생성)', unconfigured: 'UE 경로 명부가 설정되지 않음'})[data.ue_sync] ?? '';
+    renderFilters();
+    const banner = $('catalog-banner'); banner.textContent = data.warnings.join(' · '); banner.hidden = !data.warnings.length;
+    const tree = await api('/api/tree');
+    if (ticket !== catalogSeq) return;
+    browser.setTree(tree);
+    renderRail(); pendingCount();
+    const location = browser.current();
+    if (!location) await browser.openInitial();
+    else await browser.refresh({preserve: true, choose: reopen && !protectsInspector()});
+  } catch (error) {
+    if (ticket !== catalogSeq) return;
+    if (!assets.length) $('grid').replaceChildren(el('div', 'empty', `보관함을 열지 못했습니다: ${error.message}`));
+    notify(error.message, true);
+  } finally {
+    if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
+  }
+}
+async function pollDisk() {
+  if (document.hidden || polling || catalogReading || !signature) return;
+  const ticket = catalogSeq;
+  polling = true;
+  try {
+    const result = await api('/api/catalog/signature');
+    if (ticket !== catalogSeq || document.hidden) return;
+    const changed = result.signature !== signature;
+    if (changed && $('disk-change').hidden) $('announcement').textContent = $('disk-change').textContent;
+    $('disk-change').hidden = !changed;
+    if (changed && $('auto-refresh').checked && !protectsInspector() && !uploadActive) await readCatalog(true);
+  } catch { /* The next visible poll retries; keep any pending disk notice. */ }
+  finally { polling = false; }
+}
+function updateSearch(asset) {
+  asset.search = [asset.id, asset.name, asset.folder, categoryNames[asset.category], ...asset.tags, ...asset.types,
+    ...asset.stages.map(stage => stageNames[stage]), statuses[asset.status]].join(' ').toLocaleLowerCase();
+}
+function applyReview(id, review) {
+  const asset = assetById.get(id);
+  if (!asset) return;
+  Object.assign(asset, {status: review.status, tags: review.tags, starred: review.starred}); updateSearch(asset);
+}
+function reviewBusy() {
+  if (!reviewWrite && !catalogReading) return false;
+  notify('앞선 읽기 또는 저장이 끝난 뒤 다시 시도하세요.');
+  return true;
+}
+function queueReviewWrite(work) {
+  // Finish an already-started detail read first. New reads wait for this write.
+  const write = Promise.resolve(detailRead).then(work).finally(() => { reviewWrite = null; });
+  reviewWrite = write.catch(() => {});
+  return write;
+}
+function writeReview(work) {
+  return queueReviewWrite(work).catch(error => notify(error.message, true));
+}
+async function changeAttachments(id, work, redraw = true) {
+  if (reviewWrite || catalogReading) throw new Error('앞선 읽기 또는 저장이 끝난 뒤 다시 시도하세요.');
+  return queueReviewWrite(async () => {
+    const result = await work();
+    if (detail?.id === id) {
+      detail.review.markups = result.markups;
+      const list = $('review-markups');
+      if (redraw && list) attachments.render(list, detail);
+    }
+    return result;
+  });
+}
+function mutateReviews(ids, fields) {
+  if (!ids.length || reviewBusy()) return;
+  if (ids.some(id => drafts.has(id))) { notify('선택한 애셋의 리뷰 초안을 먼저 저장하세요.', true); return; }
+  batchWriting = new Set(ids);
+  if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
+  return writeReview(async () => {
+    try {
+      const {reviews, updated} = await api('/api/reviews/batch', jsonPost({asset_ids: ids, ...fields}));
+      for (const [id, review] of Object.entries(reviews)) applyReview(id, review);
+      if (detail && Object.hasOwn(reviews, detail.id)) {
+        detail.review = reviews[detail.id]; inspector.updateReview(detail);
+      }
+      await browser.refresh({choose: false}); renderRail(); pendingCount();
+      notify(updated ? `리뷰 ${updated}개를 변경했습니다.` : '변경할 항목이 없습니다.');
+      return true;
+    } finally {
+      batchWriting.clear();
+      if ($('review-panel')) $('review-panel').inert = false;
+    }
+  });
+}
+async function action(name, path) {
+  try { await api('/api/action', jsonPost({action: name, path})); }
+  catch (error) { notify(error.message, true); }
+}
+function section(title, corner) {
+  const box = el('section', 'inspector-section'), head = el('div', 'section-head');
+  head.append(el('h3', '', title)); if (corner) head.append(corner); box.append(head);
+  return box;
+}
+
+function reviewSection(data) {
+  const draft = drafts.get(data.id) ?? {status: data.review.status ?? 'unreviewed', notes: data.review.notes ?? '',
+    tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null};
+  function remember() { drafts.set(data.id, draft); stamp.textContent = '저장되지 않은 변경'; }
+  const box = section('사람 리뷰'), list = el('div', 'actions review-buttons'), notes = el('textarea', 'review-notes');
+  box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
+  const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
+  const controls = el('div', 'actions review-foot'), stamp = el('span');
+  const date = () => draft.base_updated_at ? `저장 ${timeFormat.format(new Date(draft.base_updated_at))}` : '아직 저장하지 않음';
+  stamp.textContent = drafts.has(data.id) ? '저장되지 않은 변경' : date();
+  const statusButtons = Object.entries(statuses).map(([key, value]) => {
+    const node = button('', () => { draft.status = key; renderStatus(); remember(); });
+    node.append(dot(key), el('span', '', value)); node.dataset.status = key;
+    return node;
+  });
+  function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
+  list.append(...statusButtons); renderStatus();
+  notes.value = draft.notes; notes.maxLength = 12000; notes.placeholder = '관찰한 점, 기대하는 결과, 수정할 부분을 적어 주세요.';
+  notes.setAttribute('aria-label', '리뷰 메모'); notes.oninput = () => { draft.notes = notes.value; remember(); };
+  const template = button('수정 메모 틀', () => {
+    if (!notes.value.trim()) { notes.value = '관찰:\n기대:\n수정할 점:'; notes.oninput(); }
+    notes.focus();
+  }, 'quiet');
+  tagInput.placeholder = '태그 추가 (예: 재질)'; tagInput.maxLength = 32; tagInput.setAttribute('aria-label', '리뷰 태그');
+  tagInput.value = draft.pendingTag;
+  tagInput.oninput = () => { draft.pendingTag = tagInput.value; remember(); };
+  function renderTags() {
+    tags.replaceChildren(...draft.tags.map(tag => button(`${tag} ×`, () => {
+      draft.tags = draft.tags.filter(t => t !== tag); renderTags(); remember();
+    }, 'tag-remove')));
+  }
+  function addTag() {
+    const tag = tagInput.value.trim();
+    if (tag && !draft.tags.includes(tag)) {
+      if (draft.tags.length >= 16) { notify('태그는 16개까지 추가할 수 있습니다.'); return false; }
+      draft.tags.push(tag); renderTags(); remember();
+    }
+    draft.pendingTag = tagInput.value = '';
+    return true;
+  }
+  tagInput.onkeydown = event => { if (event.key === 'Enter' && !event.ctrlKey && !event.isComposing) { event.preventDefault(); addTag(); } };
+  renderTags(); tagLine.append(tagInput, button('추가', addTag));
+  const save = actionButton('리뷰 저장', 'save-review', {save: () => {
+    if (reviewBusy() || !addTag()) return;
+    save.disabled = true;
+    const sent = {status: draft.status, notes: draft.notes, tags: [...draft.tags], base_updated_at: draft.base_updated_at};
+    return writeReview(async () => {
+      try {
+        const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}));
+        const changedInFlight = draft.status !== sent.status || draft.notes !== sent.notes ||
+          draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim());
+        draft.base_updated_at = saved.updated_at; data.review = saved; attachments.render(markups, data);
+        if (!changedInFlight) { drafts.delete(data.id); stamp.textContent = date(); }
+        applyReview(data.id, saved);
+        if (!changedInFlight && data === detail) inspector.updateReview(data);
+        await browser.refresh({choose: false}); renderRail(); pendingCount();
+        notify('리뷰를 저장했습니다.');
+      } finally { save.disabled = false; }
+    });
+  }}, 'primary');
+  save.id = 'save-review';
+  const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data);
+  const handoff = button('이 에셋 수정 지시 복사', () => copyAssetHandoff(data.id), 'quiet');
+  controls.append(stamp, save); box.append(list, notes, template, tags, tagLine, controls, handoff, attachments.zone(data.id), markups);
+  return box;
+}
+function linksSection(data) {
+  if (!ueEnabled) return null;
+  const box = section('Unreal 연동', el('small', '', `${data.links.length}개 경로`));
+  if (!data.links.length) {
+    box.append(el('p', 'section-info', '현재 명부에서 이 애셋의 /Game 경로를 찾지 못했습니다.'));
+    return box;
+  }
+  const list = el('div', 'link-list');
+  for (const link of data.links) {
+    const row = el('div', 'link-row'), labels = el('div');
+    labels.append(el('code', '', link.path), el('small', '', `${link.source} · ${link.kind === 'directory' ? '폴더' : '패키지'} ${link.exists ? '있음' : '없음'}`));
+    row.append(dot(link.exists ? 'approved' : 'unreviewed'), labels); list.append(row);
+  }
+  box.append(list); return box;
+}
+function dropZone(node, receive) {
+  const accept = e => e.dataTransfer?.types.includes('Files');
+  node.ondragover = event => { if (accept(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; node.classList.add('is-over'); } };
+  node.ondragleave = event => { if (!node.contains(event.relatedTarget)) node.classList.remove('is-over'); };
+  node.ondrop = event => { if (accept(event)) { event.preventDefault(); node.classList.remove('is-over'); receive(event.dataTransfer.files); } };
+}
+function uploadSection(data, path) {
+  const box = section('파일 가져오기'), form = el('div', 'upload-target'), choose = el('select');
+  choose.setAttribute('aria-label', '가져올 폴더');
+  const targets = path ? [['folder', '현재 폴더']] : [];
+  if (data?.writable) targets.push(...(data.category === 'SourceAudio' ? [['root', '애셋 폴더'], ['audio', '가져온 클립 / Import']] :
+    [['work', '작업 / Work'], ['concept', '콘셉트 / Concept'], ['render', '렌더 / Renders'], ['export', '내보내기 / Export'], ['root', '애셋 폴더']]));
+  for (const [key, name] of targets) choose.append(opt(key, name));
+  const fileInput = el('input'); fileInput.type = 'file'; fileInput.hidden = fileInput.multiple = true;
+  const receive = files => ingest(files, choose.value === 'folder' ? {target: 'folder', path} : {target: choose.value, asset_id: data.id});
+  const select = button('파일 선택', () => fileInput.click());
+  const drop = button('선택한 하위 폴더로 파일 놓기', () => fileInput.click(), 'dropzone');
+  fileInput.onchange = () => { receive([...fileInput.files]); fileInput.value = ''; };
+  dropZone(drop, receive); form.append(choose, select, drop, fileInput); box.append(form);
+  return box;
+}
+async function ingest(input, target) {
+  const files = [...input];
+  if (!files.length) return;
+  if (uploadActive) { notify('앞선 파일을 가져오는 중입니다.'); return; }
+  uploadActive = true;
+  const batch = target.target === 'inbox' ? {batch: files[0].name.replace(/\.[^.]+$/, '')} : {};
+  let done = 0, renamed = 0, failures = [];
+  try {
+    for (const file of files) {
+      notify(`가져오는 중 ${done + failures.length + 1}/${files.length} · ${file.name}`);
+      try {
+        const result = await api('/api/upload?' + new URLSearchParams({...target, ...batch, filename: file.name}),
+          {method: 'POST', body: file, headers: {'X-Asset-Hub': '1', 'Content-Type': 'application/octet-stream'}});
+        done++; if (result.renamed) renamed++;
+      } catch (error) { failures.push(`${file.name}: ${error.message}`); }
+    }
+    if (done) await readCatalog(true);
+    notify(`${done}개 가져옴${renamed ? ` · 이름 충돌 ${renamed}개에 번호 추가` : ''}${failures.length ? ` · ${failures.join(' / ')}` : ''}`, Boolean(failures.length));
+  } finally { uploadActive = false; }
+}
+
+$('category-filter').append(opt('', '모든 카테고리'), ...Object.entries(categoryNames).map(([id, label]) => opt(id, label)));
+$('category-filter').onchange = event => { filters.category = event.target.value; renderFilters(); browser.paint(); };
+$('clear-filters').onclick = clearFilters;
+bind($('quick-open'), 'palette');
+for (const [kind, id] of Object.entries(delivery)) {
+  const control = bind($(id), kind), invoke = control.onclick;
+  control.onclick = () => { $('tools-menu').hidePopover(); invoke(); };
+}
+let beforeFavorites;
+$('star-filter').onclick = () => {
+  const scope = $('search-scope'), current = browser.current();
+  filters.starred = !filters.starred;
+  renderFilters();
+  if (current?.recent) { browser.paint(); return; }
+  if (filters.starred) { beforeFavorites = scope.value; scope.value = 'all'; }
+  else if (beforeFavorites) scope.value = beforeFavorites;
+  if (current) browser.navigate(current.path, {preserve: true});
+};
+$('select-filtered').onclick = () => { $('filter-menu').hidePopover(); browser.selectAll(); };
+$('clear-selection').onclick = () => browser.clearSelection();
+$('batch-status').onchange = event => {
+  const select = event.target, status = select.value; select.value = '';
+  mutateReviews(batchIds(), {status});
+};
+async function batchTag(key) {
+  const input = $('batch-tag'), tag = input.value.trim();
+  if (!tag) { input.focus(); return; }
+  if (await mutateReviews(batchIds(), {[key]: tag}) && input.value.trim() === tag) input.value = '';
+}
+$('batch-add-tag').onclick = () => batchTag('add_tag');
+$('batch-remove-tag').onclick = () => batchTag('remove_tag');
+$('batch-star').onclick = () => mutateReviews(batchIds(), {starred: true});
+$('batch-unstar').onclick = () => mutateReviews(batchIds(), {starred: false});
+$('batch-copy').onclick = async () => {
+  const ids = batchIds();
+  const control = $('batch-copy'); control.disabled = true;
+  try {
+    const reviews = await api('/api/reviews/export', jsonPost({asset_ids: ids}));
+    const text = JSON.stringify(reviews, null, 2);
+    if (!await copy(text, `선택한 리뷰 ${ids.length}개의 AI용 JSON을 복사했습니다.`) && !activeModal()) {
+      renderHandoff({reviews: [], markdown: ''}, {title: '선택한 리뷰', machine: text, count: ids.length});
+      $('pending-dialog').showModal();
+    }
+  } catch (error) { notify(error.message, true); }
+  finally { control.disabled = false; }
+};
+$('refresh').onclick = $('disk-change').onclick = () => readCatalog(true);
+function preference(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(key);
+    localStorage.setItem(key, value);
+  } catch { /* Preferences are optional if storage is unavailable. */ }
+}
+$('auto-refresh').checked = preference('asset-hub-auto-refresh') === 'true';
+$('auto-refresh').onchange = event => {
+  preference('asset-hub-auto-refresh', event.target.checked);
+  if (event.target.checked) pollDisk();
+};
+document.addEventListener('visibilitychange', pollDisk);
+setInterval(pollDisk, 5000);
+bind($('compare-pins'), 'compare');
+$('compare-pins').onclick = () => { $('tools-menu').hidePopover(); compareOpen(); };
+bind($('help-shortcuts'), 'help');
+bind($('audio-play'), 'play', {play: audio.toggle});
+bind(audio.muteButton, 'mute', {mute: audio.mute});
+for (const slot of ['a', 'b']) bind($(`play-${slot}`), `deck-${slot}`);
+const handoffLabels = {changes: '수정요청', hold: '보류', all: '전체 리뷰'};
+let handoffScope = 'changes', handoffRequest = 0, handoffMarkdown = '';
+function handoffCard(review) {
+  const card = el('article', 'handoff-card'), head = el('div', 'handoff-card-head'), status = el('span', 'handoff-status');
+  status.append(dot(review.status), el('span', '', statuses[review.status] ?? review.status));
+  head.append(el('h3', '', review.asset_id), status);
+  card.append(head, el('p', 'handoff-notes', review.notes || '리뷰 메모 없음'));
+  for (const item of review.markups) {
+    const row = el('div', 'handoff-attachment'), image = el('img'), body = el('div');
+    image.loading = 'lazy'; image.src = fileURL(item.path); image.alt = '';
+    body.append(attachmentBadge(el, item.kind), el('p', '', item.note || '첨부 메모 없음'), el('code', '', item.absolute_path));
+    row.append(image, body); card.append(row);
+  }
+  return card;
+}
+function renderHandoff({reviews, markdown}, {title, machine, count = reviews.length} = {}) {
+  const single = Boolean(title);
+  handoffMarkdown = markdown;
+  $('pending-title').textContent = title ?? 'AI 수정 요청 전달함';
+  $('pending-filters').hidden = single;
+  $('pending-guide').hidden = single || handoffScope !== 'changes' || count > 0;
+  $('pending-count').textContent = `${title ?? handoffLabels[handoffScope]} ${count}건`;
+  $('pending-cards').replaceChildren(...reviews.map(handoffCard));
+  $('pending-empty').hidden = single || handoffScope === 'changes' || count > 0;
+  $('pending-markdown-copy').disabled = !markdown;
+  $('pending-preview').hidden = true;
+  $('pending-preview').value = markdown;
+  $('pending-text').value = machine ?? JSON.stringify(reviews, null, 2);
+  $('pending-raw').open = machine !== undefined;
+  const filters = $('pending-filters').querySelectorAll('button');
+  for (const control of filters) pressed(control, control.dataset.status === handoffScope);
+}
+async function loadHandoff(status) {
+  const ticket = ++handoffRequest;
+  handoffScope = status;
+  renderHandoff({reviews: [], markdown: ''});
+  $('pending-guide').hidden = $('pending-empty').hidden = true;
+  $('pending-count').textContent = '저장된 리뷰를 불러오는 중…';
+  try {
+    const result = await api('/api/reviews/handoff?' + new URLSearchParams({status}));
+    if (ticket === handoffRequest) renderHandoff(result);
+  } catch (error) { if (ticket === handoffRequest) $('pending-count').textContent = error.message; }
+}
+async function copyAssetHandoff(id) {
+  try {
+    if (reviewWrite) await reviewWrite;
+    const result = await api('/api/reviews/handoff?' + new URLSearchParams({id}));
+    if (!await copy(result.markdown, '이 애셋의 저장된 수정 지시를 복사했습니다.') && !activeModal()) {
+      renderHandoff(result, {title: '이 애셋 수정 지시'});
+      $('pending-dialog').showModal();
+      showHandoffPreview();
+    }
+  } catch (error) { notify(error.message, true); }
+}
+function showHandoffPreview() {
+  const field = $('pending-preview'); field.hidden = false; field.focus(); field.select();
+}
+function pendingCount() {
+  const count = assets.filter(asset => asset.status === 'changes').length;
+  $('pending-badge').textContent = count; $('pending-badge').hidden = !count;
+}
+$('pending').onclick = () => { $('pending-dialog').showModal(); loadHandoff('changes'); };
+$('pending-dialog').onclose = () => { if (!$('pending-dialog').open) handoffRequest++; };
+$('pending-filters').onclick = event => {
+  const status = event.target.closest('button')?.dataset.status;
+  if (status && status !== handoffScope) loadHandoff(status);
+};
+$('pending-close').onclick = () => $('pending-dialog').close();
+$('pending-markdown-copy').onclick = async () => {
+  if (!await copy(handoffMarkdown, '채팅용 수정 지시를 복사했습니다.')) showHandoffPreview();
+};
+$('pending-copy').onclick = () => copy($('pending-text').value, '기계용 JSON을 복사했습니다.');
+$('inbox').onclick = () => { $('tools-menu').hidePopover(); $('inbox-files').click(); };
+$('inbox-files').onchange = event => { ingest(event.target.files, {target: 'inbox'}); event.target.value = ''; };
+dropZone($('inbox'), files => ingest(files, {target: 'inbox'}));
+window.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
+window.addEventListener('drop', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
+const workspace = $('workspace');
+const themes = {'cyberpunk': 'Cyberpunk', dark: 'Dark', forest: 'Forest', gray: 'Gray', light: 'Light',
+  midnight: 'Midnight', 'mint-gum': 'Mint Gum', pastel: 'Pastel', vampire: 'Vampire'};
+function theme(value) {
+  const next = Object.hasOwn(themes, value) ? value : 'dark';
+  document.documentElement.dataset.theme = next; preference('asset-hub-theme', next);
+  $('theme-button').title = `테마 · ${themes[next]}`;
+  for (const control of $('theme-menu').children) pressed(control, control.dataset.theme === next);
+  if (modelActive()) stage.viewer().refreshLighting();
+}
+for (const [id, name] of Object.entries(themes)) {
+  const choice = button(name, () => { theme(id); $('theme-menu').hidePopover(); $('theme-button').focus(); });
+  choice.dataset.theme = id; $('theme-menu').append(choice);
+}
+theme(preference('asset-hub-theme'));
+function setInspector(show) {
+  $('inspector').hidden = $('resizer').hidden = !show;
+  workspace.classList.toggle('no-inspector', !show); pressed($('inspector-toggle'), show);
+  preference('asset-hub-inspector', show);
+}
+$('inspector-toggle').onclick = () => setInspector($('inspector').hidden);
+setInspector(preference('asset-hub-inspector') !== 'false');
+
+function setLayout(mode) {
+  workspace.dataset.layout = mode;
+  $('layout-mode').value = mode; preference('asset-hub-layout', mode);
+  if (mode === 'grid') stage.viewer()?.turntable(false);
+}
+$('layout-mode').onchange = event => setLayout(event.target.value);
+setLayout(preference('asset-hub-layout') === 'grid' ? 'grid' : 'studio');
+function splitter(id, prop, fallback, min, max, position, axis, reverse = false) {
+  const node = $(id);
+  let value = Number(preference(`asset-hub-split-${id}`)) || fallback;
+  function set(next, save = true) {
+    value = Math.round(Math.max(min, Math.min(max(), next)));
+    workspace.style.setProperty(prop, `${value}${axis === 'y' ? '%' : 'px'}`);
+    node.setAttribute('aria-valuenow', value); node.setAttribute('aria-valuemin', min); node.setAttribute('aria-valuemax', max());
+    if (save) preference(`asset-hub-split-${id}`, value);
+  }
+  node.onpointerdown = event => { if (event.button === 0) node.setPointerCapture(event.pointerId); };
+  node.onpointermove = event => { if (node.hasPointerCapture(event.pointerId)) set(position(event)); };
+  node.onkeydown = event => {
+    const key = (axis === 'y' ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight']).indexOf(event.key);
+    if (key !== -1) { event.preventDefault(); set(value + (key ? 1 : -1) * (reverse ? -1 : 1) * (axis === 'y' ? 4 : 16)); }
+  };
+  set(value, false); window.addEventListener('resize', () => set(value, false));
+}
+splitter('left-split', '--left', 250, 148, () => Math.min(430, innerWidth * .3), event => event.clientX, 'x');
+splitter('resizer', '--right', 340, 258, () => Math.min(620, innerWidth * .42), event => innerWidth - event.clientX, 'x', true);
+splitter('stage-split', '--stage', 63, 32, () => 79, event => {
+  const rect = $('catalog').getBoundingClientRect(); return 100 * (event.clientY - rect.top) / rect.height;
+}, 'y');
+$('clear-thumbs').onclick = async () => {
+  $('tools-menu').hidePopover();
+  try { notify(`썸네일 캐시 ${await browser.clearThumbs()}개를 비웠습니다.`); }
+  catch (error) { notify(error.message, true); }
+};
+document.addEventListener('keydown', event => {
+  if (!event.altKey || event.ctrlKey || event.metaKey || activeModal() || event.target.matches('input, textarea, select')) return;
+  const direction = {ArrowLeft: 'back', ArrowRight: 'forward', ArrowUp: 'up'}[event.key];
+  if (direction) { event.preventDefault(); browser.nav(direction); }
+});
+renderFilters(); readCatalog();

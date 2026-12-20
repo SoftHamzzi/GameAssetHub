@@ -1,0 +1,1427 @@
+"""Focused headless tests. Real-project access is read-only."""
+
+from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime
+import gzip
+from hashlib import file_digest, sha256
+from html.parser import HTMLParser
+from http.client import HTTPConnection
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+import wave
+from zipfile import ZipFile
+import zlib
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from catalog import Catalog, Paths, read_json  # noqa: E402
+from server import MAX_IMAGE, MAX_TEXT, create_server, valid_png  # noqa: E402
+from thumbnails import MAX_THUMB, extract_blend_preview, thumb_key  # noqa: E402
+
+ART = 'Project/SourceArt'
+AUDIO = 'Project/SourceAudio'
+QA = 'Project/Scripts/QA'
+CONTENT = 'Project/Content'
+STATE = 'Project/Saved/AssetHub'
+STORE = f'{STATE}/reviews.json'
+LEGACY_STORE = f'{ART}/_AssetHub/reviews.json'
+MARKUPS = f'{STATE}/markups'
+CACHE_PATH = Path(STATE) / 'thumbs'
+FIXTURE_CONFIG = dict(source_art=ART, source_audio=AUDIO, art_docs='DOCS/art', qa=QA, content=CONTENT,
+                      state_dir=STATE, title='Project Asset Hub')
+ALPHA = f'{ART}/Props/Alpha'
+BETA = f'{ART}/Props/Beta'
+
+
+def fixture(root, path, data=b'asset'):
+    file = root / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(json.dumps(data, ensure_ascii=False).encode() if isinstance(data, dict) else data)
+    return file
+
+
+class HTTPFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name).resolve()
+        cls.server = create_server(cls.root, 0, FIXTURE_CONFIG)
+        cls.addClassCleanup(cls.server.server_close)
+        cls.thread = Thread(target=cls.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+        cls.thread.start()
+        cls.addClassCleanup(cls.thread.join, 1)
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def request(self, path, method='GET', body=None, headers=None, expected=200):
+        connection = HTTPConnection('127.0.0.1', self.server.server_port, timeout=4)
+        options = dict(headers or {})
+        if method == 'POST' and 'X-Asset-Hub' not in options:
+            options['X-Asset-Hub'] = '1'
+        if isinstance(body, dict):
+            options['Content-Type'] = 'application/json'
+            body = json.dumps(body).encode()
+        try:
+            connection.request(method, path, body=body, headers=options)
+            with connection.getresponse() as response:
+                data = response.read()
+                self.assertEqual(response.status, expected, data)
+                if response.getheader('Content-Type', '').startswith('application/json') and data:
+                    data = json.loads(data)
+                return data, response.headers
+        finally:
+            connection.close()
+
+    def get(self, endpoint, **query):
+        return self.request(endpoint + ('?' + urlencode(query) if query else ''))[0]
+
+
+class FixtureAPI(HTTPFixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for path, data in (
+            (f'{ALPHA}/Concept/Source.png', b'concept'), (f'{ALPHA}/Renders/Final.png', b'render'),
+            (f'{ALPHA}/Textures/T_Alpha.png', b'texture'), (f'{ALPHA}/Work/Alpha.blend', b'blend'),
+            (f'{ALPHA}/Export/SM_Alpha.fbx', b'0123456789'), (f'{BETA}/Beta.glb', b'glb'),
+            (f'{AUDIO}/F59/Metal/Clip.wav', b'RIFF-test'), ('DOCS/art/concept/shop/Draft.webp', b'art'),
+            (f'{ART}/_AssetHub/ShouldNotAppear.png', b'write-only'),
+            (f'{ART}/_Tripo/Inbox/Socky.fbx', b'model'), (f'{ART}/_Tripo/Inbox/Socky.fbm/Texture.png', b'texture'),
+            (f'{ART}/Tools/secret.py', b'source code'), ('Outside.png', b'outside'),
+            (f'{CONTENT}/C3/Alpha/SM_Alpha.uasset', b'package'), (f'{CONTENT}/C4/Device/SM_Device.uasset', b'package'),
+        ):
+            fixture(cls.root, path, data)
+        fixture(cls.root, f'{ALPHA}/Export/Alpha.manifest_entry.json', {
+            'assembled_bounds_cm': {'size': [30, 45, 60]},
+            'fbx': [{'path': f'{ALPHA}/Export/SM_Alpha.fbx', 'mesh': 'SM_Alpha', 'size': [20, 40, 60]}],
+        })
+        fixture(cls.root, f'{QA}/C3_ItemModels.json', {
+            'items': [{'item': 'Alpha', 'folder': '/Game/C3/Alpha'}],
+            'manifest_entries': [f'{ALPHA}/Export/Alpha.manifest_entry.json'],
+        })
+        fixture(cls.root, f'{QA}/C4_DeviceModels.json', {'devices': {'Device': {
+            'report': f'{ART}/Props/Device/Export/Device.export_report.json', 'folder': '/Game/C4/Device'}}})
+        fixture(cls.root, f'{ART}/Props/Device/Export/SM_Device.fbx')
+        fixture(cls.root, f'{ART}/Props/Device/Export/Device.export_report.json', {
+            'parts': [{'fbx': f'{ART}/Props/Device/Export/SM_Device.fbx', 'mesh': 'SM_Device',
+                       'bounds_cm': {'min': [-1, -2, -3], 'max': [1, 2, 3]}}],
+        })
+
+    def test_catalog_groups_lifecycle_and_dimensions(self):
+        data = self.get('/api/assets')
+        assets = {a['id']: a for a in data['assets']}
+        self.assertEqual(assets['Props/Alpha']['thumbnail'], f'{ALPHA}/Renders/Final.png')
+        self.assertEqual(assets['Props/Alpha']['stages'], ['concept', 'blender', 'render', 'ue'])
+        self.assertEqual(assets['SourceAudio/F59']['stages'], ['audio'])
+        self.assertEqual(assets['DOCS/art/concept/shop']['stages'], ['concept'])
+        self.assertEqual(assets['_Tripo/Inbox/@Socky']['stages'], ['tripo'])
+        self.assertFalse(any('_AssetHub' in asset for asset in assets))
+        self.assertEqual(data['counts']['Props'], 3)
+        alpha = self.get('/api/asset', id='Props/Alpha')
+        self.assertEqual(alpha['assembly']['cm'], [30, 45, 60])
+        self.assertEqual(next(f for f in alpha['files'] if f['kind'] == 'model')['dimensions']['cm'], [20, 40, 60])
+        device = self.get('/api/asset', id='Props/Device')
+        self.assertEqual(next(f for f in device['files'] if f['kind'] == 'model')['dimensions']['cm'], [2, 4, 6])
+
+    def test_media_supports_ranges_and_conditional_fetch(self):
+        url = '/api/file/' + ALPHA + '/Export/SM_Alpha.fbx'
+        data, headers = self.request(url, headers={'Range': 'bytes=2-4'}, expected=206)
+        self.assertEqual((data, headers['Content-Range']), (b'234', 'bytes 2-4/10'))
+        self.assertEqual(self.request(url, headers={'Range': 'bytes=-2'}, expected=206)[0], b'89')
+        self.request(url, headers={'Range': 'bytes=20-'}, expected=416)
+        self.request(url, headers={'If-None-Match': headers['ETag']}, expected=304)
+        self.assertEqual(self.request(url, method='HEAD')[1]['Content-Length'], '10')
+        self.assertEqual(self.get('/api/file', path=f'{ALPHA}/Concept/Source.png'), b'concept')
+
+    def test_request_boundary_traversal_and_cross_origin(self):
+        for path in ('../Outside.png', '/Outside.png', 'C:/Outside.png', f'{ART}/../../Outside.png',
+                     f'{ART}\\..\\Outside.png', f'{ART}/Props/Alpha/../Beta/Beta.glb', f'{ART}/_AssetHub/ShouldNotAppear.png',
+                     f'{ART}/Tools/secret.py', f'{CONTENT}/C3/Alpha/SM_Alpha.uasset', f'{ALPHA}/Work./Alpha.blend'):
+            with self.subTest(path=path):
+                self.request('/api/file?' + urlencode({'path': path}), expected=403)
+        self.request(f'/api/file/{ART}/%2e%2e/%2e%2e/Outside.png', expected=403)
+        self.request('/api/assets', headers={'Host': f'example.test:{self.server.server_port}'}, expected=403)
+        self.request('/api/assets', headers={'Origin': 'https://example.test'}, expected=403)
+        self.request('/api/review', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
+
+    def test_review_persists_sorted_history_and_preserves_failed_replacement(self):
+        b = self.request('/api/review', 'POST', {'asset_id': 'Props/Beta', 'status': 'hold', 'notes': '대기'})[0]
+        a = self.request('/api/review', 'POST', {'asset_id': 'Props/Alpha', 'status': 'changes',
+                                                  'notes': '재질 수정', 'tags': ['형태', '재질', '형태']})[0]
+        store = self.root / STORE
+        self.addCleanup(store.unlink, missing_ok=True)
+        raw = store.read_text(encoding='utf-8')
+        self.assertLess(raw.index('"Props/Alpha"'), raw.index('"Props/Beta"'))
+        self.assertIn('\n  "Props/Alpha"', raw)
+        self.assertIn('재질 수정', raw)
+        self.assertEqual(self.get('/api/review', id='Props/Beta'), b)
+        self.assertEqual(self.get('/api/reviews/pending'), {'Props/Alpha': a})
+        self.assertEqual(a['tags'], ['재질', '형태'])
+        change = {'asset_id': 'Props/Alpha', 'status': 'approved', 'base_updated_at': a['updated_at']}
+        with patch('pathlib.Path.replace', side_effect=PermissionError('fixture replacement failure')):
+            self.request('/api/review', 'POST', change, expected=500)
+        self.assertEqual(store.read_text(encoding='utf-8'), raw)
+        self.assertEqual(list(store.parent.glob('.reviews-*.tmp')), [])
+        updated = self.request('/api/review', 'POST', change)[0]
+        self.assertEqual([event['status'] for event in updated['history']], ['changes', 'approved'])
+        self.assertEqual(self.get('/api/reviews/pending'), {})
+        self.request('/api/review', 'POST', change, expected=409)
+        self.assertEqual(next(a for a in self.get('/api/assets')['assets'] if a['id'] == 'Props/Alpha')['status'], 'approved')
+
+    def test_upload_rejects_traversal_and_never_overwrites_concurrent_files(self):
+        headers = {'Content-Type': 'application/octet-stream'}
+        query = {'target': 'inbox', 'batch': 'QA 한글', 'filename': 'preview?.glb'}
+        dest = '/api/upload?' + urlencode(query)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            uploads = list(pool.map(lambda body: self.request(dest, 'POST', body, headers, expected=201)[0], [b'first', b'second']))
+        uploaded = [self.root / data['path'] for data in uploads]
+        self.assertCountEqual((f.read_bytes() for f in uploaded), [b'first', b'second'])
+        self.assertCountEqual((f.name for f in uploaded), ['preview_.glb', 'preview__2.glb'])
+        self.assertCountEqual((data['renamed'] for data in uploads), [False, True])
+        self.assertRegex(uploaded[0].parent.name, r'^\d{8}_QA 한글$')
+        self.assertEqual(list(uploaded[0].parent.glob('.ingest-*')), [])
+        asset_id = f'_Tripo/Inbox/{uploaded[0].parent.name}'
+        self.assertEqual(self.get('/api/asset', id=asset_id)['file_count'], 2)
+        selected = '/api/upload?' + urlencode({'target': 'work', 'asset_id': 'Props/Beta', 'filename': 'Trial.obj'})
+        added = self.request(selected, 'POST', b'v 0 0 0', headers, expected=201)[0]
+        self.assertEqual(added['path'], f'{BETA}/Work/Trial.obj')
+        self.assertIn(added['path'], {f['path'] for f in self.get('/api/asset', id='Props/Beta')['files']})
+        for override in ({'filename': '../escape.glb'}, {'filename': r'..\escape.glb'}, {'batch': '../../escape'},
+                         {'target': '../../Work', 'asset_id': 'Props/Alpha'}):
+            self.request('/api/upload?' + urlencode({**query, **override}), 'POST', b'bad', headers, expected=403)
+        self.request('/api/upload?' + urlencode({**query, 'filename': 'script.cmd'}), 'POST', b'bad', headers, expected=415)
+        self.assertFalse((self.root / 'escape.glb').exists())
+
+    def test_ue_sync_legacy_and_future_registry(self):
+        missing = self.get('/api/ue-sync')
+        self.assertEqual(missing['status'], 'missing')
+        self.assertFalse(missing['content_paths_present'])
+        alpha = next(x for x in missing['assets']['Props/Alpha'] if x['kind'] == 'package')
+        self.assertEqual((alpha['path'], alpha['exists']), ('/Game/C3/Alpha/SM_Alpha', True))
+        self.assertIn('/Game/C4/Device/SM_Device', {x['path'] for x in missing['assets']['Props/Device'] if x['exists']})
+        registry = fixture(self.root, f'{QA}/ContentPaths.json', {'paths': {
+            'BetaMesh': {'kind': 'object', 'path': '/Game/Project/Items/Beta/SM_New.SM_New', 'owner': 'test'},
+            'DeviceAlias': {'kind': 'class', 'path': '/Game/Project/Machines/BP_Hub.BP_Hub_C', 'asset_id': 'Props/Device'},
+            'LocalFile': {'kind': 'project_file', 'path': f'{BETA}/Beta.glb'},
+        }})
+        self.addCleanup(registry.unlink, missing_ok=True)
+        fixture(self.root, f'{CONTENT}/Project/Items/Beta/SM_New.uasset')
+        result = self.get('/api/ue-sync')
+        self.assertTrue(result['content_paths_present'])
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['assets']['Props/Beta'], [{'path': '/Game/Project/Items/Beta/SM_New.SM_New',
+            'kind': 'object', 'source': 'ContentPaths.json', 'exists': True}])
+        self.assertIn({'path': '/Game/Project/Machines/BP_Hub.BP_Hub_C', 'kind': 'class',
+            'source': 'ContentPaths.json', 'exists': False}, result['assets']['Props/Device'])
+
+    def test_local_action_rejects_dangerous_paths_and_types_before_launch(self):
+        with patch('server.subprocess.Popen') as launch:
+            for action, path in [('blender', f'{BETA}/Beta.glb'), ('blender', '../External.blend'),
+                                 ('explorer', f'{ART}/Tools/secret.py'), ('explorer', f'{ART}/_AssetHub'),
+                                 ('explorer', f'{CONTENT}/C3/Alpha/SM_Alpha.uasset')]:
+                self.request('/api/action', 'POST', {'action': action, 'path': path}, expected=403)
+            self.request('/api/action', 'POST', {'action': 'blender', 'path': f'{ALPHA}/Missing.blend'}, expected=404)
+            launch.assert_not_called()
+
+
+class BatchAPreviews(HTTPFixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.group = f'{ART}/Props/Inspection'
+        fixture(cls.root, f'{QA}/ContentPaths.json', {
+            'nodes': [{'path': '/Game/QA/Inspection', 'source_asset': 'Props/Inspection', 'kind': 'directory'},
+                      {'path': '/Game/QA/Inspection/SM_Fixture', 'source_asset': 'Props/Inspection'}],
+        })
+        for ext in ('mp4', 'webm', 'mov', 'flac'):
+            fixture(cls.root, f'{cls.group}/record.{ext}', b'0123456789')
+        fixture(cls.root, f'{cls.group}/empty.webm', b'')
+        cls.wav = f'{cls.group}/sample.wav'
+        with wave.open(str(cls.root / cls.wav), 'wb') as handle:
+            handle.setparams((2, 3, 48000, 0, 'NONE', 'not compressed'))
+            handle.writeframes(bytes(48))
+        original = (cls.root / cls.wav).read_bytes()
+        fixture(cls.root, f'{cls.group}/float.wav', original[:20] + b'\x03\x00' + original[22:])
+        fixture(cls.root, f'{cls.group}/broken.wav', original[:-1])
+        cls.json_raw = '  {"한글":9007199254740993,"한글":1}\r\n'
+        fixture(cls.root, f'{cls.group}/exact.json', b'\xef\xbb\xbf' + cls.json_raw.encode())
+        fixture(cls.root, f'{cls.group}/broken.json', b'{invalid')
+        fixture(cls.root, f'{cls.group}/asset_manifest.json', {'size_cm': [1, 2, 3]})
+        fixture(cls.root, f'{cls.group}/notes.md', '# 제목\r\n<img src=x onerror=alert(1)>\r\n'.encode('utf-16'))
+        fixture(cls.root, f'{cls.group}/big.txt', b'a' * (MAX_TEXT - 1) + '한'.encode() + b'after')
+        fixture(cls.root, f'{cls.group}/be.ini', b'\xfe\xff' + '단위=cm\r\n'.encode('utf-16-be'))
+        fixture(cls.root, f'{cls.group}/invalid.txt', b'\xff\x00')
+        for ext in ('py', 'log', 'csv', 'yaml', 'yml', 'html'):
+            fixture(cls.root, f'{cls.group}/plain.{ext}', b'<script>alert(1)</script>')
+        fixture(cls.root, f'{ART}/Tools/hidden.py', b'not a document')
+        fixture(cls.root, f'{QA}/internal.py', b'not a document')
+        fixture(cls.root, f'{ART}/_AssetHub/private.txt', b'not a document')
+        fixture(cls.root, 'Elsewhere.mp4', b'outside')
+        fixture(cls.root, 'Elsewhere.txt', b'outside')
+
+    def url(self, endpoint, path):
+        return endpoint + '?' + urlencode({'path': path})
+
+    def test_video_and_audio_seek_ranges(self):
+        for ext, mime in (('mp4', 'video/mp4'), ('webm', 'video/webm'), ('mov', 'video/quicktime'), ('flac', 'audio/flac')):
+            with self.subTest(ext=ext):
+                url = self.url('/api/file', f'{self.group}/record.{ext}')
+                contents, headers = self.request(url, headers={'Range': 'bytes=3-99'}, expected=206)
+                self.assertEqual((contents, headers['Content-Range']), (b'3456789', 'bytes 3-9/10'))
+                self.assertEqual(headers['Content-Type'], mime)
+                self.assertEqual(headers['Accept-Ranges'], 'bytes')
+                self.assertNotIn('Content-Disposition', headers)
+                self.assertEqual(self.request(url, headers={'Range': 'bytes=-3'}, expected=206)[0], b'789')
+                self.assertEqual(self.request(url, headers={'Range': 'bytes=1-', 'If-Range': '"stale"'})[0], b'0123456789')
+                for invalid in ('bytes=10-', 'bytes=-0', 'bytes=5-3', 'bytes=0-1,3-4'):
+                    data, boundary = self.request(url, headers={'Range': invalid}, expected=416)
+                    self.assertEqual((data, boundary['Content-Range']), (b'', 'bytes */10'))
+        _, headers = self.request(self.url('/api/file', f'{self.group}/empty.webm'),
+                                  headers={'Range': 'bytes=0-'}, expected=416)
+        self.assertEqual(headers['Content-Range'], 'bytes */0')
+
+    def test_wave_header_only_reports_verified_pcm(self):
+        self.assertEqual(self.get('/api/audio-info', path=self.wav),
+                         {'pcm': {'channels': 2, 'sample_rate': 48000, 'bit_depth': 24}})
+        for name in ('float.wav', 'broken.wav', 'record.flac'):
+            self.assertEqual(self.get('/api/audio-info', path=f'{self.group}/{name}'), {'pcm': None})
+        wav, headers = self.request(self.url('/api/file', self.wav), headers={'Range': 'bytes=0-3'}, expected=206)
+        self.assertEqual((wav, headers['Content-Type']), (b'RIFF', 'audio/wav'))
+
+    def test_text_preserves_source_and_limits_unicode_safely(self):
+        doc = self.get('/api/text', path=f'{self.group}/exact.json')
+        self.assertEqual((doc['text'], doc['encoding'], doc['truncated']), (self.json_raw, 'UTF-8 BOM', False))
+        self.assertEqual(self.get('/api/text', path=f'{self.group}/broken.json')['text'], '{invalid')
+        md = self.get('/api/text', path=f'{self.group}/notes.md')
+        self.assertEqual(md['text'], '# 제목\r\n<img src=x onerror=alert(1)>\r\n')
+        self.assertIn(md['encoding'], ('UTF-16 LE BOM', 'UTF-16 BE BOM'))
+        self.assertEqual(self.get('/api/text', path=f'{self.group}/be.ini')['text'], '단위=cm\r\n')
+        big = self.get('/api/text', path=f'{self.group}/big.txt')
+        self.assertTrue(big['truncated'])
+        self.assertEqual(big['text'], 'a' * (MAX_TEXT - 1))
+        self.request(self.url('/api/text', f'{self.group}/invalid.txt'), expected=415)
+        contents, headers = self.request(self.url('/api/file', f'{self.group}/exact.json'))
+        self.assertEqual(contents, b'\xef\xbb\xbf' + self.json_raw.encode())
+        self.assertEqual(headers['Content-Type'], 'text/plain')
+        self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
+
+    def test_registry_and_preview_security(self):
+        listing = self.get('/api/assets')
+        self.assertTrue(any(a['id'] == 'Props/Inspection' for a in listing['assets']))
+        asset = self.get('/api/asset', id='Props/Inspection')
+        kinds = {file['name']: file['kind'] for file in asset['files']}
+        for name in ('exact.json', 'notes.md', 'big.txt', 'be.ini', *(f'plain.{x}' for x in ('py', 'log', 'csv', 'yaml', 'yml'))):
+            self.assertEqual(kinds[name], 'text')
+        self.assertEqual(kinds['asset_manifest.json'], 'manifest')
+        self.assertEqual(kinds['record.mov'], 'video')
+        self.assertNotIn('plain.html', kinds)
+        for endpoint, paths in (
+            ('/api/file', (f'{self.group}/plain.html', 'Elsewhere.mp4')),
+            ('/api/text', (f'{self.group}/plain.html', 'Elsewhere.txt', f'{self.group}/../escape.txt',
+                           f'{ART}/Tools/hidden.py', f'{QA}/internal.py', f'{ART}/_AssetHub/private.txt', self.wav)),
+            ('/api/audio-info', (f'{self.group}/../sample.wav', f'{self.group}/exact.json')),
+        ):
+            for path in paths:
+                self.request(self.url(endpoint, path), expected=403)
+        info = self.get('/api/file-context', id=asset['id'], path=self.wav)
+        self.assertEqual(info['absolute'], str(self.root / self.wav))
+        self.assertEqual(info['unreal'], ['/Game/QA/Inspection', '/Game/QA/Inspection/SM_Fixture'])
+        self.request('/api/file-context?' + urlencode({'id': asset['id'], 'path': f'{QA}/ContentPaths.json'}), expected=403)
+        with patch('server.subprocess.Popen') as launch:
+            for path in (f'{self.group}/plain.html', f'{ART}/Tools/hidden.py', f'{self.group}/../plain.py'):
+                self.request('/api/action', 'POST', {'action': 'open', 'path': path}, expected=403)
+            launch.assert_not_called()
+
+
+def png(rgb, *, compressed=None):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    if compressed is None:
+        compressed = zlib.compress(bytes((0, *rgb)))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', compressed) + chunk(b'IEND', b''))
+
+
+class ImageSaveAPI(HTTPFixture):
+    original = png((10, 20, 30))
+    edited = png((255, 71, 87))
+
+    def source(self, suffix=''):
+        name = f'{self._testMethodName[5:]}{suffix}'
+        path = f'{ART}/Props/{name}/Concept/Source.png'
+        fixture(self.root, path, self.original)
+        self.get('/api/assets')
+        return f'Props/{name}', path
+
+    def send_image(self, endpoint, path, data=None, expected=201, headers=None, **query):
+        url = f'/api/{endpoint}?' + urlencode({'path': path, **query})
+        return self.request(url, 'POST', self.edited if data is None else data,
+                            {'Content-Type': 'image/png', **(headers or {})}, expected)[0]
+
+    def attach(self, asset_id, *, kind='image_markup', content_type='image/png', data=None,
+               expected=201, headers=None, **fields):
+        url = '/api/save-markup?' + urlencode(dict(asset_id=asset_id, kind=kind, **fields))
+        return self.request(url, 'POST', self.edited if data is None else data,
+                            {'Content-Type': content_type, **(headers or {})}, expected)[0]
+
+    def update_attachment(self, asset_id, path, expected=200, **fields):
+        return self.request('/api/review-attachment', 'POST', dict(asset_id=asset_id, path=path, **fields), expected=expected)[0]
+
+    def delete_attachment(self, asset_id, path, expected=200):
+        url = '/api/review-attachment?' + urlencode(dict(asset_id=asset_id, path=path))
+        return self.request(url, 'DELETE', headers={'X-Asset-Hub': '1'}, expected=expected)[0]
+
+    # Tier 1: stored attachments preserve image bytes, review ownership, and source files.
+    def test_3d_attachment_needs_no_existing_source_image_and_publish_is_atomic(self):
+        asset_id = 'Props/Capture'
+        source = f'{ART}/{asset_id}/Export/Capture.glb'
+        fixture(self.root, source, b'original model')
+        self.get('/api/assets')
+        review = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes', 'notes': '기존 메모'})[0]
+        first = self.attach(asset_id, kind='3d_sketch', source=source)['attachment']
+        second = self.attach(asset_id, kind='3d_sketch', data=self.original)['attachment']
+        self.assertNotEqual(first['path'], second['path'])
+        for item, pixels in ((first, self.edited), (second, self.original)):
+            path = item['path']
+            self.assertRegex(path, rf'^{MARKUPS}/Props_Capture_\d{{8}}_\d{{6}}(?:_\d+)?\.png$')
+            self.assertEqual((self.root / path).read_bytes(), pixels)
+            self.assertEqual(self.get('/api/file', path=path), pixels)
+            self.assertEqual(item['kind'], '3d_sketch')
+            self.assertIsNotNone(datetime.fromisoformat(item['created_at'].replace('Z', '+00:00')).tzinfo)
+        self.assertEqual(first['source'], source)
+        self.assertNotIn('source', second)
+        self.assertEqual((self.root / source).read_bytes(), b'original model')
+        record = {**review, 'markups': [first, second]}
+        store = self.root / STORE
+        self.assertEqual(json.loads(store.read_bytes())[asset_id], record)
+        self.assertEqual(self.get('/api/asset', id=asset_id)['review'], record)
+        self.assertEqual(self.get('/api/reviews/pending')[asset_id], record)
+        before = store.read_bytes()
+        with patch('pathlib.Path.replace', side_effect=PermissionError('fixture review replacement failure')):
+            self.attach(asset_id, kind='3d_sketch', source=source, expected=500)
+        self.assertEqual(store.read_bytes(), before)
+        self.assertCountEqual((self.root / MARKUPS).iterdir(), (self.root / item['path'] for item in (first, second)))
+        saved = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes',
+                             'notes': '수정한 메모', 'base_updated_at': review['updated_at']})[0]
+        self.assertEqual(saved['markups'], [first, second])
+
+    def test_reference_photo_preserves_png_jpeg_and_webp(self):
+        asset_id, source = self.source()
+        jpeg = b64decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a'
+                         'HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIy'
+                         'MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIA'
+                         'AhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEB'
+                         'AAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKoAoQP/'
+                         '2Q==')
+        webp = b64decode('UklGRjgAAABXRUJQVlA4ICwAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+5+S/+fmXy3750//G7tzLtQAAAA==')
+        for kind, data, mime, ext in (('reference', self.edited, 'image/png', '.png'),
+                                       ('photo', jpeg, 'image/jpeg', '.jpg'), ('reference', webp, 'image/webp', '.webp')):
+            with self.subTest(mime=mime):
+                result = self.attach(asset_id, kind=kind, content_type=mime, data=data, note='빛 방향 참고')
+                item = result['attachment']
+                self.assertEqual(result['status'], 'unreviewed')
+                self.assertEqual((item['kind'], item['note']), (kind, '빛 방향 참고'))
+                self.assertTrue(item['path'].endswith(ext))
+                self.assertTrue(item['path'].startswith(MARKUPS + '/'))
+                retrieved, headers = self.request('/api/file?' + urlencode({'path': item['path']}))
+                self.assertEqual((retrieved, headers.get_content_type()), (data, mime))
+                self.assertNotIn('source', item)
+        self.assertEqual((self.root / source).read_bytes(), self.original)
+
+    def test_attachment_rejects_invalid_data_and_paths(self):
+        asset_id, source = self.source()
+        for invalid in (b'not an image', self.edited[:-12], self.edited[:-1] + b'\x00',
+                        png((), compressed=b'not deflate'), png((), compressed=zlib.compress(b'\x00\x01'))):
+            self.attach(asset_id, data=invalid, expected=400)
+        for mime in ('image/jpeg', 'image/webp'):
+            self.attach(asset_id, content_type=mime, expected=400)
+        self.attach(asset_id, content_type='image/gif', expected=415)
+        self.attach(asset_id, expected=413, headers={'Content-Length': str(MAX_IMAGE + 1)})
+        self.attach(asset_id, expected=403, headers={'X-Asset-Hub': ''})
+        self.attach(asset_id, source=source.replace('/Concept/', '/../Concept/'), expected=403)
+        self.attach('../escape', expected=404)
+        self.attach(asset_id, kind='unreviewed', expected=400)
+        self.assertEqual(self.get('/api/review', id=asset_id), {})
+        self.request('/api/file?' + urlencode({'path': STORE}), expected=403)
+
+    def test_edits_persist_and_delete_is_scoped_to_owned_regular_files(self):
+        asset_id, source = self.source()
+        other_id, _ = self.source('_Other')
+        item = self.attach(asset_id, source=source)['attachment']
+        path = item['path']
+        self.assertEqual(self.get('/api/config')['markup_prefix'], f'{MARKUPS}/')
+        self.assertTrue(path.startswith(self.get('/api/config')['markup_prefix']))
+        self.update_attachment(other_id, path, kind='photo', note='wrong owner', expected=404)
+        self.delete_attachment(other_id, path, expected=404)
+        self.update_attachment(asset_id, path, kind='reference', note='두 줄\n메모', expected=400)
+        self.update_attachment(asset_id, path, kind='unknown', note='메모', expected=400)
+        edited = {**item, 'kind': 'reference', 'note': '측면 재질 참고'}
+        result = self.update_attachment(asset_id, path, kind='reference', note=' 측면 재질 참고 ')
+        self.assertEqual(result['markups'], [edited])
+        self.assertEqual(self.get('/api/asset', id=asset_id)['review']['markups'], [edited])
+
+        # An outside record or an image-suffixed directory must never become a delete target.
+        directory = f'{MARKUPS}/directory.png'
+        (self.root / directory).mkdir()
+        outside = fixture(self.root, f'{ART}/Unowned.png', self.original)
+        store = self.root / STORE
+        record = json.loads(store.read_bytes())
+        record[asset_id]['markups'] += [{'path': ref, 'kind': 'image_markup'}
+                                        for ref in (directory, f'{ART}/Unowned.png')]
+        fixture(self.root, STORE, record)
+        before = store.read_bytes()
+        self.delete_attachment(asset_id, f'{ART}/Unowned.png', expected=403)
+        self.delete_attachment(asset_id, directory, expected=403)
+        self.delete_attachment(asset_id, f'{MARKUPS}/../outside.png', expected=403)
+        self.assertEqual(store.read_bytes(), before)
+        self.assertTrue((self.root / directory).is_dir())
+        self.assertEqual(outside.read_bytes(), self.original)
+
+        with patch('pathlib.Path.replace', side_effect=PermissionError('fixture review replacement failure')):
+            self.delete_attachment(asset_id, path, expected=500)
+        self.assertEqual((self.root / path).read_bytes(), self.edited)
+        self.assertEqual(store.read_bytes(), before)
+        deleted = self.delete_attachment(asset_id, path)
+        self.assertEqual(deleted['markups'], record[asset_id]['markups'][1:])
+        self.assertFalse((self.root / path).exists())
+        self.request('/api/file?' + urlencode({'path': path}), expected=404)
+        self.assertEqual((self.root / source).read_bytes(), self.original)
+
+    def test_legacy_paths_are_normalized_and_handoff_formats_saved_reviews(self):
+        asset_id, source = self.source()
+        hold_id, _ = self.source('_Hold')
+        legacy = f'{ART}/_AssetHub/markups/Legacy.png'
+        legacy_file = fixture(self.root, legacy, self.original)
+        store = fixture(self.root, STORE, {asset_id: dict(status='changes', notes='모서리 정리\n톤 맞추기', markups=[legacy]),
+                                           hold_id: dict(status='hold', notes='나중에 확인')})
+        original = store.read_bytes()
+        item = self.get('/api/review', id=asset_id)['markups'][0]
+        self.assertEqual((item['path'], item['kind']), (legacy, 'image_markup'))
+        self.assertIsNotNone(datetime.fromisoformat(item['created_at'].replace('Z', '+00:00')).tzinfo)
+        self.assertEqual(self.get('/api/file', path=legacy), self.original)
+        self.assertEqual(store.read_bytes(), original)
+
+        reference = self.attach(asset_id, kind='reference', note='측면 참고')['attachment']
+        self.assertTrue(reference['path'].startswith(self.get('/api/config')['markup_prefix']))
+        self.assertFalse(legacy.startswith(self.get('/api/config')['markup_prefix']))
+        self.assertEqual(json.loads(store.read_bytes())[asset_id]['markups'], [item, reference])
+        payload = self.get('/api/reviews/handoff')
+        row, = payload['reviews']
+        self.assertEqual(row['asset_id'], asset_id)
+        self.assertEqual(row['notes'], '모서리 정리\n톤 맞추기')
+        self.assertEqual(row['sources'], [str(self.root / source)])
+        self.assertEqual(row['markups'], [{**entry, 'absolute_path': str(self.root / entry['path'])} for entry in (item, reference)])
+        self.assertEqual(payload['markdown'], '\n'.join((
+            '# 에셋 매니저 수정 요청', '', f'## {asset_id}', '- 상태: 수정요청', '',
+            '### 리뷰 메모', '모서리 정리\n톤 맞추기', '', '### 주요 원본 파일',
+            f'- {self.root / source}', '', '### 리뷰 첨부', f'- [그림 마크업] {legacy_file}',
+            f'- [레퍼런스] {self.root / reference["path"]} — 측면 참고', '')))
+        self.assertEqual([row['asset_id'] for row in self.get('/api/reviews/handoff', status='hold')['reviews']], [hold_id])
+        self.assertCountEqual([row['asset_id'] for row in self.get('/api/reviews/handoff', status='all')['reviews']], [asset_id, hold_id])
+        self.assertEqual(self.get('/api/reviews/handoff', id=hold_id), self.get('/api/reviews/handoff', status='hold'))
+
+        self.delete_attachment(asset_id, legacy, expected=403)
+        self.assertEqual(self.update_attachment(asset_id, legacy, detach=True)['markups'], [reference])
+        self.assertEqual(legacy_file.read_bytes(), self.original)
+
+    def test_new_version_does_not_collide_and_is_in_catalog(self):
+        asset_id, source = self.source()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saved = list(pool.map(lambda data: self.send_image('save-image', source, mode='new_version', data=data),
+                                  (self.edited, self.original)))
+        folder = source.rsplit('/', 1)[0]
+        paths = [result['path'] for result in saved]
+        self.assertCountEqual(paths, [f'{folder}/Source_edit_01.png', f'{folder}/Source_edit_02.png'])
+        self.assertEqual([(self.root / path).read_bytes() for path in paths], [self.edited, self.original])
+        self.assertEqual((self.root / source).read_bytes(), self.original)
+        files = {file['path']: file['version'] for file in self.get('/api/asset', id=asset_id)['files']}
+        self.assertTrue(all(files[result['path']] == result['version'] for result in saved))
+
+    def test_image_modes_reject_outside_roots_and_traversal(self):
+        _, source = self.source()
+        outside = fixture(self.root, 'Outside.png', self.original)
+        qa = fixture(self.root, f'{QA}/NotEditable.png', self.original)
+        for mode in ('new_version', 'overwrite'):
+            for invalid in ('Outside.png', f'{QA}/NotEditable.png', f'{ART}/../SourceArt/Bad.png',
+                            source.replace('/Concept/', '/Concept/../Concept/')):
+                with self.subTest(mode=mode, path=invalid):
+                    self.send_image('save-image', invalid, mode=mode, expected=403)
+        self.assertEqual(outside.read_bytes(), self.original)
+        self.assertEqual(qa.read_bytes(), self.original)
+
+    def test_image_modes_reject_link_escaping_editable_roots(self):
+        _, source = self.source()
+        outside = fixture(self.root, 'Uneditable/Photo.png', self.original)
+        link = (self.root / source).parent / 'Linked'
+        if os.name == 'nt':
+            # Junctions exercise the path guard without requiring Windows symlink privileges.
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(link), str(outside.parent)],
+                           check=True, capture_output=True, timeout=3)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(outside.parent, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        ref = (link / outside.name).relative_to(self.root).as_posix()
+        for mode in ('new_version', 'overwrite'):
+            self.send_image('save-image', ref, mode=mode, expected=403)
+        self.assertEqual(outside.read_bytes(), self.original)
+
+    def test_overwrite_replaces_atomically_and_updates_cache_version(self):
+        asset_id, source = self.source()
+        path = self.root / source
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        previous = str(path.stat().st_mtime_ns)
+        url = '/api/file/' + source
+        _, old_headers = self.request(url)
+        with patch('pathlib.Path.replace', side_effect=PermissionError('fixture overwrite replacement failure')):
+            self.send_image('save-image', source, mode='overwrite', version=previous, expected=500)
+        self.assertEqual(path.read_bytes(), self.original)
+        self.assertEqual(list(path.parent.glob('.image-*.tmp')), [])
+        result = self.send_image('save-image', source, mode='overwrite', version=previous, expected=200)
+        self.assertEqual(result, {'path': source, 'version': str(path.stat().st_mtime_ns)})
+        self.assertNotEqual(result['version'], previous)
+        updated, headers = self.request(url, headers={'If-None-Match': old_headers['ETag']})
+        self.assertEqual(updated, self.edited)
+        self.assertNotEqual(headers['ETag'], old_headers['ETag'])
+        detail = self.get('/api/asset', id=asset_id)
+        self.assertEqual(detail['thumbnail_version'], result['version'])
+        self.send_image('save-image', source, data=self.original, mode='overwrite', version=previous, expected=409)
+        self.assertEqual(path.read_bytes(), self.edited)
+
+    def test_overwrite_rejects_missing_or_unsupported_targets_and_mismatched_bytes(self):
+        _, source = self.source()
+        self.send_image('save-image', source.replace('Source.png', 'Missing.png'), mode='overwrite', expected=404)
+        for name in ('Mesh.fbx', 'Animated.gif'):
+            path = source.replace('Source.png', name)
+            fixture(self.root, path)
+            self.send_image('save-image', path, mode='overwrite', expected=400)
+            self.assertEqual((self.root / path).read_bytes(), b'asset')
+        path = source.replace('Source.png', 'Photo.jpg')
+        fixture(self.root, path, b'original jpg')
+        version = str((self.root / path).stat().st_mtime_ns)
+        self.send_image('save-image', path, mode='overwrite', version=version, expected=400)
+        self.send_image('save-image', path, mode='overwrite', version=version,
+                        headers={'Content-Type': 'image/jpeg'}, expected=400)
+        self.assertEqual((self.root / path).read_bytes(), b'original jpg')
+
+
+class BatchBBrowsing(HTTPFixture):
+    alpha, beta, gamma = 'Props/Alpha', 'Props/Beta', 'Props/Gamma'
+    nested = f'{ALPHA}/Work/Textures/Original'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for seconds, (path, data) in enumerate((
+            (f'{cls.nested}/sample.png', b'1'), (f'{cls.nested}/sample.tiff', b'2'),
+            (f'{ALPHA}/Work/Alpha.blend', b'3'), (f'{ART}/Props/Gamma/clip.wav', b'4567'),
+            (f'{BETA}/notes.md', b'# Notes'),
+        )):
+            file = fixture(cls.root, path, data)
+            os.utime(file, (1_700_000_000 + seconds,) * 2)
+
+    def setUp(self):
+        self.store = self.root / STORE
+        self.addCleanup(self.store.unlink, missing_ok=True)
+
+    def batch(self, ids, expected=200, **fields):
+        return self.request('/api/reviews/batch', 'POST', {'asset_ids': ids, **fields}, expected=expected)[0]
+
+    def test_nested_folders_count_unique_assets_without_splitting_reviews(self):
+        data = self.get('/api/assets')
+        root = data['folder_tree']
+        self.assertEqual(root['count'], 3)
+        props, = root['children']
+        self.assertEqual((props['path'], props['count']), ('Props', 3))
+        alpha, beta, gamma = props['children']
+        self.assertEqual([(node['name'], node['count']) for node in (alpha, beta, gamma)],
+                         [('Alpha', 1), ('Beta', 1), ('Gamma', 1)])
+        work, = alpha['children']
+        textures, = work['children']
+        original, = textures['children']
+        self.assertEqual((original['path'], original['count']), ('Props/Alpha/Work/Textures/Original', 1))
+        assets = {a['id']: a for a in data['assets']}
+        self.assertIn(original['path'], assets[self.alpha]['folders'])
+        self.assertNotIn(original['path'], assets[self.beta]['folders'])
+        self.assertEqual(self.get('/api/asset', id=self.alpha)['folder'], ALPHA)
+        self.assertEqual(self.get('/api/asset', id=self.alpha)['file_count'], 3)
+
+    def test_sort_filter_metadata_and_star_survives_individual_review(self):
+        fixture(self.root, STORE, {self.alpha: {'status': 'hold', 'notes': 'legacy', 'tags': ['art']}})
+        assets = {a['id']: a for a in self.get('/api/assets')['assets']}
+        self.assertFalse(assets[self.alpha]['starred'])
+        self.assertEqual(assets[self.alpha]['kinds'], ['image', 'model'])
+        self.assertEqual(assets[self.alpha]['types'], ['.blend', '.png', '.tiff'])
+        self.assertEqual(assets[self.beta]['kinds'], ['text'])
+        self.assertEqual(assets[self.gamma]['kinds'], ['audio'])
+        self.assertEqual([assets[key]['total_size'] for key in (self.alpha, self.beta, self.gamma)], [3, 7, 4])
+        self.assertEqual([assets[key]['mtime'] for key in (self.alpha, self.beta, self.gamma)],
+                         [1_700_000_002_000, 1_700_000_004_000, 1_700_000_003_000])
+        starred = self.batch([self.alpha], starred=True)['reviews'][self.alpha]
+        saved = self.request('/api/review', 'POST', {
+            'asset_id': self.alpha, 'status': 'changes', 'notes': 'new notes', 'tags': ['art'],
+            'base_updated_at': starred['updated_at'],
+        })[0]
+        self.assertTrue(saved['starred'])
+        self.assertTrue(json.loads(self.store.read_text(encoding='utf-8'))[self.alpha]['starred'])
+        self.assertTrue(self.get('/api/asset', id=self.alpha)['starred'])
+        self.assertEqual([a['id'] for a in self.get('/api/assets')['assets'] if a['starred']], [self.alpha])
+        self.batch([self.alpha], starred=False)
+        self.assertFalse(self.get('/api/review', id=self.alpha)['starred'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for testing the browser sort/filter module')
+    def test_browsing_orders_and_combines_filters_on_catalog_assets(self):
+        self.batch([self.alpha], status='changes', starred=True)
+        self.batch([self.gamma], status='approved', starred=True)
+        module = b64encode((HERE / 'static/catalog-query.js').read_bytes()).decode('ascii')
+        script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {browseAssets} = await import(process.argv[1]);
+const assets = JSON.parse(readFileSync(0, 'utf8')).map(a => ({...a, search: a.name.toLowerCase()}));
+const base = {folder: '', stages: [], reviews: new Set(), kind: '', starred: false};
+const order = (sort, filters = {}, query = '') =>
+  browseAssets(assets, {...base, ...filters}, query, sort).map(a => a.name);
+for (const [sort, names] of Object.entries({
+  'name-asc': ['Alpha', 'Beta', 'Gamma'], 'name-desc': ['Gamma', 'Beta', 'Alpha'],
+  'mtime-desc': ['Beta', 'Gamma', 'Alpha'], 'mtime-asc': ['Alpha', 'Gamma', 'Beta'],
+  'size-desc': ['Beta', 'Gamma', 'Alpha'], 'size-asc': ['Alpha', 'Gamma', 'Beta'],
+  status: ['Alpha', 'Beta', 'Gamma'],
+})) assert.deepEqual(order(sort), names);
+assert.deepEqual(order('name-asc', {kind: 'model', starred: true, reviews: new Set(['changes']),
+  folder: 'Props/Alpha/Work/Textures', stages: ['blender']}, 'AL pha'), ['Alpha']);
+assert.deepEqual(order('name-asc', {kind: 'text', starred: true}), []);
+assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script, 'data:text/javascript;base64,' + module],
+                                input=json.dumps(self.get('/api/assets')['assets']), text=True,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_batch_updates_once_and_exports_selected_reviews(self):
+        markup = f'{ART}/_AssetHub/markups/example.png'
+        fixture(self.root, STORE, {self.alpha: {'status': 'changes', 'notes': 'keep', 'tags': ['old'],
+                                               'markups': [markup], 'history': [{'notes': 'old'}]}})
+        ids = [self.alpha, self.beta, self.alpha]
+        replace = Path.replace
+        with patch.object(Path, 'replace', autospec=True, side_effect=replace) as commit:
+            result = self.batch(ids, status='approved', add_tag='new', remove_tag='old', starred=True)
+            self.assertEqual(commit.call_count, 1)
+        self.assertEqual(result['updated'], 2)
+        for key in (self.alpha, self.beta):
+            record = result['reviews'][key]
+            self.assertEqual((record['status'], record['tags'], record['starred']), ('approved', ['new'], True))
+            self.assertEqual(record['history'][-1]['status'], 'approved')
+            self.assertTrue(record['history'][-1]['starred'])
+        self.assertEqual(result['reviews'][self.alpha]['notes'], 'keep')
+        self.assertEqual(result['reviews'][self.alpha]['markups'],
+                         [{'path': markup, 'kind': 'image_markup', 'created_at': None}])
+        self.assertEqual(len(result['reviews'][self.alpha]['history']), 2)
+        self.assertEqual(len(result['reviews'][self.beta]['history']), 1)
+        self.assertEqual(json.loads(self.store.read_bytes()), result['reviews'])
+        selected = self.request('/api/reviews/export', 'POST', {'asset_ids': [self.alpha, self.gamma]})[0]
+        self.assertEqual(selected[self.alpha], result['reviews'][self.alpha])
+        self.assertEqual(selected[self.gamma], dict(status='unreviewed', notes='', tags=[], starred=False))
+        self.assertEqual(set(selected), {self.alpha, self.gamma})
+        with patch.object(Path, 'replace', side_effect=AssertionError('no-op cannot replace the store')):
+            self.assertEqual(self.batch(ids, starred=True)['updated'], 0)
+        self.assertEqual(self.batch(ids, status='unreviewed', remove_tag='new', starred=False)['updated'], 2)
+        self.assertEqual(self.get('/api/review', id=self.beta)['tags'], [])
+
+    def test_bad_asset_tag_overflow_and_failed_replace_roll_back_entire_batch(self):
+        fixture(self.root, STORE, {self.alpha: {'status': 'changes', 'tags': ['old']},
+                                   self.beta: {'status': 'hold', 'tags': [str(i) for i in range(16)]}})
+        raw = self.store.read_bytes()
+        ids = [self.alpha, self.beta]
+        data = {'asset_ids': ids, 'status': 'approved'}
+        self.request('/api/reviews/batch', 'POST', data, {'X-Asset-Hub': ''}, expected=403)
+        self.batch([self.alpha, 'Props/Missing'], status='approved', expected=404)
+        self.batch(ids, status='approved', add_tag='overflow', expected=400)
+        self.batch(ids, starred=1, expected=400)
+        with patch('pathlib.Path.replace', side_effect=PermissionError('fixture batch replacement failure')):
+            self.batch(ids, status='approved', expected=500)
+        self.assertEqual(self.store.read_bytes(), raw)
+        self.assertEqual(list(self.store.parent.glob('.reviews-*.tmp')), [])
+        first = self.get('/api/asset', id=self.alpha)
+        self.assertEqual((first['status'], first['tags']), ('changes', ['old']))
+
+    def test_disk_signature_tracks_file_changes_without_rescanning_or_reading_reviews(self):
+        endpoint = '/api/catalog/signature'
+        before = self.get('/api/assets')['signature']
+        with patch.object(Catalog, 'scan', side_effect=AssertionError('poll must not load the catalog')):
+            unchanged = self.get(endpoint)
+            self.assertEqual(unchanged['signature'], before)
+            fixture(self.root, STORE, {self.alpha: {'starred': True}})
+            self.assertEqual(self.get(endpoint), unchanged)
+            path = fixture(self.root, f'{self.nested}/change.txt', b'first')
+            self.addCleanup(path.unlink, missing_ok=True)
+            added = self.get(endpoint)
+            self.assertEqual(added['files'], unchanged['files'] + 1)
+            self.assertNotEqual(added['signature'], unchanged['signature'])
+            parent_time = path.parent.stat().st_mtime_ns
+            path.write_bytes(b'again')
+            os.utime(path, ns=(0, path.stat().st_mtime_ns + 2_000_000_000))
+            self.assertEqual(path.parent.stat().st_mtime_ns, parent_time)
+            edited = self.get(endpoint)
+            self.assertNotEqual(edited['signature'], added['signature'])
+            self.assertEqual(edited['files'], added['files'])
+            renamed = path.with_name('renamed.txt')
+            path.rename(renamed)
+            self.addCleanup(renamed.unlink, missing_ok=True)
+            os.utime(renamed.parent, ns=(parent_time, parent_time))
+            self.assertNotEqual(self.get(endpoint)['signature'], edited['signature'])
+            renamed.unlink()
+            self.assertEqual(self.get(endpoint)['files'], unchanged['files'])
+
+
+class BatchCTools(HTTPFixture):
+    alpha, beta = 'Props/Alpha', 'Props/Beta'
+    legacy_ref = f'{STATE}/organization.json'
+    collection_ref = f'{STATE}/collections.json'
+    filter_ref = f'{STATE}/saved_filters.json'
+    preview = '/api/export-zip/preview'
+    export = '/api/export-zip'
+    org = '/api/organization'
+
+    def setUp(self):
+        for ref in (self.legacy_ref, self.collection_ref, self.filter_ref):
+            (self.root / ref).unlink(missing_ok=True)
+        self.source = fixture(self.root, f'{ALPHA}/Work/sample.obj', b'123456789')
+        self.twin = fixture(self.root, f'{BETA}/Work/copy.obj', b'123456789')
+        self.decoy = fixture(self.root, f'{ALPHA}/Renders/different.obj', b'987654321')
+        self.unique = fixture(self.root, f'{BETA}/Renders/unique.obj', b'different size')
+        self.get('/api/assets')
+
+    def post(self, path, body, expected=200):
+        return self.request(path, 'POST', body, expected=expected)[0]
+
+    def collection(self, **data):
+        return self.post('/api/collections', data)
+
+    def test_collection_crud_membership_and_store_read_by_fresh_hub(self):
+        self.assertEqual(self.get(self.org), {'collections': [], 'filters': []})
+        store = self.root / self.collection_ref
+        self.assertFalse(store.exists())
+        reviews_file = fixture(self.root, STORE, {self.alpha: {'status': 'hold'}})
+        self.addCleanup(reviews_file.unlink)
+        reviews_before = reviews_file.read_bytes()
+        state = self.collection(op='create', name='  전달 모음 ')
+        collection = state['collections'][0]
+        id = collection['id']
+        self.assertEqual(collection['name'], '전달 모음')
+        self.collection(op='add', id=id, asset_ids=[self.alpha])
+        state = self.collection(op='add', id=id, asset_ids=[self.alpha, self.beta, self.beta])
+        self.assertEqual(state['collections'][0]['asset_ids'], [self.alpha, self.beta])
+        self.post('/api/collections', dict(op='add', id=id, asset_ids=[self.alpha, 'Props/Gone']), 404)
+        self.post('/api/collections', dict(op='create', name='전달 모음'), 409)
+        with create_server(self.root, 0, FIXTURE_CONFIG) as restarted:
+            self.assertEqual(restarted.hub.organization.read(), state)
+        self.assertEqual(read_json(store), state['collections'])
+        state = self.collection(op='rename', id=id, name='다시 전달')
+        self.assertEqual(state['collections'][0], {'id': id, 'name': '다시 전달', 'asset_ids': [self.alpha, self.beta]})
+        state = self.collection(op='remove', id=id, asset_ids=[self.alpha])
+        self.assertEqual(state['collections'][0]['asset_ids'], [self.beta])
+        self.assertEqual(self.collection(op='delete', id=id)['collections'], [])
+        self.assertEqual((self.root / STORE).read_bytes(), reviews_before)
+        self.assertEqual(self.source.read_bytes(), self.twin.read_bytes())
+
+    def test_saved_filter_crud_and_failed_atomic_write_preserve_existing_state(self):
+        preset = dict(query='Alpha .obj', category='Props', status='hold', type='model', sort='mtime-desc',
+                      starred=True, folder='Props/Alpha/Work', stages=['render', 'blender'])
+        endpoint = '/api/saved-filters'
+        state = self.post(endpoint, dict(op='create', name='검토 대상', filter=preset))
+        id = state['filters'][0]['id']
+        self.assertEqual(state['filters'][0]['filter'], {**preset, 'stages': ['blender', 'render']})
+        self.assertEqual(self.get(self.org), state)
+        store = self.root / self.filter_ref
+        old = store.read_bytes()
+        self.post(endpoint, dict(op='create', name='잘못된 필터', filter={**preset, 'folder': '../outside'}), 403)
+        self.post(endpoint, dict(op='create', name='잘못된 필터', filter={**preset, 'sort': 'unknown'}), 400)
+        with patch.object(Path, 'replace', side_effect=PermissionError('fixture replacement denied')):
+            self.post(endpoint, dict(op='rename', id=id, name='저장 실패'), 500)
+        self.assertEqual(store.read_bytes(), old)
+        self.assertEqual(list(store.parent.glob('.organization-*.tmp')), [])
+        self.assertEqual(self.post(endpoint, dict(op='rename', id=id, name='재검토'))['filters'][0]['name'], '재검토')
+        self.assertEqual(self.post(endpoint, dict(op='delete', id=id))['filters'], [])
+
+    def test_legacy_organization_remains_readable_until_each_kind_is_saved(self):
+        old = dict(collections=[dict(id='release', name='Release', asset_ids=[self.alpha])],
+                   filters=[dict(id='wip', name='WIP', filter={'query': 'work'})])
+        store = fixture(self.root, self.legacy_ref, old)
+        before = self.get(self.org)
+        self.assertEqual(before['collections'], old['collections'])
+        self.assertEqual(before['filters'][0]['filter']['query'], 'work')
+        changed = self.collection(op='delete', id='release')
+        self.assertEqual(changed, {'collections': [], 'filters': before['filters']})
+        self.assertEqual(self.get(self.org), changed)
+        self.assertEqual(read_json(store), old)
+
+    def test_invalid_store_is_reported_without_overwriting(self):
+        for corrupt in (b'{', b'\xff\xfe', b'[null]'):
+            with self.subTest(corrupt=corrupt):
+                store = fixture(self.root, self.collection_ref, corrupt)
+                result = self.get(self.org)
+                self.assertEqual((result['collections'], result['filters']), ([], []))
+                self.assertIn('collections.json', result['warning'])
+                self.post('/api/collections', {'op': 'create', 'name': 'do not overwrite'}, 409)
+                self.assertEqual(store.read_bytes(), corrupt)
+
+    def test_zip_preview_and_collection_download_preserve_relative_files_and_sources(self):
+        id = self.collection(op='create', name='전달')['collections'][0]['id']
+        self.collection(op='add', id=id, asset_ids=[self.alpha, self.beta])
+        # A catalogued asset file removed after browsing is named in the preview, not opened.
+        self.decoy.unlink()
+        data = {'collection_id': id}
+        plan = self.post(self.preview, data)
+        expected = {self.source, self.twin, self.unique}
+        names = {path.relative_to(self.root).as_posix(): path.read_bytes() for path in expected}
+        self.assertEqual({x['path'] for x in plan['files']}, set(names))
+        self.assertEqual(plan['total_bytes'], sum(map(len, names.values())))
+        self.assertEqual([item['path'] for item in plan['missing']], [f'{ALPHA}/Renders/different.obj'])
+        self.assertEqual(plan['skipped'], [])
+        archive, headers = self.request(self.export, 'POST', {**data, 'preview': plan['preview']})
+        self.assertEqual(headers.get_content_type(), 'application/zip')
+        self.assertIn('attachment', headers['Content-Disposition'])
+        with ZipFile(BytesIO(archive)) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.namelist()}, names)
+        self.assertEqual({path.relative_to(self.root).as_posix(): path.read_bytes() for path in expected}, names)
+        self.unique.write_bytes(b'changed after preview')
+        self.post(self.export, {**data, 'preview': plan['preview']}, 409)
+
+    def test_zip_paths_cap_and_post_boundary(self):
+        for endpoint in (self.preview, self.export, '/api/duplicates'):
+            for bad in ('../outside', r'..\outside', '/etc/passwd', 'C:/outside'):
+                with self.subTest(endpoint=endpoint, bad=bad):
+                    self.post(endpoint, {'asset_ids': [bad]}, 403)
+            self.post(endpoint, {'asset_ids': [self.alpha], 'path': f'{BETA}/Work/copy.obj'}, 400)
+            self.request(endpoint, 'POST', {'asset_ids': [self.alpha]}, {'X-Asset-Hub': ''}, expected=403)
+        data = {'asset_ids': [self.alpha]}
+        with patch('batch_tools.ZIP_LIMIT', 8):
+            self.assertTrue(self.post(self.preview, data)['over_limit'])
+            self.post(self.export, data, 413)
+        self.assertEqual(self.source.read_bytes(), b'123456789')
+
+    def test_links_swapped_into_the_catalog_are_not_exported_or_hashed(self):
+        outside = fixture(self.root, 'outside/Work/sample.obj', self.source.read_bytes())
+        link = self.source.parent
+        link.rename(link.with_name('RenamedWork'))
+        self.addCleanup(link.with_name('RenamedWork').rename, link)
+        if os.name == 'nt':
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(link), str(outside.parent)],
+                           check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(outside.parent, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        data = {'asset_ids': [self.alpha, self.beta]}
+        for report in (self.post(self.preview, data), self.post('/api/duplicates', data)):
+            self.assertEqual([item['path'] for item in report['skipped']], [f'{ALPHA}/Work/sample.obj'])
+        self.assertEqual(self.post('/api/duplicates', data)['groups'], [])
+        archive, _ = self.request(self.export, 'POST', data)
+        with ZipFile(BytesIO(archive)) as handle:
+            self.assertNotIn(f'{ALPHA}/Work/sample.obj', handle.namelist())
+        self.assertEqual(outside.read_bytes(), b'123456789')
+
+    def test_exact_duplicates_hash_only_repeated_sizes_and_respect_folder_scope(self):
+        data = {'asset_ids': [self.alpha, self.alpha, self.beta]}
+        with patch('batch_tools.hashlib.file_digest', wraps=file_digest) as hashed:
+            report = self.post('/api/duplicates', data)
+        self.assertEqual(hashed.call_count, 3)  # The unique-size file is not read by the hasher.
+        self.assertEqual(report['skipped'], [])
+        self.assertEqual(report['groups'], [dict(size=9, sha256=sha256(b'123456789').hexdigest(),
+            files=[dict(path=f'{ALPHA}/Work/sample.obj', asset_ids=[self.alpha], size=9),
+                   dict(path=f'{BETA}/Work/copy.obj', asset_ids=[self.beta], size=9)])])
+        self.assertEqual(self.post('/api/duplicates', {**data, 'folder': 'Props/Alpha/Work'})['groups'], [])
+        self.assertEqual(self.post('/api/duplicates', {'asset_ids': [self.beta]})['groups'], [])
+        self.assertEqual(self.decoy.read_bytes(), b'987654321')
+
+    def test_png_metadata_and_jpeg_endianness_without_decoding_pixels(self):
+        png_ref = f'{ALPHA}/pixel.png'
+        pixel = fixture(self.root, png_ref, png((10, 20, 30)))
+        self.addCleanup(pixel.unlink)
+        version = str(pixel.stat().st_mtime_ns)
+        self.assertEqual(self.get('/api/image-info', path=png_ref, version=version)['header'],
+                         dict(format='PNG', width=1, height=1, bit_depth=8, color_type=2))
+        bad = bytearray(pixel.read_bytes()); bad[29] ^= 1
+        pixel.write_bytes(bad)
+        self.assertIsNone(self.get('/api/image-info', path=png_ref)['header'])
+        self.request('/api/image-info?' + urlencode({'path': png_ref, 'version': '-1'}), expected=409)
+        self.request('/api/image-info?' + urlencode({'path': '../outside.png'}), expected=403)
+
+        def segment(marker, payload):
+            return bytes([0xff, marker]) + struct.pack('>H', len(payload) + 2) + payload
+
+        ref = f'{ALPHA}/photo.jpg'
+        self.addCleanup((self.root / ref).unlink, missing_ok=True)
+        frame = segment(0xc2, struct.pack('>BHHB', 8, 321, 654, 1) + b'\x01\x11\x00')
+        for endian, marker in (('<', b'II'), ('>', b'MM')):
+            tiff = marker + struct.pack(endian + 'HIHHHIH', 42, 8, 1, 0x0112, 3, 1, 6) + b'\0' * 6
+            exif = segment(0xe1, b'Exif\0\0' + tiff)
+            with self.subTest(endian=endian):
+                fixture(self.root, ref, b'\xff\xd8' + exif + frame + b'\xff\xda')
+                expected = dict(format='JPEG', width=654, height=321, bit_depth=8, components=1)
+                self.assertEqual(self.get('/api/image-info', path=ref)['header'], {**expected, 'orientation': 6})
+                malformed = segment(0xe1, b'Exif\0\0' + marker + struct.pack(endian + 'HI', 42, 0xffffffff))
+                fixture(self.root, ref, b'\xff\xd8' + frame + malformed + b'\xff\xda')
+                self.assertEqual(self.get('/api/image-info', path=ref)['header'], expected)
+        fixture(self.root, ref, b'\xff\xd8\xff\xc0\x00\x10\x08')
+        self.assertIsNone(self.get('/api/image-info', path=ref)['header'])
+
+
+# Tier 1: binary format correctness, path boundaries, exact export and isolated cache writes.
+def preview_blend(payload, header=b'BLENDER-v405', block=struct.Struct('<4sI16x')):
+    return (header + block.pack(b'REND', 4) + b'\0' * 4 +
+            (block.pack(b'TEST', len(payload)) + payload if payload is not None else b'') + block.pack(b'ENDB', 0))
+
+
+BOTTOM = b'\xff\x00\x00\xff'
+TOP = b'\x00\x00\xff\x80'
+PREVIEW = struct.pack('<II', 1, 2) + BOTTOM + TOP
+
+
+class BlendPreview(unittest.TestCase):
+    def test_decodes_test_block_and_flips_rows(self):
+        for header, block in ((b'BLENDER-v405', '<4sI16x'), (b'BLENDER_V405', '>4sI12x'),
+                              (b'BLENDER17-01v0503', '<4s12xQ8x')):
+            with self.subTest(header=header):
+                png = extract_blend_preview(BytesIO(preview_blend(PREVIEW, header, struct.Struct(block))))
+                self.assertTrue(valid_png(png))
+                self.assertEqual(struct.unpack_from('>II', png, 16), (1, 2))
+                self.assertEqual(zlib.decompress(png[41:41 + struct.unpack_from('>I', png, 33)[0]]), b'\0' + TOP + b'\0' + BOTTOM)
+
+    def test_decodes_gzip_and_rejects_no_preview_zstd_or_invalid_data(self):
+        raw = preview_blend(PREVIEW)
+        self.assertEqual(extract_blend_preview(BytesIO(gzip.compress(raw))), extract_blend_preview(BytesIO(raw)))
+        for invalid in (preview_blend(None), b'\x28\xb5\x2f\xfd' + raw, b'\x1f\x8b',
+                        preview_blend(struct.pack('<II', 1025, 2) + BOTTOM + TOP), preview_blend(PREVIEW[:-1]),
+                        raw[:-27]):
+            with self.subTest(invalid=invalid[:17]):
+                self.assertIsNone(extract_blend_preview(BytesIO(invalid)))
+
+
+class StudioNewestAPI(HTTPFixture):
+    props = f'{ART}/Props'
+    bench = f'{props}/StreetBench'
+    model = f'{bench}/Export/Bench.obj'
+    render = f'{bench}/Renders/Bench.png'
+    notes = f'{bench}/Notes/README.md'
+    empty = f'{bench}/Empty'
+    stamp = 1_800_000_000
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for path, seconds in (
+            (f'{cls.bench}/Larger.fbx', 0), (cls.render, 10), (cls.model, 20), (cls.notes, 30),
+            (f'{cls.props}/Lamp/Lamp.png', 11), (f'{ART}/Monsters/Hound/Hound.png', 5),
+            (f'{ART}/Character/Hero/Hero.png', 6), (f'{ART}/Environment/Woods/Woods.png', 7),
+            (f'{AUDIO}/Steps/Step.wav', 25), ('DOCS/art/Guide/README.md', 15),
+        ):
+            file = fixture(cls.root, path, b'x' * (100 if path.endswith('.fbx') else 1))
+            os.utime(file, (cls.stamp + seconds,) * 2)
+        empty = cls.root / cls.empty
+        empty.mkdir()
+        os.utime(empty, (cls.stamp + 500,) * 2)
+        fixture(cls.root, STORE, {
+            'Props/StreetBench': {'status': 'hold'}, 'Props/Lamp': {'status': 'changes'},
+            'Monsters/Hound': {'status': 'approved'}, 'Character/Hero': {'status': 'hold'},
+        })
+
+    def test_folder_mtime_counts_descendants_but_hero_prefers_newest_visual(self):
+        bench = next(row for row in self.get('/api/folder', path=self.props)['folders'] if row['path'] == self.bench)
+        self.assertEqual((bench['mtime'], bench['size'], bench['file_count']), (self.stamp + 30, 103, 4))
+        self.assertEqual(bench['hero']['path'], self.model)
+        self.assertEqual(bench['hero']['mtime'], self.stamp + 20)
+        self.assertEqual(bench['hero']['asset_folder'], self.bench)
+        self.assertEqual(bench['hero']['asset_name'], 'StreetBench')
+        self.assertIn(self.render, bench['preview_url'])
+        folder = self.get('/api/folder', path=self.bench)
+        self.assertEqual(folder['hero']['path'], self.model)
+        empty = next(row for row in folder['folders'] if row['path'] == self.empty)
+        self.assertEqual(empty['mtime'], self.stamp + 500)
+        self.assertIsNone(empty['hero'])
+
+    def test_folder_status_prefers_linked_review_and_rolls_up_unowned_categories(self):
+        statuses = {row['name']: row['review_status'] for row in self.get('/api/folder', path=ART)['folders']}
+        self.assertEqual(statuses, {'Props': 'changes', 'Monsters': 'approved', 'Character': 'hold',
+                                    'Environment': 'unreviewed'})
+        assets = {row['name']: row['review_status'] for row in self.get('/api/folder', path=self.props)['folders']}
+        self.assertEqual(assets, {'StreetBench': 'hold', 'Lamp': 'changes'})
+
+    def test_recent_orders_across_roots_and_exposes_ownership_and_preview(self):
+        rows = self.get('/api/recent', limit=5)['files']
+        self.assertEqual([row['path'] for row in rows],
+                         [self.notes, f'{AUDIO}/Steps/Step.wav', self.model, 'DOCS/art/Guide/README.md',
+                          f'{self.props}/Lamp/Lamp.png'])
+        model = rows[2]
+        self.assertEqual(model['parent_label'], 'Props / StreetBench')
+        self.assertEqual(model['folder'], f'{self.bench}/Export')
+        self.assertEqual(model['asset_folder'], self.bench)
+        self.assertEqual(model['asset_id'], 'Props/StreetBench')
+        self.assertEqual(model['review_status'], 'hold')
+        self.assertEqual(rows[1]['review_status'], 'unreviewed')
+        self.assertEqual(model['mtime'], self.stamp + 20)
+        self.assertEqual((model['name'], model['kind'], model['ext'], model['size']), ('Bench.obj', 'model', '.obj', 1))
+        self.assertTrue(model['previewable'])
+        self.assertIn('Bench.obj', model['thumb_url'])
+        self.assertEqual([row['path'] for row in self.get('/api/recent', root='source_art', kind='image', limit=2)['files']],
+                         [f'{self.props}/Lamp/Lamp.png', self.render])
+        for query in ('limit=0', 'limit=foo', 'kind=folder', 'root=unknown'):
+            with self.subTest(query=query):
+                self.request('/api/recent?' + query, expected=400)
+
+
+class StudioBrowseAPI(HTTPFixture):
+    studio = f'{ART}/Props/Studio'
+    nested = f'{studio}/Export'
+    model = f'{nested}/Model.obj'
+    blend = f'{studio}/Preview.blend'
+    no_preview = f'{studio}/Empty.blend'
+    docs = f'{studio}/LICENSE'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, cls.model, b'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+        fixture(cls.root, cls.blend, gzip.compress(preview_blend(PREVIEW)))
+        fixture(cls.root, cls.no_preview, preview_blend(None))
+        fixture(cls.root, cls.docs, b'Attribution required')
+        fixture(cls.root, f'{cls.studio}/raw.data', b'opaque')
+        fixture(cls.root, f'{cls.studio}/.hidden/file.obj')
+        fixture(cls.root, f'{cls.studio}/__pycache__/ignored.png')
+        fixture(cls.root, STORE, {'Props/Studio': {'status': 'hold', 'notes': 'Keep this file'}})
+        fixture(cls.root, f'{AUDIO}/Footsteps/Shoe.wav')
+        fixture(cls.root, 'DOCS/art/Guide/README.md', b'# Guide')
+        fixture(cls.root, f'{QA}/unlisted.fbx')
+        (cls.root / cls.studio / 'EmptyFolder').mkdir()
+
+    def test_real_tree_direct_and_recursive_counts(self):
+        roots = self.get('/api/tree')
+        self.assertEqual([root['library'] for root in roots], ['source_art', 'source_audio', 'art_docs'])
+        self.assertEqual([root['name'] for root in roots], ['SourceArt', 'SourceAudio', 'ArtDocs'])
+        studio = roots[0]['children'][0]['children'][0]
+        self.assertEqual(studio['path'], self.studio)
+        self.assertEqual((studio['file_count'], studio['direct_files']), (5, 4))
+        self.assertEqual([(node['name'], node['file_count']) for node in studio['children']], [('EmptyFolder', 0), ('Export', 1)])
+
+    def test_folder_resolves_breadcrumbs_types_and_review_ownership(self):
+        root = self.get('/api/folder', path='all')
+        self.assertEqual([item['name'] for item in root['folders']], ['SourceArt', 'SourceAudio', 'ArtDocs'])
+        self.assertEqual(root['files'], [])
+        direct = self.get('/api/folder', path=self.studio)
+        rows = {item['name']: item for item in direct['files']}
+        self.assertEqual(list(rows), ['Empty.blend', 'LICENSE', 'Preview.blend', 'raw.data'])
+        self.assertEqual((rows['LICENSE']['kind'], rows['raw.data']['kind']), ('text', 'other'))
+        self.assertEqual(self.get('/api/text', path=self.docs)['text'], 'Attribution required')
+        self.assertEqual(direct['sidecar'], self.docs)
+        self.assertEqual(self.get('/api/folder', path=f'{ART}/Props')['folders'][0]['sidecar'], self.docs)
+        self.assertEqual(direct['folders'][1]['review_status'], 'hold')
+        nested = self.get('/api/folder', path=self.nested)
+        self.assertEqual([crumb['name'] for crumb in nested['breadcrumbs']], ['SourceArt', 'Props', 'Studio', 'Export'])
+        self.assertEqual(nested['parent'], self.studio)
+        self.assertEqual(nested['asset_id'], 'Props/Studio')
+        model = nested['files'][0]
+        self.assertEqual((model['path'], model['kind'], model['previewable']), (self.model, 'model', True))
+        self.assertIn('v=' + model['version'], model['thumb_url'])
+        self.assertEqual({row['path'] for row in self.get('/api/folder', path=self.studio, recursive=1)['files']},
+                         {self.model, self.blend, self.no_preview, self.docs, f'{self.studio}/raw.data'})
+
+    def test_folder_and_thumbnail_refuse_paths_outside_editable_tree(self):
+        for path in ('../elsewhere', f'{ART}/../Content', QA, f'{ART}/_AssetHub', f'{self.studio}/.hidden'):
+            with self.subTest(path=path):
+                self.request('/api/folder?' + urlencode({'path': path}), expected=403)
+        for path in ('../model.fbx', f'{QA}/unlisted.fbx', f'{self.studio}/.hidden/file.obj'):
+            with self.subTest(path=path):
+                self.request('/api/thumb?' + urlencode({'path': path, 'v': '0'}), method='POST',
+                             body=b'not-PNG', headers={'Content-Type': 'image/png'}, expected=403)
+
+    def test_thumbnail_upload_version_validation_and_isolated_clear(self):
+        original = (self.root / self.model).read_bytes()
+        reviews = (self.root / STORE).read_bytes()
+        png = extract_blend_preview(BytesIO(preview_blend(PREVIEW)))
+        version = str((self.root / self.model).stat().st_mtime_ns)
+        url = '/api/thumb?' + urlencode({'path': self.model, 'v': version})
+        headers = {'Content-Type': 'image/png'}
+        self.request(url, expected=204)
+        self.request(url, method='POST', body=b'not-PNG', headers=headers, expected=400)
+        # The server rejects this length before reading the body. Sending the rejected
+        # bytes anyway can reset the connection before the client reads the 413 on Windows.
+        self.request(url, method='POST', headers={**headers, 'Content-Length': str(MAX_THUMB + 1)}, expected=413)
+        self.request(url.replace(version, '0'), method='POST', body=png, headers=headers, expected=409)
+        self.request('/api/thumb?' + urlencode({'path': self.blend, 'v': version}), method='POST', body=png,
+                     headers=headers, expected=403)
+        self.request(url, method='POST', body=png, headers=headers, expected=201)
+        cached, response = self.request(url)
+        self.assertEqual(cached, png)
+        self.assertEqual(response.get('Cache-Control'), 'public, max-age=3600')
+        self.assertTrue(self.get('/api/folder', path=self.nested)['files'][0]['has_thumb'])
+        blend_url = '/api/thumb?' + urlencode({'path': self.blend})
+        self.assertEqual(self.request(blend_url)[0], png)
+        self.request('/api/thumb?' + urlencode({'path': self.no_preview}), expected=204)
+        unrelated = fixture(self.root, CACHE_PATH / 'keep.txt')
+        self.request('/api/thumb-cache', method='DELETE', expected=403)
+        report, _ = self.request('/api/thumb-cache', method='DELETE', headers={'X-Asset-Hub': '1'})
+        self.assertEqual(report['removed'], 2)
+        self.request(url, expected=204)
+        self.assertFalse(self.get('/api/folder', path=self.nested)['files'][0]['has_thumb'])
+        self.assertTrue(unrelated.is_file())
+        self.assertEqual((self.root / self.model).read_bytes(), original)
+        self.assertEqual((self.root / STORE).read_bytes(), reviews)
+
+    def test_thumb_cache_rejects_redirected_directory(self):
+        # Isolate the cache link from the shared browse fixture and from real project data.
+        with TemporaryDirectory() as scratch, create_server(Path(scratch).resolve(), 0, FIXTURE_CONFIG) as isolated:
+            root = Path(scratch).resolve()
+            original = fixture(root, 'outside/' + thumb_key('outside', 1, 2), b'must not change')
+            source = fixture(root, self.model, b'v 0 0 0')
+            cache = root / CACHE_PATH
+            cache.parent.mkdir(parents=True)
+            if os.name == 'nt':
+                subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(cache), str(original.parent)],
+                               check=True, capture_output=True, timeout=3)
+                remove_link = cache.rmdir
+            else:
+                cache.symlink_to(original.parent, target_is_directory=True)
+                remove_link = cache.unlink
+            thread = Thread(target=isolated.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+            thread.start()
+            png = extract_blend_preview(BytesIO(preview_blend(PREVIEW)))
+            url = '/api/thumb?' + urlencode({'path': self.model, 'v': source.stat().st_mtime_ns})
+            headers = {'X-Asset-Hub': '1', 'Content-Type': 'image/png'}
+            try:
+                for method, endpoint, body in (('DELETE', '/api/thumb-cache', None), ('GET', url, None), ('POST', url, png)):
+                    with self.subTest(method=method):
+                        with closing(HTTPConnection('127.0.0.1', isolated.server_port, timeout=4)) as connection:
+                            connection.request(method, endpoint, body=body, headers=headers)
+                            with connection.getresponse() as response:
+                                self.assertEqual(response.status, 403, response.read())
+                self.assertEqual(list(original.parent.iterdir()), [original])
+                self.assertEqual(original.read_bytes(), b'must not change')
+            finally:
+                isolated.shutdown()
+                thread.join(1)
+                remove_link()
+
+    def test_zip_uses_exact_browser_file_selection(self):
+        request = {'file_paths': [self.docs, self.model]}
+        manifest, _ = self.request('/api/export-zip/preview', 'POST', request)
+        archive, _ = self.request('/api/export-zip', 'POST', {**request, 'preview': manifest['preview']})
+        with ZipFile(BytesIO(archive)) as result:
+            self.assertEqual(set(result.namelist()), {self.docs, self.model})
+            self.assertEqual(result.read(self.docs), b'Attribution required')
+        self.request('/api/export-zip/preview', 'POST', {'file_paths': [f'{QA}/unlisted.fbx']}, expected=403)
+
+
+class StaticIntegrity(HTTPFixture):
+    def test_resources_and_html_references_are_served(self):
+        class References(HTMLParser):
+            ids, targets, resources = [], [], []
+
+            def handle_starttag(self, tag, attributes):
+                attrs = dict(attributes)
+                if 'id' in attrs:
+                    self.ids.append(attrs['id'])
+                for key in ('aria-labelledby', 'aria-describedby', 'for'):
+                    if key in attrs:
+                        self.targets.extend(attrs[key].split())
+                link = attrs.get('src', attrs.get('href', ''))
+                if tag in ('script', 'link') and link.startswith('/'):
+                    self.resources.append(link)
+
+        home, _ = self.request('/')
+        parser = References(); parser.feed(home.decode('utf-8')); parser.close()
+        self.assertEqual(len(parser.ids), len(set(parser.ids)))
+        self.assertEqual(set(parser.targets) - set(parser.ids), set())
+        for url in parser.resources:
+            self.request(url)
+        for path in (HERE / 'static').glob('*.js'):
+            with self.subTest(script=path.name):
+                script, headers = self.request('/' + path.name)
+                self.assertEqual(headers.get_content_type(), 'text/javascript')
+                self.assertEqual(script, path.read_bytes())
+                for ref in re.findall(r"""['"]\./([\w-]+\.js)['"]""", script.decode('utf-8')):
+                    self.request('/' + ref)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
+    def test_all_static_js_syntax(self):
+        for path in (HERE / 'static').glob('*.js'):
+            with self.subTest(script=path.name):
+                result = subprocess.run(['node', '--input-type=module', '--check'], input=path.read_bytes(),
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    def test_python_modules_compile(self):
+        with TemporaryDirectory() as cache:
+            result = subprocess.run([sys.executable, '-X', f'pycache_prefix={cache}', '-m', 'py_compile',
+                                     *map(str, HERE.glob('*.py'))], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+
+class ProjectAndCLI(unittest.TestCase):
+    @unittest.skipUnless((HERE / 'hub_config.json').is_file() and any((p / '.git').exists() for p in HERE.parents),
+                         'Embedded project smoke requires the project checkout and configuration')
+    def test_real_repository_is_read_only_and_matches_art_workflows(self):
+        root = next(p for p in HERE.parents if (p / '.git').exists())
+        config = read_json(HERE / 'hub_config.json')
+        catalog = Catalog(Paths(root, config)).scan()
+        connection, _ = self.start(HERE)
+        with closing(connection):
+            self.assertEqual(self.fetch(connection, '/api/config'), {
+                'title': config['title'], 'ue_enabled': True, 'markup_prefix': f'{config["state_dir"]}/markups/'})
+        for asset_id, expected in {
+            'Props/Keyboard': {'concept', 'blender', 'render'},
+            'Props/Wallet': {'concept', 'blender', 'render'},
+            'Props/WashingMachine': {'blender', 'render', 'ue'},
+            'Monsters/TrafficLight': {'concept', 'tripo', 'blender', 'render'},
+        }.items():
+            with self.subTest(asset=asset_id):
+                asset = catalog.asset(asset_id)
+                summary = asset.summary({})
+                self.assertTrue(expected.issubset(summary['stages']), summary)
+                self.assertIn(f'/{asset.name}/', summary['thumbnail'])
+                self.assertRegex(summary['thumbnail'], r'/(Review|Renders)/')
+                self.assertTrue((root / summary['thumbnail']).is_file())
+                self.assertIn('.fbx', summary['types'])
+        audio = catalog.asset('SourceAudio/F44PushBar').summary({})
+        self.assertIn('.wav', audio['types'])
+        self.assertEqual(audio['stages'], ['audio'])
+        self.assertIsNone(audio['thumbnail'])
+        self.assertGreaterEqual(catalog.counts()['Tripo'], 1)
+        print('\nReal catalog:', json.dumps(catalog.counts(), sort_keys=True), '|', len(catalog.assets), 'assets total')
+
+    def start(self, cwd, *args):
+        # Match Ctrl+C without requiring a Windows console.
+        wrapper = ('import _thread,runpy,sys,threading; from pathlib import Path; '
+                   'sys.argv=sys.argv[1:]; sys.path.insert(0,str(Path(sys.argv[0]).parent)); '
+                   'threading.Thread(target=lambda: (sys.stdin.buffer.read(1),_thread.interrupt_main()),daemon=True).start(); '
+                   'runpy.run_path(sys.argv[0],run_name="__main__")')
+        child = subprocess.Popen(
+            [sys.executable, '-B', '-c', wrapper, str(HERE / 'server.py'), '--no-browser', '--port', '0', *args], cwd=cwd,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        def stop():
+            with child:
+                _, error = child.communicate(b'\n', timeout=5)
+            self.assertEqual(child.returncode, 0, error)
+        self.addCleanup(stop)
+        queue = Queue()
+        Thread(target=lambda: queue.put(child.stdout.readline()), daemon=True).start()
+        startup = queue.get(timeout=5).decode()
+        port = int(re.search(r'http://127\.0\.0\.1:(\d+)', startup)[1])
+        return HTTPConnection('127.0.0.1', port, timeout=3), startup
+
+    def temp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name).resolve()
+
+    def fetch(self, connection, path, body=None, *, method=None, mime='application/json', expected=200):
+        connection.request(method or ('POST' if body is not None else 'GET'), path,
+                           json.dumps(body) if isinstance(body, dict) else body,
+                           {'X-Asset-Hub': '1', 'Content-Type': mime})
+        with connection.getresponse() as response:
+            data = response.read()
+            self.assertEqual(response.status, expected, data)
+            return json.loads(data) if response.getheader('Content-Type').startswith('application/json') else data
+
+    # Tier 1: standalone mode scopes reads to the selected folder and writes state to its default directory.
+    def test_dir_mode_catalog_reviews_and_hidden_folders_without_config(self):
+        cwd = self.temp()
+        root = cwd / 'DemoAssets'
+        fixture(cwd, 'hub_config.json', dict(title='Not loaded in --dir mode', roots={'Other': 'Elsewhere'}))
+        fixture(root, 'Props/Bench/Bench.obj', b'v 0 0 0')
+        for name in ('.git', '.assethub', '__pycache__', 'node_modules'):
+            fixture(root, f'{name}/hidden.png', png((10, 20, 30)))
+        connection, startup = self.start(cwd, '--dir', str(root))
+        with closing(connection):
+            self.assertIn('GameAssetHub:', startup)
+            self.assertIn(b'id="inspector"', self.fetch(connection, '/'))
+            self.assertEqual(self.fetch(connection, '/api/config'), {
+                'title': 'GameAssetHub', 'ue_enabled': False, 'markup_prefix': '.assethub/markups/'})
+            catalog = self.fetch(connection, '/api/assets')
+            self.assertEqual([asset['id'] for asset in catalog['assets']], ['Props/Bench'])
+            library, = self.fetch(connection, '/api/tree')
+            self.assertEqual((library['name'], library['path']), ('DemoAssets', '.'))
+            self.assertEqual([folder['path'] for folder in self.fetch(connection, '/api/folder?path=.')['folders']], ['Props'])
+            self.assertEqual(self.fetch(connection, '/api/ue-sync')['content_paths_present'], False)
+            result = self.fetch(connection, '/api/review', dict(asset_id='Props/Bench', status='approved'))
+            self.assertEqual(read_json(root / '.assethub' / 'reviews.json')['Props/Bench'], result)
+        self.assertFalse((root / 'hub_config.json').exists())
+
+    def test_config_sets_title_state_and_optional_ue_links(self):
+        root = self.temp()
+        fixture(root, 'hub_config.json', FIXTURE_CONFIG)
+        fixture(root, f'{ALPHA}/SM_Alpha.obj')
+        fixture(root, f'{CONTENT}/Props/Alpha/SM_Alpha.uasset')
+        fixture(root, f'{QA}/ContentPaths.json', {'asset': {'path': '/Game/Props/Alpha/SM_Alpha'}})
+        fixture(root, LEGACY_STORE, {'Props/Alpha': {'status': 'hold'}})
+        connection, startup = self.start(root)
+        with closing(connection):
+            self.assertIn(FIXTURE_CONFIG['title'], startup)
+            listing = self.fetch(connection, '/api/assets')
+            self.assertEqual((listing['title'], listing['ue_enabled'], listing['markup_prefix'], listing['ue_sync']),
+                             (FIXTURE_CONFIG['title'], True, f'{MARKUPS}/', 'ready'))
+            self.assertEqual(listing['assets'][0]['status'], 'hold')
+            result = self.fetch(connection, '/api/asset?id=Props%2FAlpha')
+            self.assertEqual(result['links'], [{'path': '/Game/Props/Alpha/SM_Alpha', 'source': 'ContentPaths.json',
+                                                'kind': 'package', 'exists': True}])
+            self.fetch(connection, '/api/review', dict(asset_id='Props/Alpha', status='approved'))
+        self.assertEqual(read_json(root / STORE)['Props/Alpha']['status'], 'approved')
+        self.assertEqual(read_json(root / LEGACY_STORE)['Props/Alpha']['status'], 'hold')
+
+    def test_external_state_attachment_uses_safe_relative_ref_and_persists(self):
+        cwd = self.temp()
+        root, state = cwd / 'Assets', cwd / 'SharedState'
+        fixture(root, 'Props/Lamp/Lamp.obj')
+        connection, _ = self.start(cwd, '--dir', str(root), '--title', 'Lighting', '--state-dir', str(state))
+        with closing(connection):
+            self.assertEqual(self.fetch(connection, '/api/config'), {
+                'title': 'Lighting', 'ue_enabled': False, 'markup_prefix': '.assethub/markups/'})
+            pixels = png((10, 20, 30))
+            item = self.fetch(connection, '/api/save-markup?asset_id=Props%2FLamp&kind=reference', pixels,
+                              mime='image/png', expected=201)['attachment']
+            ref = item['path']
+            self.assertTrue(ref.startswith('.assethub/markups/'))
+            file = state / 'markups' / ref.rsplit('/', 1)[1]
+            self.assertEqual(file.read_bytes(), pixels)
+            self.assertEqual(self.fetch(connection, '/api/file?' + urlencode({'path': ref})), pixels)
+            self.assertEqual(read_json(state / 'reviews.json')['Props/Lamp']['markups'], [item])
+            self.fetch(connection, '/api/review-attachment?' + urlencode({'asset_id': 'Props/Lamp', 'path': ref}),
+                       method='DELETE')
+            self.assertFalse(file.exists())
+            self.assertFalse((root / '.assethub').exists())
+
+    def test_multi_root_namespaces_and_recent_library_filter(self):
+        root = self.temp()
+        fixture(root, 'hub_config.json', dict(roots={'Drafts': 'drafts', 'Approved': 'approved'},
+                                             state_dir='drafts/local_state', content='Cooked'))
+        for folder in ('drafts', 'approved'):
+            fixture(root, f'{folder}/Props/Bench/Bench.obj', b'v 0 0 0')
+        fixture(root, 'drafts/local_state/unlisted.png', png((10, 20, 30)))
+        connection, _ = self.start(root)
+        with closing(connection):
+            result = self.fetch(connection, '/api/assets')
+            self.assertEqual({asset['id'] for asset in result['assets']}, {'Drafts/Props/Bench', 'Approved/Props/Bench'})
+            self.assertTrue(result['ue_enabled'])
+            self.assertEqual(result['ue_sync'], 'unconfigured')
+            recent = self.fetch(connection, '/api/recent?root=Drafts')
+            self.assertEqual([file['path'] for file in recent['files']], ['drafts/Props/Bench/Bench.obj'])
+
+
+if __name__ == '__main__':
+    unittest.main()

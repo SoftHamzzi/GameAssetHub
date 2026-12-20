@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.assethub/
+hub_config.json
+.DS_Store
+Thumbs.db

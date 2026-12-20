@@ -1,0 +1,8 @@
+{
+  "title": "GameAssetHub",
+  "state_dir": ".assethub",
+  "roots": {
+    "Assets": "assets",
+    "Audio": "audio"
+  }
+}
