@@ -1,6 +1,6 @@
 # GameAssetHub
 
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![AGPL-3.0 License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
 **English** · [한국어](README.ko.md)
 
@@ -140,4 +140,4 @@ The studio layout was inspired by [Game Asset Manager](https://github.com/iam-ay
 
 [GameDevHub](https://github.com/SoftHamzzi/GameDevHub) integrates this studio with a game-development workflow and the ProjectMap dashboard.
 
-[MIT License](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)
+[GNU AGPL v3.0](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)

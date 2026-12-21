@@ -1,6 +1,6 @@
 # GameAssetHub
 
-[![MIT 라이선스](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![AGPL-3.0 라이선스](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Python 3.11 이상](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
 [English](README.md) · **한국어**
 
@@ -138,4 +138,4 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 [GameDevHub](https://github.com/SoftHamzzi/GameDevHub)는 이 스튜디오를 게임 제작 워크플로와 ProjectMap 대시보드에 연결합니다.
 
-[MIT 라이선스](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)
+[GNU AGPL v3.0 라이선스](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)
