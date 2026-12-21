@@ -538,12 +538,13 @@ class ImageSaveAPI(HTTPFixture):
         self.assertEqual(row['asset_id'], asset_id)
         self.assertEqual(row['notes'], '모서리 정리\n톤 맞추기')
         self.assertEqual(row['sources'], [str(self.root / source)])
-        self.assertEqual(row['markups'], [{**entry, 'absolute_path': str(self.root / entry['path'])} for entry in (item, reference)])
+        self.assertEqual(row['markups'], [{**entry, 'ref': f'#{idx}', 'absolute_path': str(self.root / entry['path'])}
+                                          for idx, entry in enumerate((item, reference), 1)])
         self.assertEqual(payload['markdown'], '\n'.join((
             '# 에셋 매니저 수정 요청', '', f'## {asset_id}', '- 상태: 수정요청', '',
             '### 리뷰 메모', '모서리 정리\n톤 맞추기', '', '### 주요 원본 파일',
-            f'- {self.root / source}', '', '### 리뷰 첨부', f'- [그림 마크업] {legacy_file}',
-            f'- [레퍼런스] {self.root / reference["path"]} — 측면 참고', '')))
+            f'- {self.root / source}', '', '### 리뷰 첨부', f'- [#1 · 그림 마크업] {legacy_file}',
+            f'- [#2 · 레퍼런스] {self.root / reference["path"]} — 측면 참고', '')))
         self.assertEqual([row['asset_id'] for row in self.get('/api/reviews/handoff', status='hold')['reviews']], [hold_id])
         self.assertCountEqual([row['asset_id'] for row in self.get('/api/reviews/handoff', status='all')['reviews']], [asset_id, hold_id])
         self.assertEqual(self.get('/api/reviews/handoff', id=hold_id), self.get('/api/reviews/handoff', status='hold'))
@@ -1363,6 +1364,8 @@ class PreviewBrowser(HTTPFixture):
             expect(statuses.first).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('.attachment-chips img')).to_be_visible()
+            expect(self.page.locator('.attachment-chips .attachment-ref')).to_have_text('#1')
+            expect(self.page.locator('#review-notes')).to_have_value(re.compile(r'#1'))
         self.assertEqual(self.errors, [])
 
     def test_image_sketch_opens_full_image_then_crops_in_draw_mode(self):
@@ -1401,8 +1404,8 @@ class PreviewBrowser(HTTPFixture):
 
         alpha_img = f'{ALPHA}/Renders/Alpha.png'
         beta_img = f'{BETA}/Renders/Beta.png'
-        fixture(self.root, alpha_img, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
-        fixture(self.root, beta_img, preview_png(12, 12, bytes((180, 96, 72, 255)) * 144))
+        alpha_file = fixture(self.root, alpha_img, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
+        beta_file = fixture(self.root, beta_img, preview_png(12, 12, bytes((180, 96, 72, 255)) * 144))
         self.request('/api/review-inbox', 'POST', dict(items=[
             dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁'),
             dict(asset_id='Props/Beta', summary='색감 확인 부탁'),
@@ -1418,8 +1421,18 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#ai-tab-inbox')).to_have_attribute('aria-selected', 'true')
             expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(2)
             alpha_card = self.page.locator('#inbox-cards .inbox-card', has_text='Alpha')
+            note = alpha_card.locator('textarea')
+            note.fill('앞부분  뒷부분')
+            note.evaluate("el => { el.focus(); el.setSelectionRange(4, 4); }")
+            with self.page.expect_file_chooser() as chooser:
+                alpha_card.get_by_role('button', name='+ 사진 첨부', exact=True).click()
+            chooser.value.set_files([str(alpha_file), str(beta_file)])
+            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2'])
+            expect(note).to_have_value('앞부분 #1 #2 뒷부분')
+            alpha_card.locator('.attachment-ref').first.click()
+            expect(note).to_have_value('앞부분 #1 #2 #1 뒷부분')
             alpha_card.get_by_role('button', name='승인', exact=True).click()
-            alpha_card.locator('textarea').fill('깔끔해서 통과!')
+            note.fill('#1 비율 좋고 #2 색감 참고!')
             alpha_card.get_by_role('button', name='리뷰 저장', exact=True).click()
             expect(self.page.locator('#inbox-count')).to_have_text('미확인 1건 · 검토 완료 1건')
             expect(self.page.locator('#pending-badge')).to_have_text('2')
@@ -1429,6 +1442,9 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#inbox-cards')).to_contain_text('Beta')
             send.assert_called_once()
             self.assertIn('Alpha', send.call_args.args[1])
+            self.assertIn('[#1]', send.call_args.args[1])
+            self.assertIn('[#2]', send.call_args.args[1])
+            self.assertIn('#1 비율 좋고 #2 색감 참고!', send.call_args.args[1])
             self.assertNotIn('Beta', send.call_args.args[1])
         self.assertEqual(self.errors, [])
 

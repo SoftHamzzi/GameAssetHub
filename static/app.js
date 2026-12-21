@@ -5,7 +5,7 @@ import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
 import {makeInspector} from './studio-inspector.js';
-import {makeReviewAttachments} from './review-attachments.js';
+import {clipboardImages, filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 
 const $ = id => document.getElementById(id);
@@ -95,7 +95,12 @@ const studio = makeImageStudio({
     });
   },
   async saved(assetId, file, mode, result, size) {
-    if (mode === 'markup') return;
+    if (mode === 'markup') {
+      if (detail?.id === assetId && result?.markups?.length) {
+        insertImageRef($('review-notes'), `#${result.markups.length}`);
+      }
+      return;
+    }
     const next = {...file, ...result, size, name: result.path.split('/').at(-1),
       ext: mode === 'new_version' ? '.png' : file.ext};
     if (mode === 'overwrite') compare.refresh(next);
@@ -127,6 +132,9 @@ const modelDialog = $('model-dialog');
 const activeModal = () => document.activeElement?.closest('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
 const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, notify, studio, action, dropZone,
   markupPrefix: () => markupPrefix,
+  onAttached(id, refs) {
+    if (detail?.id === id) insertImageRef($('review-notes'), refs);
+  },
   change: changeAttachments, owner: () => {
     const modal = activeModal();
     if (modal?.id === 'image-studio') return studio.owner();
@@ -441,6 +449,9 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     await browser.refresh({choose: false});
     renderRail();
   },
+  uploadAttachment: (id, blob, options) => changeAttachments(id, () => attachments.upload(id, blob, options)),
+  openAttachments: (entries, index, id) => attachments.openFiles(entries, index, id),
+  dropZone,
 });
 function savedReviewMessage() { return `저장됨 · AI 전달 대기 ${unsentReviews}건`; }
 
@@ -612,14 +623,41 @@ function reviewSection(data) {
   });
   function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
   list.append(...statusButtons); renderStatus();
-  notes.value = draft.notes; notes.maxLength = 12000; notes.placeholder = '관찰한 점, 기대하는 결과, 수정할 부분을 적어 주세요.';
+  notes.value = draft.notes; notes.maxLength = 12000;
+  notes.placeholder = '관찰한 점, 수정할 부분을 적으세요. 사진 붙여넣기(Ctrl+V)로 #1 #2처럼 글 위치에 끼워넣을 수 있어요.';
   notes.id = 'review-notes';
+  notes.dataset.pasteImages = '1';
   const noteLabel = el('label', 'review-label', '리뷰 메모'); noteLabel.htmlFor = notes.id;
   notes.oninput = () => {
     draft.notes = notes.value;
     if (draft.notes.trim() && draft.status === 'unreviewed') { draft.status = 'changes'; renderStatus(); }
     remember();
   };
+  async function attachIntoNotes(files, caret) {
+    const images = filterImageFiles(files);
+    if (!images.length) return;
+    const refs = [];
+    try {
+      for (const file of images) {
+        const result = await changeAttachments(data.id, () => attachments.upload(data.id, file, {kind: 'photo'}));
+        refs.push(`#${result.markups.length}`);
+      }
+      if (detail?.id === data.id && refs.length) {
+        insertImageRef($('review-notes'), refs, caret);
+        notify(`사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
+      }
+    } catch (error) { notify(error.message, true); }
+  }
+  notes.onpaste = event => {
+    const images = clipboardImages(event);
+    if (!images.length) return;
+    event.preventDefault();
+    attachIntoNotes(images, {start: notes.selectionStart ?? notes.value.length, end: notes.selectionEnd ?? notes.value.length});
+  };
+  dropZone(notes, files => attachIntoNotes(files, {
+    start: document.activeElement === notes ? (notes.selectionStart ?? notes.value.length) : notes.value.length,
+    end: document.activeElement === notes ? (notes.selectionEnd ?? notes.value.length) : notes.value.length,
+  }));
   const template = button('수정 메모 틀', () => {
     if (!notes.value.trim()) { notes.value = '관찰:\n기대:\n수정할 점:'; notes.oninput(); }
     notes.focus();

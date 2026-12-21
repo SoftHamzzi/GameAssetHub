@@ -134,9 +134,10 @@ def build_prompt(reviews, *, remaining_inbox=0):
         path = clean(review['path']).replace('\n', ' ')
         note = clean(review['note']).strip().replace('\n', '\n   ') or '(없음)'
         lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}', f'   메모: {note}'))
-        for item in review['attachments']:
+        for idx, item in enumerate(review['attachments'], 1):
             note = label(item.get('note'))
-            lines.append(f'   - {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}' + (f' ({note})' if note else ''))
+            ref = item.get('ref') or f'#{idx}'
+            lines.append(f'   - [{ref}] {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}' + (f' ({note})' if note else ''))
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 애셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
     lines.extend(('', '`game-asset-hub` MCP 도구로 리뷰를 읽고 상태를 업데이트할 수도 있습니다.'))

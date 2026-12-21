@@ -1,4 +1,4 @@
-import {attachmentKinds} from './review-attachments.js';
+import {attachmentKinds, clipboardImages, filterImageFiles, insertImageRef} from './review-attachments.js';
 
 const $ = id => document.getElementById(id);
 const reviewChoices = [['approved', '승인'], ['changes', '수정요청'], ['hold', '보류']];
@@ -7,6 +7,7 @@ const statusLabels = {unreviewed: '미검토', approved: '승인', changes: '수
 export function makeInboxPanel({
   api, jsonPost, el, button, pressed, dot, fileURL, copy,
   beforeSend, jumpToAsset, openEditor, onReviewSaved,
+  uploadAttachment, openAttachments, dropZone,
   getTarget, isOpen, closeDialog, onCounts, feedback,
   showCopyPreview, hideCopyPreview, isWorking, setWorking, syncControls,
 }) {
@@ -43,6 +44,7 @@ export function makeInboxPanel({
     if (existing && existing.base === row.updated_at) return existing;
     const initial = {
       status: row.inbox_state === 'reviewed' ? row.status : (row.status !== 'unreviewed' ? row.status : 'approved'),
+      statusTouched: row.inbox_state === 'reviewed' || row.status !== 'unreviewed',
       notes: row.note ?? '',
       tags: [...(row.tags ?? [])],
       base: row.updated_at ?? null,
@@ -115,6 +117,31 @@ export function makeInboxPanel({
     }
   }
 
+  function renderAttachmentStrip(host, row, note) {
+    const list = row.attachments ?? [];
+    host.replaceChildren();
+    host.hidden = !list.length;
+    if (!list.length) return;
+    for (const [index, item] of list.entries()) {
+      const ref = item.ref || `#${index + 1}`;
+      const chip = el('div', 'attachment-chip');
+      const thumb = button('', () => openAttachments?.(list, index, row.asset_id), 'attachment-thumb');
+      const image = el('img');
+      image.src = fileURL(item.path);
+      image.loading = 'lazy';
+      image.alt = `${ref} ${attachmentKinds[item.kind] ?? '첨부'}`;
+      thumb.title = `${ref} ${attachmentKinds[item.kind] ?? '첨부'}${item.note ? ` · ${item.note}` : ''}`;
+      thumb.setAttribute('aria-label', `${thumb.title} 크게 보기`);
+      thumb.append(image);
+      const refBtn = button(ref, () => insertImageRef(note, ref), 'attachment-ref');
+      refBtn.title = `메모 커서 위치에 ${ref} 끼워넣기`;
+      refBtn.setAttribute('aria-label', `메모에 ${ref} 끼워넣기`);
+      refBtn.onmousedown = event => event.preventDefault();
+      chip.append(thumb, refBtn);
+      host.append(chip);
+    }
+  }
+
   function inboxCard(row) {
     const card = el('article', 'handoff-card inbox-card');
     card.dataset.state = row.inbox_state;
@@ -153,19 +180,6 @@ export function makeInboxPanel({
       card.append(el('p', 'inbox-request-note', `AI 요청: ${row.request_summary}`));
     }
 
-    if (row.attachments?.length) {
-      const list = el('div', 'handoff-thumbs');
-      for (const item of row.attachments) {
-        const image = el('img');
-        image.src = fileURL(item.path);
-        image.loading = 'lazy';
-        image.alt = attachmentKinds[item.kind];
-        image.title = `${attachmentKinds[item.kind]} · ${item.absolute_path}`;
-        list.append(image);
-      }
-      card.append(list);
-    }
-
     const navActions = el('div', 'actions inbox-nav-actions');
     navActions.append(button('찾아가기', async () => {
       closeDialog();
@@ -184,19 +198,25 @@ export function makeInboxPanel({
     const choices = el('div', 'review-buttons inbox-choices');
     choices.setAttribute('role', 'group');
     choices.setAttribute('aria-label', `${row.name} 검토 결과`);
+    function paintChoices() {
+      for (const item of choices.children) pressed(item, item.dataset.status === draft.status);
+    }
     for (const [value, label] of reviewChoices) {
       const btn = button(label, () => {
         draft.status = value;
-        for (const item of choices.children) pressed(item, item.dataset.status === draft.status);
+        draft.statusTouched = true;
+        paintChoices();
       }, 'status-choice');
       btn.dataset.status = value;
-      pressed(btn, draft.status === value);
       choices.append(btn);
     }
+    paintChoices();
 
+    const chips = el('div', 'attachment-chips inbox-attachments');
     const note = el('textarea', 'inbox-note-input');
     note.rows = 2;
-    note.placeholder = '리뷰 메모를 입력하고 저장하세요 (승인 시 비워도 됩니다)';
+    note.dataset.pasteImages = '1';
+    note.placeholder = '리뷰 메모 입력 · 사진 붙여넣기(Ctrl+V)나 첨부로 #1 #2처럼 글 위치에 끼워넣을 수 있어요';
     note.setAttribute('aria-label', `${row.name} 리뷰 메모`);
     note.value = draft.notes;
     note.oninput = () => { draft.notes = note.value; };
@@ -206,14 +226,83 @@ export function makeInboxPanel({
         saveInline(row, draft, false);
       }
     };
+    renderAttachmentStrip(chips, row, note);
+
+    async function attachImages(fileList, caret = null) {
+      const images = filterImageFiles(fileList);
+      if (!images.length) {
+        feedback('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)만 첨부할 수 있어요.', true);
+        return;
+      }
+      if (isWorking()) return;
+      setWorking(true); syncControls();
+      const refs = [];
+      try {
+        await beforeSend();
+        let lastResult = null;
+        for (const file of images) {
+          lastResult = await uploadAttachment(row.asset_id, file, {kind: 'photo'});
+          refs.push(`#${lastResult.markups.length}`);
+        }
+        if (lastResult) {
+          row.attachments = lastResult.markups.map((item, idx) => ({...item, ref: `#${idx + 1}`}));
+          row.updated_at = lastResult.review.updated_at;
+          draft.base = lastResult.review.updated_at;
+          if (!draft.statusTouched) {
+            draft.status = lastResult.review.status === 'unreviewed' ? 'changes' : lastResult.review.status;
+            draft.statusTouched = true;
+            paintChoices();
+          }
+          onCounts(lastResult);
+          renderAttachmentStrip(chips, row, note);
+          insertImageRef(note, refs, caret);
+          feedback(`${row.name}에 사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
+        }
+      } catch (error) {
+        feedback(error.message, true);
+      } finally {
+        setWorking(false); syncControls();
+      }
+    }
+
+    note.onpaste = event => {
+      const images = clipboardImages(event);
+      if (!images.length) return;
+      event.preventDefault();
+      attachImages(images, {start: note.selectionStart ?? note.value.length, end: note.selectionEnd ?? note.value.length});
+    };
+    dropZone?.(editor, files => attachImages(files, {
+      start: document.activeElement === note ? (note.selectionStart ?? note.value.length) : note.value.length,
+      end: document.activeElement === note ? (note.selectionEnd ?? note.value.length) : note.value.length,
+    }));
+
+    const filePicker = el('input');
+    filePicker.type = 'file';
+    filePicker.accept = 'image/png,image/jpeg,image/webp';
+    filePicker.multiple = true;
+    filePicker.hidden = true;
+    let savedCaret = null;
+    filePicker.onchange = () => {
+      const picked = [...filePicker.files];
+      filePicker.value = '';
+      if (picked.length) attachImages(picked, savedCaret);
+    };
 
     const saveRow = el('div', 'actions inbox-save-row');
     const saveBtn = button('리뷰 저장', () => saveInline(row, draft, false), 'primary');
     const saveSendBtn = button('저장 후 바로 전송', () => saveInline(row, draft, true), 'quiet');
     saveSendBtn.dataset.send = '';
-    saveRow.append(saveBtn, saveSendBtn);
+    const attachBtn = button('+ 사진 첨부', () => {
+      savedCaret = document.activeElement === note
+        ? {start: note.selectionStart ?? note.value.length, end: note.selectionEnd ?? note.value.length}
+        : null;
+      filePicker.click();
+    }, 'quiet');
+    attachBtn.title = '사진을 첨부하고 메모 커서 위치에 #1 #2처럼 끼워넣기';
+    attachBtn.onmousedown = event => event.preventDefault();
+    saveRow.append(saveBtn, saveSendBtn, attachBtn, filePicker);
 
-    editor.append(choices, note, saveRow);
+    editor.append(choices, chips, note, saveRow);
     card.append(editor);
     return card;
   }

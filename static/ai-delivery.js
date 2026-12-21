@@ -11,6 +11,7 @@ const pendingStatuses = new Set(['changes', 'hold']);
 export function makeAIDelivery({
   api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
   beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved,
+  uploadAttachment, openAttachments, dropZone,
 }) {
   const dialog = $('pending-dialog'), select = $('ai-target'), filters = $('pending-filters');
   const main = $('pending'), send = $('pending-send'), copyPrompt = $('pending-markdown-copy'), mark = $('pending-mark-sent');
@@ -44,6 +45,7 @@ export function makeAIDelivery({
   const inbox = makeInboxPanel({
     api, jsonPost, el, button, pressed, dot, fileURL, copy,
     beforeSend, jumpToAsset, openEditor, onReviewSaved,
+    uploadAttachment, openAttachments, dropZone,
     getTarget: () => select.value,
     isOpen: () => activeQueue() && mode === 'inbox',
     closeDialog: () => dialog.close(),
@@ -199,10 +201,14 @@ export function makeAIDelivery({
     if (row.note) card.append(el('p', 'handoff-notes', row.note));
     if (row.attachments.length) {
       const list = el('div', 'handoff-thumbs');
-      for (const item of row.attachments) {
+      for (const [index, item] of row.attachments.entries()) {
+        const ref = item.ref || `#${index + 1}`;
+        const chip = el('div', 'attachment-chip');
         const image = el('img'); image.src = fileURL(item.path); image.loading = 'lazy'; image.alt = attachmentKinds[item.kind];
-        image.title = `${attachmentKinds[item.kind]} · ${item.absolute_path}`;
-        list.append(image);
+        image.title = `${ref} ${attachmentKinds[item.kind]} · ${item.absolute_path}`;
+        const badge = el('span', 'attachment-ref is-static', ref);
+        chip.append(image, badge);
+        list.append(chip);
       }
       card.append(list);
     }

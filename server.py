@@ -870,7 +870,8 @@ class Hub:
         for item in record.get('markups', []):
             try:
                 if self.paths.attachment_root(item['path']):
-                    attachments.append({**item, 'absolute_path': str(self.paths.media(item['path']))})
+                    attachments.append({**item, 'ref': f'#{len(attachments) + 1}',
+                                        'absolute_path': str(self.paths.media(item['path']))})
             except HubError:
                 continue
         return attachments
@@ -1009,7 +1010,7 @@ class Hub:
                              '', '### 리뷰 메모', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
             markdown.extend((f'- {source}' for source in sources) if sources else ('- (없음)',))
             markdown.extend(('', '### 리뷰 첨부'))
-            markdown.extend((f'- [{ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
+            markdown.extend((f'- [{item["ref"]} · {ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
                              + (f' — {item["note"]}' if item.get('note') else '') for item in attachments)
                             if attachments else ('- (없음)',))
         return dict(reviews=rows, markdown='\n'.join(markdown) + '\n' if rows else '')
