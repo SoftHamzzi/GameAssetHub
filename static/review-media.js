@@ -414,11 +414,9 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
   seek.oninput = () => { video.currentTime = Number(seek.value); sync(); };
   const message = document.createElement('small'); message.setAttribute('role', 'status');
   message.textContent = '비디오 정보를 읽고 있습니다…';
-  const download = document.createElement('a'); download.href = fileURL(file.path) + '?download=1';
-  download.className = 'button quiet'; setIconButton(download, 'download', '다운로드');
   const open = setIconButton(document.createElement('button'), 'external', '기본 앱으로 열기');
   bind(open, 'open-file', {file});
-  tools.append(capture, download, open);
+  tools.append(capture, open);
   panel.append(video, transport, tools, message); surface.replaceChildren(panel);
   video.onloadedmetadata = () => {
     const {videoWidth: w, videoHeight: h, duration} = video;
@@ -430,8 +428,8 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
   video.onerror = () => {
     play.disabled = seek.disabled = true; captureState();
     const mime = {'.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime'}[file.ext];
-    message.textContent = video.error?.code === 2 ? '전송 중 오류. 다운로드 또는 기본 앱에서 확인하세요.' :
-      `${video.error?.code === 3 ? '디코드 실패' : video.canPlayType(mime) ? '파일 또는 코덱 미지원' : '브라우저에서 이 형식을 지원하지 않음'}. 다운로드 또는 기본 앱에서 확인하세요.`;
+    message.textContent = video.error?.code === 2 ? '전송 중 오류. 기본 앱에서 확인하세요.' :
+      `${video.error?.code === 3 ? '디코드 실패' : video.canPlayType(mime) ? '파일 또는 코덱 미지원' : '브라우저에서 이 형식을 지원하지 않음'}. 기본 앱에서 확인하세요.`;
   };
   video.onkeydown = event => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !Number.isFinite(video.duration)) return;

@@ -80,15 +80,13 @@ function prettyJSON(raw) {
   return output.join('');
 }
 
-export function showText(surface, file, {api, fileURL, copy}) {
+export function showText(surface, file, {api, copy}) {
   const cancel = new AbortController();
   const panel = document.createElement('section'); panel.className = 'text-preview';
   const tools = document.createElement('div'); tools.className = 'actions';
   const message = document.createElement('p'); message.setAttribute('role', 'status');
   message.textContent = '문서를 읽고 있습니다…';
   const body = document.createElement('div'); body.className = 'text-body'; body.tabIndex = 0;
-  const download = document.createElement('a'); download.href = fileURL(file.path) + '?download=1';
-  download.className = 'button quiet'; setIconButton(download, 'download', '원본 다운로드'); tools.append(download);
   panel.append(tools, message, body); surface.replaceChildren(panel);
   api('/api/text?' + new URLSearchParams({path: file.path}), {signal: cancel.signal}).then(data => {
     if (cancel.signal.aborted) return;

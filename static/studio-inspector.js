@@ -9,11 +9,13 @@ const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|expor
 function gcd(a, b) { while (b) [a, b] = [b, a % b]; return a; }
 
 export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
-  stageNames, mutate, action, fileURL, star, getAsset}) {
-  const info = $('inspector-info'), review = $('inspector-review'), footer = $('inspector-footer');
-  const sync = $('sync-status'), reviewDot = $('review-dot');
+  stageNames, mutate, action, star, getAsset}) {
+  const info = $('inspector-info'), review = $('inspector-review'), reviewDot = $('review-dot');
+  const openFolder = setIconButton($('inspector-open-folder'), 'folderOpen', '폴더 열기');
   let file, folder, local, detail, geometry, imageSize, request, textRequest, imageRequest;
   let geometryArea, imageArea, extraArea, tagArea, textureArea;
+  const folderAddress = () => folder?.path ?? file?.folder ?? local?.path;
+  openFolder.onclick = () => action('folder', folderAddress());
   function tab(next) {
     info.hidden = next === 'review'; review.hidden = !info.hidden;
     pressed($('info-tab'), !info.hidden); pressed($('review-tab'), info.hidden);
@@ -132,22 +134,12 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     form.onsubmit = event => { event.preventDefault(); const tag = input.value.trim(); if (tag) mutate([owner.id], {add_tag: tag}); };
     form.append(input, add); tagArea.append(pills, form);
   }
-  function paintFooter() {
-    const address = folder?.path ?? file?.folder ?? local?.path;
-    const controls = el('div', 'actions');
-    if (!folder && file?.media_url) {
-      const download = setIconButton(el('a', 'button quiet'), 'download', '파일 다운로드');
-      download.href = fileURL(file.path) + '?download=1'; controls.append(download);
-    }
-    if (address) controls.append(setIconButton(button('', () => action('folder', address), 'inspector-open-folder'), 'folderOpen', '폴더 열기'));
-    footer.replaceChildren(controls, sync);
-  }
   function updateReview(data, error) {
     detail = data;
     const owner = selectedOwner();
     const status = data?.review.status ?? owner?.status ?? 'unreviewed';
     reviewDot.hidden = !owner; reviewDot.dataset.status = status; reviewDot.title = statuses[status];
-    const address = folder?.path ?? file?.folder ?? local?.path;
+    const address = folderAddress();
     review.replaceChildren();
     if (data) {
       const stages = el('div', 'stages'); for (const stage of data.stages) stages.append(el('span', 'stage', stageNames[stage]));
@@ -158,7 +150,7 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
       if (data.warnings.length) review.append(el('p', 'banner', data.warnings.join(' · ')));
     } else review.append(el('p', 'section-info', error ?? '이 위치에는 연결된 애셋 리뷰가 없습니다.'));
     if (address || data?.writable) review.append(reviewExtra('파일 가져오기', uploadSection(data, address)));
-    paintTags(); paintFooter(); paintModel(); text();
+    paintTags(); paintModel(); text();
     const starButton = info.querySelector('[data-star-owner]');
     if (starButton && owner) pressed(starButton, owner.starred);
   }
@@ -166,6 +158,7 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     request?.abort(); imageRequest?.abort(); textRequest?.abort();
     const {signal} = request = new AbortController();
     file = selected; folder = selectedFolder; local = location; detail = geometry = imageSize = sourceHeader = null;
+    openFolder.hidden = !folderAddress();
     geometryArea = imageArea = extraArea = textureArea = null; info.replaceChildren();
     const ref = folder?.path ?? file?.path ?? local?.path;
     const meta = section('METADATA');

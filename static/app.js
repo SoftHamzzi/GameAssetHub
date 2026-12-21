@@ -206,9 +206,6 @@ const actionRegistry = makeActions([
     when: ({modal}) => modal?.id !== 'shortcut-help', run: ({help}) => (help ?? actionRegistry.showHelp)()},
   {id: 'open-file', label: '파일 열기', icon: 'external', run: ({id, file}) => openContextFile(id, file)},
   {id: 'open-folder', label: '탐색기에서 폴더 열기', icon: 'folderOpen', run: ({path}) => action('folder', path)},
-  {id: 'download', label: '다운로드', icon: 'download', run: ({path}) => {
-    const link = el('a'); link.href = fileURL(path) + '?download=1'; link.click();
-  }},
   {id: 'reveal', label: '파일 위치', run: ({path}) => action('explorer', path)},
   {id: 'copy-path', label: '경로 복사', icon: 'copy', run: ({path}) => copy(path, '경로를 복사했습니다.')},
   ...['a', 'b'].map(slot => ({id: `pin-audio-${slot}`, label: `데크 ${slot.toUpperCase()}에 지정`, run: ({file}) => {
@@ -298,7 +295,6 @@ async function contextItems({id, file, folder}, signal) {
   }
   const choices = [
     {id: 'open-file', context: {id, file}},
-    ...(file.media_url ? [{id: 'download', context: {path}}] : []),
     {id: 'open-folder', context: {path: file.folder}},
     ...(result ? [{id: 'copy-path', label: '절대 경로 복사', context: {path: result.absolute}}] : []),
     {id: 'copy-path', label: '저장소 상대 경로 복사', context: {path}},
@@ -422,7 +418,7 @@ const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, op
   compare: compare.control, candidates: comparisonCandidates, action, jump: jumpToAsset,
   modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
 const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
-  stageNames, mutate: mutateReviews, action, fileURL,
+  stageNames, mutate: mutateReviews, action,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
 const batchTools = makeBatchTools({
   el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,

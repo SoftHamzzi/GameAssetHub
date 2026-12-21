@@ -140,7 +140,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       video = showVideo(surface, file, {fileURL, notify, stopAudio: audio.close, bind}); return;
     }
     if (file.kind === 'text') {
-      common(file); surface.classList.add('preview-content'); cleanup = showText(surface, file, {api, fileURL, copy}); return;
+      common(file); surface.classList.add('preview-content'); cleanup = showText(surface, file, {api, copy}); return;
     }
     if (file.kind === 'blend') {
       tools.replaceChildren(blenderButton(file));
@@ -209,10 +209,6 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     }
     common(file, false);
     describe('이 파일은 브라우저 미리보기를 지원하지 않습니다.');
-    if (file.media_url) {
-      const download = setIconButton(el('a', 'button quiet'), 'download', '다운로드');
-      download.href = fileURL(file.path) + '?download=1'; tools.prepend(download);
-    }
   }
   window.addEventListener('pagehide', event => {
     if (!event.persisted) { stop(); pendingViewer?.then(engine => engine.dispose(), () => {}); }

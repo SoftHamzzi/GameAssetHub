@@ -284,9 +284,9 @@ def text_preview(path):
     try:
         text = codecs.getincrementaldecoder(encoding)().decode(data[len(bom):MAX_TEXT], final=not truncated)
     except UnicodeDecodeError as exc:
-        raise HubError(415, 'UTF-8 또는 BOM이 있는 UTF-16 문서만 볼 수 있습니다. 원본을 다운로드하세요.') from exc
+        raise HubError(415, 'UTF-8 또는 BOM이 있는 UTF-16 문서만 볼 수 있습니다. 폴더에서 원본을 확인하세요.') from exc
     if '\0' in text:
-        raise HubError(415, '바이너리 문서는 볼 수 없습니다. 원본을 다운로드하세요.')
+        raise HubError(415, '바이너리 문서는 볼 수 없습니다. 폴더에서 원본을 확인하세요.')
     return dict(text=text, encoding=label, truncated=truncated, size=size, limit=MAX_TEXT)
 
 
@@ -1397,7 +1397,7 @@ class Handler(BaseHTTPRequestHandler):
                 file = hub.paths.media(ref)
                 if file.suffix.lower() not in FILES and not is_text(file):
                     raise HubError(403, '이 파일 형식은 제공하지 않습니다.')
-                self.serve_file(file, query.get('download') == '1' or file.suffix.lower() not in BROWSER_MEDIA)
+                self.serve_file(file, file.suffix.lower() not in BROWSER_MEDIA)
             elif path in ('/api/text', '/api/audio-info'):
                 file = hub.paths.media(query.get('path'))
                 if not (is_text(file) if path == '/api/text' else file.suffix.lower() in AUDIO):
