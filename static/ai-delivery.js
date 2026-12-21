@@ -11,7 +11,7 @@ const pendingStatuses = new Set(['changes', 'hold']);
 export function makeAIDelivery({
   api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
   beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved,
-  uploadAttachment, openAttachments, dropZone,
+  uploadAttachment, removeAttachment, openAttachments, dropZone,
 }) {
   const dialog = $('pending-dialog'), select = $('ai-target'), filters = $('pending-filters');
   const main = $('pending'), send = $('pending-send'), copyPrompt = $('pending-markdown-copy'), mark = $('pending-mark-sent');
@@ -45,7 +45,7 @@ export function makeAIDelivery({
   const inbox = makeInboxPanel({
     api, jsonPost, el, button, pressed, dot, fileURL, copy,
     beforeSend, jumpToAsset, openEditor, onReviewSaved,
-    uploadAttachment, openAttachments, dropZone,
+    uploadAttachment, removeAttachment, openAttachments, dropZone,
     getTarget: () => select.value,
     isOpen: () => activeQueue() && mode === 'inbox',
     closeDialog: () => dialog.close(),
@@ -360,5 +360,7 @@ export function makeAIDelivery({
   mark.onclick = () => markSent(copied);
   $('pending-copy').onclick = () => copy($('pending-text').value, '리뷰 JSON을 복사했어요.');
   controls();
-  return {setCounts, open, revision: () => revision, showPreview};
+  return {setCounts, open, revision: () => revision, showPreview,
+    // A sketch started from an inbox card was saved: reopen that card with the new #N in its note.
+    returnSketch(assetId, ref) { inbox.queueRef(assetId, ref); open('inbox'); }};
 }

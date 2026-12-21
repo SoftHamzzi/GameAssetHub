@@ -366,7 +366,7 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
       if (mode === 'markup') {
         status(result.status === 'changes' ? '리뷰에 첨부했습니다.' : '리뷰에 첨부했습니다. AI에 전달하려면 리뷰를 수정요청으로 저장하세요.');
       } else { dialog.close(); resetLayer(); }
-      await saved(owner, file, mode, result, blob.size);
+      if (await saved(owner, file, mode, result, blob.size) === 'close' && dialog.open) dialog.close();
     } catch (error) { status(error.message, true); }
     finally { output.width = output.height = 0; saving = false; refresh(); }
   }

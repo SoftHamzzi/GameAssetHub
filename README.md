@@ -20,7 +20,7 @@ The current UI is in Korean. The labels in this guide match the screen.
 | **Image sketch and crop studio** | **A/B image compare** |
 | ![Concept art marked up with an arrow, ellipse, and text](docs/screenshots/image-sketch-editor.png) | ![Two versions of the character concept aligned on an overlay slider](docs/screenshots/image-compare.png) |
 | **Review inspector** | **One-click AI delivery and MCP** |
-| ![Changes-requested review with a note, 3D sketch, and reference](docs/screenshots/review-inspector.png) | ![Live AI target, queued reviews, and MCP setup tabs](docs/screenshots/ai-delivery-mcp.png) |
+| ![Changes-requested review whose note cites the #1 sketch and #2 reference previewed above it](docs/screenshots/review-inspector.png) | ![Live AI target, queued reviews with numbered attachments, and MCP setup tabs](docs/screenshots/ai-delivery-mcp.png) |
 
 ## Quick Start
 
@@ -72,23 +72,35 @@ Run `python server.py` without `--dir`. It looks for `hub_config.json` in the wo
 - **Browse and organize:** Physical folder tree, split studio or grid-only layout, grid/list views, recent files with parent badges, search and filters, stars, nine themes, bulk review, virtual collections, saved filters, and disk-change notifications. Collections do not move files.
 - **Inspect and compare:** WebGL previews for GLB, glTF, FBX, and OBJ with geometry, bounds, textures, materials, animation clips, turntable, lighting, and local HDR. Animation-only FBX, GLB, and glTF show the skeleton and auto-play the first clip. On a skinned mesh, **뼈대** shows joints through the mesh. Wireframe mode distinguishes visible outlines and quad-style edges from every triangle; X-Ray reveals hidden edges. Uncompressed/gzip `.blend` files can show embedded thumbnails without opening Blender. Install Blender for interactive `.blend` conversion; use `BLENDER_EXE` to point at an executable if discovery fails. Three.js loads from `esm.sh` on first 3D use; 3D viewing requires an internet connection and WebGL 2. The Python server itself needs no packages.
 - **Review media:** Image A/B comparison (split or slider), pixel/channel inspection, zoom and tiling, audio A/B and waveform, video playback and frame capture, and bounded, read-only text/Markdown previews. Media playback depends on browser codec support. File and folder opening from the UI is Windows-only.
-- **Draw and attach:** Click **✎ 스케치** to draw on the full image. In Image Studio, select **✂ 영역 따기** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
+- **Draw and attach:** Click **✎ 스케치** to draw on the full image. In Image Studio, select **✂ 영역 따기** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Each attachment appears as a numbered preview above the review note and is cited in the text as `#1`, `#2`. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
 - **Deliver:** Preview and download selected files or collections as ZIP, print a contact sheet, check exact duplicates, or export review JSON. Upload to asset folders or the Tripo inbox without unpacking archives.
 
 ## AI Review Handoff
 
-1. In **리뷰** (Review), write the issue and expected result. The first note or attachment switches an unreviewed asset to **수정요청** (Changes requested). Add a sketch, photo, or reference through **+ 첨부**; attachments save immediately. Save the note and status with **리뷰 저장** or `Ctrl+Enter`.
-2. Saved Changes requested and Hold reviews that haven't been sent count toward the red badge. Open your AI CLI in [Tern](https://github.com/stencil-hq/tern) with the project as its working directory and make sure the native `tern` executable is on `PATH`.
-3. Click **AI 전달** (Send to AI) to paste and submit the queued reviews to the recommended live project block. Open **▾** to inspect or change the target, resend one review, or **프롬프트 복사** (Copy prompt). After pasting manually, click **복사한 리뷰 전달 완료** (Mark copied reviews sent). Editing a pending review queues it again.
-4. The prompt contains saved notes, relative asset paths and **absolute local attachment paths**, not the attachment bytes. Send to a trusted target. A “sent” result means Tern accepted paste and Enter, or a configured webhook returned success; it does not mean the AI read or completed the work.
+1. In **리뷰** (Review), write the issue and expected result. The first note or attachment switches an unreviewed asset to **수정요청** (Changes requested). Paste (`Ctrl+V`) or drop an image onto the note, or add a sketch, photo, or reference through **+ 첨부**. Attachments save immediately: a numbered preview appears above the note and `#1`, `#2` goes into the text at the caret. Click a preview's number to cite it again, or its **×** to delete it; the note drops that number and shifts the later ones down. Save the note and status with **리뷰 저장** or `Ctrl+Enter`.
+2. The red badge counts each asset once: saved Changes requested and Hold reviews that haven't been sent, plus assets an AI has queued for your review. Open your AI CLI in [Tern](https://github.com/stencil-hq/tern) with the project as its working directory and make sure the native `tern` executable is on `PATH`.
+3. Click **AI 전달** (Send to AI) to paste and submit the queued reviews to the recommended live project block. While an AI request is still unreviewed, the button opens **검토 대기** (Review inbox) instead of sending. Open **▾** to inspect or change the target, resend one review, or **프롬프트 복사** (Copy prompt). After pasting manually, click **복사한 리뷰 전달 완료** (Mark copied reviews sent). Editing a pending review queues it again.
+4. The prompt contains saved notes, relative asset paths and **absolute local attachment paths**, not the attachment bytes. Attachments are listed as `[#1] kind: path`, so a `#1` in the note points at one file. Send to a trusted target. A “sent” result means Tern accepted paste and Enter, or a configured webhook returned success; it does not mean the AI read or completed the work.
 
 No Tern connection is required for manual copy or MCP. Tern discovery uses the window selected by `tern ls` and doesn't automatically send to an unrelated project or a generic terminal. A configured `ai_dispatch` can instead offer an explicitly selected webhook target. Replace the example's `null` with `{"webhook_url":"https://example.com/review-inbox","label":"Team AI"}` to enable it. The hub posts JSON `{"text":"..."}` to the exact URL without following redirects. Use HTTPS (loopback HTTP is allowed for local services), without URL credentials, a query, or a fragment.
+
+### Review inbox
+
+![Review inbox with an unreviewed crate and a knight card whose note cites its #1 sketch](docs/screenshots/review-inbox.png)
+
+An AI can ask you to look at its work instead of waiting for you to find it. It calls the MCP tool `request_asset_review` (or `POST /api/review-inbox`) with the asset and a short note, and the asset shows up under **AI 전달 → 검토 대기** with the red badge.
+
+- Each card shows the AI's note and lets you choose **승인** (Approve), **수정요청** (Changes requested), or **보류** (Hold), write the review, and save without leaving the dialog. **찾아가기** jumps to the asset.
+- **+ 사진 첨부**, paste, or drop adds numbered previews to the card exactly as in the review panel. **✎ 스케치** opens the image, or the 3D view where you pick an angle with **✎ 이 각도 스케치**; saving the sketch brings you back to the card with its `#N` in the note.
+- **검토한 N건 AI 전달** sends only the cards you have reviewed and tells the AI how many requests are still unreviewed. **저장 후 바로 전송** saves and sends one card. **×** on a card removes the request without reviewing it.
+
+For local automation, `GET /api/review-inbox?scope=all|waiting|reviewed` lists requests, `POST /api/review-inbox` queues `{"items":[{"asset_id":...,"summary":...,"file":...}]}`, and `POST /api/review-inbox/dismiss` takes `{"asset_ids":[...]}`. `POST /api/ai/send` accepts the statuses `inbox_reviewed` (reviewed requests) and `actionable` (those plus unsent reviews).
 
 For local automation, `GET /api/ai/status` lists available targets and queue counts; `GET /api/reviews` lists queue entries. `POST /api/ai/send` accepts `target_id`, `status`, `unsent_only`, `asset_ids` and `dry_run`. A dry run returns the prompt and `review_versions` without sending anything; after manual delivery, post `{"mark_sent":true,"review_versions":...}` to mark only those versions. `GET /api/ai/mcp-config` returns the same snippets as the dialog. Mutating requests need `X-Asset-Hub: 1`, like other hub API writes.
 
 ### Connect over MCP
 
-Open **AI 연결 · 전달함 → MCP 연결 설정** (AI Delivery → MCP setup) and copy the snippet for your client. Merge it into that client's MCP configuration and reload the client:
+Open **AI 전달 ▾ → 전달함 → MCP 연결 설정** (Send to AI ▾ → Outbox → MCP setup) and copy the snippet for your client. Merge it into that client's MCP configuration and reload the client:
 
 | Client | Configuration |
 | --- | --- |
@@ -105,7 +117,7 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, use the dialog's native TOML snippet if editing `config.toml` directly. The MCP process uses Python 3.11+ with no packages to install. It accepts standard newline-delimited JSON and `Content-Length`-framed stdio on MCP `2024-11-05` or `2025-03-26`. Config lookup is `--config`, then `GAMEASSETHUB_CONFIG`, then `hub_config.json` under `--root` or beside the script. Pass `--root` if the web server uses `--repo-root`; the generated snippets preserve the web server's active project and state settings.
 
-The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
+The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
 
 ## Keyboard shortcuts
 

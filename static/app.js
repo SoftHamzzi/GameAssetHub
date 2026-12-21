@@ -5,7 +5,7 @@ import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
 import {makeInspector} from './studio-inspector.js';
-import {clipboardImages, filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
+import {caretOf, clipboardImages, dropImageRef, filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 
 const $ = id => document.getElementById(id);
@@ -96,9 +96,13 @@ const studio = makeImageStudio({
   },
   async saved(assetId, file, mode, result, size) {
     if (mode === 'markup') {
-      if (detail?.id === assetId && result?.markups?.length) {
-        insertImageRef($('review-notes'), `#${result.markups.length}`);
+      const ref = `#${result.markups.length}`;
+      if (inboxSketch === assetId) {
+        inboxSketch = null;
+        aiDelivery.returnSketch(assetId, ref);
+        return 'close';
       }
+      if (detail?.id === assetId) insertImageRef($('review-notes'), ref);
       return;
     }
     const next = {...file, ...result, size, name: result.path.split('/').at(-1),
@@ -123,6 +127,8 @@ function attachmentOwner(file) {
 function openImage(file = previewImage(), drawing = false) {
   if (file) studio.open(images(), file, attachmentOwner(file), drawing);
 }
+// Asset whose sketch was started from a review inbox card; saving it returns to that card.
+let inboxSketch = null;
 function openSketch(blob, file, kind, label) {
   const id = attachmentOwner(file);
   if (id) studio.open([{name: `${file.name} · ${label}`, blob, attachment: {kind, source: file.path}}], null, id, true);
@@ -132,8 +138,14 @@ const modelDialog = $('model-dialog');
 const activeModal = () => document.activeElement?.closest('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
 const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, notify, studio, action, dropZone,
   markupPrefix: () => markupPrefix,
+  note: () => $('review-notes'),
   onAttached(id, refs) {
     if (detail?.id === id) insertImageRef($('review-notes'), refs);
+  },
+  onRemoved(id, number) {
+    const notes = detail?.id === id && $('review-notes');
+    const next = notes && dropImageRef(notes.value, number);
+    if (notes && next !== notes.value) { notes.value = next; notes.dispatchEvent(new Event('input', {bubbles: true})); }
   },
   change: changeAttachments, owner: () => {
     const modal = activeModal();
@@ -439,8 +451,9 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
   jumpToAsset: (id, path) => jumpToAsset(id, path),
   async openEditor(row) {
     await jumpToAsset(row.asset_id, row.preview_file);
+    inboxSketch = row.asset_id;
     if (selectedFile?.kind === 'image') openImage(selectedFile, true);
-    else if (selectedFile?.kind === 'model' || selectedFile?.kind === 'blend') largePreview();
+    else notify('각도를 잡고 「✎ 이 각도 스케치」로 그린 뒤 저장하면 검토 카드로 돌아갑니다.');
   },
   async onReviewSaved(id, saved) {
     drafts.delete(id);
@@ -450,6 +463,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     renderRail();
   },
   uploadAttachment: (id, blob, options) => changeAttachments(id, () => attachments.upload(id, blob, options)),
+  removeAttachment: (id, item) => attachments.remove(id, item),
   openAttachments: (entries, index, id) => attachments.openFiles(entries, index, id),
   dropZone,
 });
@@ -555,7 +569,7 @@ async function changeAttachments(id, work, redraw = true) {
       if (statusChanged || promoteDraft) inspector.updateReview(detail);
       else {
         const list = $('review-markups'), stamp = $('review-save-status');
-        if (redraw && list) attachments.render(list, detail);
+        if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
         if (stamp && !draft) { stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage(); }
       }
     }
@@ -633,6 +647,7 @@ function reviewSection(data) {
     if (draft.notes.trim() && draft.status === 'unreviewed') { draft.status = 'changes'; renderStatus(); }
     remember();
   };
+  const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
   async function attachIntoNotes(files, caret) {
     const images = filterImageFiles(files);
     if (!images.length) return;
@@ -652,12 +667,9 @@ function reviewSection(data) {
     const images = clipboardImages(event);
     if (!images.length) return;
     event.preventDefault();
-    attachIntoNotes(images, {start: notes.selectionStart ?? notes.value.length, end: notes.selectionEnd ?? notes.value.length});
+    attachIntoNotes(images, caretOf(notes));
   };
-  dropZone(notes, files => attachIntoNotes(files, {
-    start: document.activeElement === notes ? (notes.selectionStart ?? notes.value.length) : notes.value.length,
-    end: document.activeElement === notes ? (notes.selectionEnd ?? notes.value.length) : notes.value.length,
-  }));
+  dropZone(notes, files => attachIntoNotes(files, caretOf(notes)));
   const template = button('수정 메모 틀', () => {
     if (!notes.value.trim()) { notes.value = '관찰:\n기대:\n수정할 점:'; notes.oninput(); }
     notes.focus();
@@ -709,7 +721,7 @@ function reviewSection(data) {
     });
   }}, 'primary');
   save.id = 'save-review';
-  const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data);
+  const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data, strip);
   const handoff = button('이 에셋 수정 지시 복사', () => copyAssetHandoff(data.id), 'quiet');
   const attach = attachments.zone(data.id, () => {
     if (selectedFile?.asset_id === data.id && stage.sketch(selectedFile.path)) return true;
@@ -717,7 +729,7 @@ function reviewSection(data) {
     if (!image || attachmentOwner(image) !== data.id) return false;
     openImage(image, true); return true;
   });
-  box.append(list, noteLabel, notes, attach, markups, save, stamp, reviewExtra('태그와 리뷰 도구',
+  box.append(list, noteLabel, strip, notes, attach, markups, save, stamp, reviewExtra('태그와 리뷰 도구',
     tags, tagLine, template, handoff));
   return box;
 }

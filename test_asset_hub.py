@@ -1366,6 +1366,13 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('.attachment-chips img')).to_be_visible()
             expect(self.page.locator('.attachment-chips .attachment-ref')).to_have_text('#1')
             expect(self.page.locator('#review-notes')).to_have_value(re.compile(r'#1'))
+            # The preview sits above the note, and its × removes both the attachment and the #1 in the text.
+            self.assertTrue(self.page.evaluate("""() => Boolean(document.querySelector('#review-attachment-strip')
+                .compareDocumentPosition(document.querySelector('#review-notes')) & Node.DOCUMENT_POSITION_FOLLOWING)"""))
+            self.page.locator('#review-attachment-strip .attachment-remove').click()
+            expect(self.page.locator('.attachment-chips img')).to_have_count(0)
+            expect(self.page.locator('#review-notes')).not_to_have_value(re.compile(r'#1'))
+            self.assertEqual(self.get('/api/asset', id='Props/Delivery')['review']['markups'], [])
         self.assertEqual(self.errors, [])
 
     def test_image_sketch_opens_full_image_then_crops_in_draw_mode(self):
@@ -1406,8 +1413,9 @@ class PreviewBrowser(HTTPFixture):
         beta_img = f'{BETA}/Renders/Beta.png'
         alpha_file = fixture(self.root, alpha_img, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
         beta_file = fixture(self.root, beta_img, preview_png(12, 12, bytes((180, 96, 72, 255)) * 144))
+        self.get('/api/assets')
         self.request('/api/review-inbox', 'POST', dict(items=[
-            dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁'),
+            dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁', file=alpha_img),
             dict(asset_id='Props/Beta', summary='색감 확인 부탁'),
         ]))
         target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
@@ -1422,15 +1430,30 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(2)
             alpha_card = self.page.locator('#inbox-cards .inbox-card', has_text='Alpha')
             note = alpha_card.locator('textarea')
+            # Sketching from the card leaves the dialog, and saving the sketch returns to it with #1 in the kept text.
+            note.fill('손잡이')
+            alpha_card.get_by_role('button', name='✎ 스케치', exact=True).click()
+            expect(self.page.locator('#pending-dialog')).to_be_hidden()
+            self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '12 × 12 px'")
+            self.page.locator('#studio-viewport').click()
+            self.page.locator('#studio-markup').click()
+            expect(self.page.locator('#image-studio')).to_be_hidden()
+            expect(self.page.locator('#pending-dialog')).to_be_visible()
+            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1'])
+            expect(note).to_have_value('손잡이 #1 ')
             note.fill('앞부분  뒷부분')
             note.evaluate("el => { el.focus(); el.setSelectionRange(4, 4); }")
             with self.page.expect_file_chooser() as chooser:
                 alpha_card.get_by_role('button', name='+ 사진 첨부', exact=True).click()
             chooser.value.set_files([str(alpha_file), str(beta_file)])
-            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2'])
-            expect(note).to_have_value('앞부분 #1 #2 뒷부분')
+            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2', '#3'])
+            expect(note).to_have_value('앞부분 #2 #3 뒷부분')
             alpha_card.locator('.attachment-ref').first.click()
-            expect(note).to_have_value('앞부분 #1 #2 #1 뒷부분')
+            expect(note).to_have_value('앞부분 #2 #3 #1 뒷부분')
+            # × on the second preview drops #2 from the text and renumbers #3 to #2.
+            alpha_card.locator('.attachment-remove').nth(1).click()
+            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2'])
+            expect(note).to_have_value('앞부분 #2 #1 뒷부분')
             alpha_card.get_by_role('button', name='승인', exact=True).click()
             note.fill('#1 비율 좋고 #2 색감 참고!')
             alpha_card.get_by_role('button', name='리뷰 저장', exact=True).click()
