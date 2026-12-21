@@ -647,7 +647,7 @@ class Hub:
                 self.write_reviews(reviews)
             return {'reviews': result, 'updated': updated, **review_counts(reviews)}
 
-    def request_reviews(self, items):
+    def request_reviews(self, items, *, requester_id=None):
         if not isinstance(items, list) or not 1 <= len(items) <= 200:
             raise HubError(400, '검토 요청 애셋은 1~200개까지 등록할 수 있습니다.')
         catalog = self.catalog()
@@ -678,6 +678,8 @@ class Hub:
             for asset, summary, file_ref in normalized:
                 previous = reviews.get(asset.id, {})
                 req = dict(active=True, summary=summary, file=file_ref, requested_at=now, reviewed_at=None)
+                if requester_id is not None:
+                    req['requester_id'] = requester_id
                 record = {**review_fields(previous), **previous, 'review_request': req}
                 reviews[asset.id] = record
                 queued.append(dict(asset_id=asset.id, path=asset.folder_ref, summary=summary, file=file_ref, requested_at=now))
@@ -919,10 +921,16 @@ class Hub:
             rows.append(row)
         return sorted(rows, key=lambda row: (not row['sent_at'], row['updated_at'] or ''), reverse=True)
 
+    def ai_targets(self, records):
+        requesters = {record['review_request'].get('requester_id') for record in records if review_request_state(record)}
+        requester = next(iter(requesters)) if len(requesters) == 1 else None
+        return self.bridge.targets(requester)
+
     def ai_status(self):
-        targets = self.bridge.targets()
+        reviews = self.reviews()
+        targets = self.ai_targets(reviews.values())
         return dict(targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
-                    mcp_configs=self.mcp_configs, **review_counts(self.reviews()))
+                    mcp_configs=self.mcp_configs, **review_counts(reviews))
 
     def mark_reviews_sent(self, versions):
         with self.review_transaction(write=True):
@@ -972,7 +980,8 @@ class Hub:
             if dry_run or not rows:
                 return dict(result, mode='dry_run' if dry_run else 'empty')
             if target_id is None:
-                target_id = next((target['id'] for target in self.bridge.targets() if target['recommended']), None)
+                targets = self.ai_targets(reviews[asset_id] for asset_id in versions)
+                target_id = next((target['id'] for target in targets if target['recommended']), None)
             if target_id is None:
                 return dict(result, mode='no_target')
             target = self.bridge.send(target_id, prompt)

@@ -1,5 +1,7 @@
 """Discover local Tern blocks and deliver only to explicitly eligible destinations."""
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ from catalog import HubError
 AI_NAME = re.compile(r'(?<![\w-])(?:omp|claude|codex|gemini|aider|lead[ _-]+agent|agent)(?!\w)', re.I)
 BLOCK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
 SHELL_PROGRAMS = frozenset('bash cmd dash fish ksh nu powershell pwsh sh zsh'.split())
+AI_PROGRAMS = frozenset('omp claude codex gemini aider'.split())
 STATUS_LABELS = {'unreviewed': '미검토', 'approved': '승인', 'changes': '수정요청', 'hold': '보류'}
 ATTACHMENT_LABELS = {'3d_sketch': '3D 스케치', 'image_markup': '그림 마크업', 'reference': '레퍼런스', 'photo': '사진'}
 
@@ -60,20 +63,95 @@ def tern_blocks(document):
         yield {}, {}, block
 
 
-def same_project(cwd, root):
-    if not cwd:
-        return False
+def project_directory(cwd, root):
+    if cwd and root is not None:
+        try:
+            path = Path(cwd)
+            if path.is_absolute() and (resolved := path.resolve()).is_relative_to(root):
+                return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
+
+
+def program_name(program):
+    return program.replace('\\', '/').rsplit('/', 1)[-1].casefold().removesuffix('.exe')
+
+
+def windows_processes():
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                    ('heap', ctypes.c_size_t), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', wintypes.LONG), ('flags', wintypes.DWORD),
+                    ('name', wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32')
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes, snapshot.restype = (wintypes.DWORD, wintypes.DWORD), wintypes.HANDLE
+    first, next_process = kernel.Process32FirstW, kernel.Process32NextW
+    for read in (first, next_process):
+        read.argtypes, read.restype = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry)), wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = (wintypes.HANDLE,), wintypes.BOOL
+
+    handle = snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if handle == ctypes.c_void_p(-1).value:
+        return {}
     try:
-        path = Path(cwd)
-        if path.is_absolute():
-            path = path.resolve()
-            return path.is_relative_to(root) or root.is_relative_to(path)
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return False
+        entries = {}
+        entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
+        found = first(handle, ctypes.byref(entry))
+        while found:
+            entries[entry.pid] = (entry.parent, program_name(entry.name))
+            found = next_process(handle, ctypes.byref(entry))
+        return entries
+    finally:
+        close(handle)
 
 
-def discover_tern(project_root=None, *, executable=None):
+def shell_ai_programs(executable, shell_ids):
+    processes = windows_processes()
+    ancestors = {}
+    for pid, (parent, name) in processes.items():
+        if name not in AI_PROGRAMS:
+            continue
+        seen = {pid}
+        while parent in processes and parent not in seen:
+            seen.add(parent)
+            next_parent, parent_name = processes[parent]
+            if parent_name in SHELL_PROGRAMS:
+                distance = len(seen)
+                if parent not in ancestors or (distance, name) < ancestors[parent]:
+                    ancestors[parent] = (distance, name)
+            parent = next_parent
+    if not ancestors:
+        return {}
+
+    def resolve(block_id):
+        try:
+            result = tern_run(executable, 'process', block_id, '--json')
+            document = json.loads(result.stdout) if not result.returncode else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return block_id, None
+        if not isinstance(document, dict) or str(document.get('pane')) != block_id:
+            return block_id, None
+        child = document.get('child')
+        pid = child.get('pid') if isinstance(child, dict) else None
+        return block_id, ancestors[pid][1] if type(pid) is int and pid in ancestors else None
+
+    with ThreadPoolExecutor(max_workers=min(4, len(shell_ids))) as pool:
+        return {block_id: name for block_id, name in pool.map(resolve, shell_ids) if name}
+
+
+@lru_cache(maxsize=4)
+def cached_shell_ai_programs(executable, shell_ids, time_bucket):
+    return shell_ai_programs(executable, shell_ids)
+
+
+def discover_tern(project_root=None, *, executable=None, requester_id=None, only_block=None):
     executable = executable or tern_executable()
     if not executable:
         return []
@@ -84,32 +162,53 @@ def discover_tern(project_root=None, *, executable=None):
         document = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    targets = {}
+    blocks = {}
     for session, tab, block in tern_blocks(document):
         raw_id = block.get('id')
-        if type(raw_id) not in (int, str) or not BLOCK_ID.fullmatch(block_id := str(raw_id)) or block.get('live') is not True:
+        if (type(raw_id) not in (int, str) or not BLOCK_ID.fullmatch(block_id := str(raw_id))
+                or block.get('live') is not True or only_block is not None and block_id != only_block):
             continue
+        blocks[block_id] = (session, tab, block)
+    shell_ai = {}
+    if os.name == 'nt':
+        shell_ids = tuple(sorted(block_id for block_id, (_, _, block) in blocks.items()
+                                 if program_name(text(block.get('program'))) in SHELL_PROGRAMS
+                                 and block.get('carly') is not True))
+        if shell_ids:
+            shell_ai = (shell_ai_programs(executable, shell_ids) if only_block is not None
+                        else cached_shell_ai_programs(executable, shell_ids, int(time.monotonic() // 3)))
+
+    targets = {}
+    at_root = set()
+    for block_id, (session, tab, block) in blocks.items():
         program, title, cwd = (text(block.get(key)) for key in ('program', 'title', 'cwd'))
+        program = shell_ai.get(block_id, program)
         tab_name, session_name = label(tab.get('name')), label(session.get('name'))
         ai = any(AI_NAME.search(value) for value in (program, title, tab_name))
-        executable_name = program.replace('\\', '/').rsplit('/', 1)[-1].casefold().removesuffix('.exe')
+        executable_name = program_name(program)
         # A tab can keep its old name after the agent exits to a shell.
         can_send = ai and (executable_name not in SHELL_PROGRAMS or block.get('carly') is True)
-        project = project_root is not None and same_project(cwd, project_root)
+        directory = project_directory(cwd, project_root)
+        if directory is not None and directory == project_root:
+            at_root.add(block_id)
         visible = any(block.get(key) is True for key in ('shown', 'focused')) or tab.get('shown') is True
         targets[block_id] = dict(id=block_id, provider='tern', label=label(title) or label(program) or tab_name or block_id,
                                  session=session_name, tab=tab_name, program=label(program), cwd=clean(cwd),
-                                 score=100 * project + 50 * ai + 10 * visible, recommended=False, can_send=can_send)
+                                 score=100 * (directory is not None) + 50 * ai + 10 * visible,
+                                 recommended=False, can_send=can_send)
     ordered = sorted(targets.values(), key=lambda target: (-target['score'], target['id']))
-    # A score for an unrelated or generic terminal is useful to display, not consent to auto-send there.
-    if recommended := next((target for target in ordered if target['can_send'] and target['score'] >= 150), None):
-        recommended['recommended'] = True
+    # Never automatically route a review outside its project, even when it is the only listed target.
+    eligible = [target for target in ordered if target['can_send'] and target['score'] >= 150]
+    if eligible:
+        requester = next((target for target in eligible if target['id'] == requester_id), None)
+        project = next((target for target in eligible if target['id'] in at_root), eligible[0])
+        (requester or project)['recommended'] = True
     return ordered
 
 
 def send_to_tern(block_id, prompt):
     executable = tern_executable()
-    targets = discover_tern(executable=executable) if executable else ()
+    targets = discover_tern(executable=executable, only_block=block_id) if executable else ()
     target = next((target for target in targets if target['id'] == block_id), None)
     if target is None or not target['can_send']:
         raise HubError(409, '선택한 Tern AI 세션이 연결되어 있지 않습니다. 연결을 새로고침하세요.')
@@ -166,8 +265,8 @@ class AIBridge:
         _ = parts.port  # Validate the optional port before serving requests.
         self.webhook = (url, name)
 
-    def targets(self):
-        targets = discover_tern(self.root)
+    def targets(self, requester_id=None):
+        targets = discover_tern(self.root, requester_id=requester_id)
         if self.webhook:
             _, name = self.webhook
             targets.append(dict(id='webhook', provider='webhook', label=name, session='', tab='', program='', cwd='',

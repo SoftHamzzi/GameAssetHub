@@ -1,3 +1,5 @@
+import {setIconButton} from './actions-menu.js';
+
 const $ = id => document.getElementById(id);
 const order = new Intl.Collator('ko', {numeric: true, sensitivity: 'base'});
 const statusOrder = ['changes', 'hold', 'unreviewed', 'approved'];
@@ -112,8 +114,11 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       for (const node of nodes) {
         const item = el('li'), row = el('div', 'tree-row'), open = expanded.has(node.path);
         if (node.children.length) {
-          const toggle = button(open ? '▾' : '▸', () => { if (open) expanded.delete(node.path); else expanded.add(node.path); paintTree(); }, 'tree-toggle');
-          toggle.setAttribute('aria-expanded', String(open)); toggle.setAttribute('aria-label', `${node.name} 하위 폴더`);
+          const toggle = setIconButton(button('', () => {
+            if (open) expanded.delete(node.path); else expanded.add(node.path);
+            paintTree();
+          }, 'tree-toggle'), open ? 'chevron' : 'forward', `${node.name} 하위 폴더 ${open ? '접기' : '펼치기'}`);
+          toggle.setAttribute('aria-expanded', String(open));
           toggle.dataset.path = node.path;
           if (focus?.dataset.path === node.path && focus.className === toggle.className) restore = toggle;
           row.append(toggle);
@@ -259,9 +264,11 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       targets.set(entry, {file: thumbFile, host: media}); observer.observe(entry);
     }
     const info = el('span', 'tile-lines'), meta = el('span', 'tile-meta');
-    const modified = el('time', '', formatRelativeTime(file.mtime, now)), date = new Date(file.mtime * 1000);
-    modified.dateTime = date.toISOString(); modified.title = fullTime.format(date);
-    meta.append(el('small', '', folder ? `${file.file_count}개` : bytes(file.size)), modified);
+    meta.append(el('small', '', folder ? `${file.file_count}개` : bytes(file.size)));
+    if (folder || grid.dataset.view === 'list' || current.recent) {
+      const modified = el('time', '', formatRelativeTime(file.mtime, now)), date = new Date(file.mtime * 1000);
+      modified.dateTime = date.toISOString(); modified.title = fullTime.format(date); meta.append(modified);
+    }
     info.append(el('strong', '', file.name), meta);
     if (folder && file.review_status !== 'unreviewed') {
       const review = el('small', 'tile-review', statuses[file.review_status]);
@@ -270,8 +277,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     }
     open.append(media, info); entry.append(open);
     if (folder) {
-      const enter = button('↗', () => openFolder(file.path), 'tile-enter');
-      enter.title = `${file.name} 폴더 들어가기`; enter.setAttribute('aria-label', enter.title);
+      const enter = setIconButton(button('', () => openFolder(file.path), 'tile-enter'), 'folderOpen', `${file.name} 폴더 들어가기`);
       entry.append(enter);
     } else {
       const check = el('input', 'batch-checkbox'); check.type = 'checkbox'; check.setAttribute('aria-label', `${file.name} 일괄 선택`);
@@ -282,7 +288,8 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         parent.setAttribute('aria-label', parent.title); entry.append(parent);
       }
     }
-    watch(open, folder ? {folder: file} : {id: file.asset_id, file});
+    const menu = setIconButton(button('', null, 'tile-menu'), 'more', `${file.name} 동작`);
+    entry.append(menu); watch(open, folder ? {folder: file} : {id: file.asset_id, file}, menu);
     return entry;
   }
   function paint() {

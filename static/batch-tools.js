@@ -1,4 +1,5 @@
 import {downloadBlob} from './download.js';
+import {setIconButton} from './actions-menu.js';
 
 const $ = id => document.getElementById(id);
 const number = new Intl.NumberFormat('ko-KR');
@@ -41,10 +42,10 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
     $('collection-list').replaceChildren(all, ...rows);
     $('filter-presets').replaceChildren(...presets.map(row => {
       const item = el('div', 'preset-row');
-      const remove = button('×', () => {
+      const remove = setIconButton(button('', () => {
         if (window.confirm(`저장 필터 “${row.name}”을(를) 삭제할까요?`)) change('saved-filters', {op: 'delete', id: row.id});
-      }, 'quiet');
-      remove.setAttribute('aria-label', `${row.name} 저장 필터 삭제`); remove.disabled = !ready || writing;
+      }, 'quiet'), 'trash', `${row.name} 저장 필터 삭제`);
+      remove.disabled = !ready || writing;
       item.append(button(row.name, () => useFilter(row.filter), 'quiet'), remove);
       return item;
     }));
@@ -171,7 +172,7 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
       for (const file of report.files) list.append(el('li', '', `${file.path} · ${bytes(file.size)}`));
       const summary = el('p', '', `${report.files.length}개 파일 · ${bytes(report.total_bytes)} (한도 ${bytes(report.limit_bytes)})`);
       const progress = el('p'); progress.role = 'status';
-      const download = button('ZIP 다운로드', async () => {
+      const download = setIconButton(button('', async () => {
         download.disabled = true; progress.textContent = 'ZIP을 만드는 중입니다. 닫으면 다운로드 요청을 취소합니다.';
         try {
           const response = await fetch('/api/export-zip', post({...range.data, preview: report.preview}));
@@ -181,7 +182,7 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
         } catch (error) {
           if (current(request)) { progress.textContent = `${error.message} 목록이 바뀌었다면 닫고 다시 여세요.`; download.disabled = false; }
         }
-      }, 'primary');
+      }, 'primary'), 'download', 'ZIP 다운로드');
       download.disabled = !report.files.length || report.over_limit;
       if (report.over_limit) progress.textContent = '용량 제한을 넘었습니다. 선택 범위를 줄이세요.';
       content.replaceChildren(summary, download, progress, problems(report), list);
@@ -198,7 +199,7 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
         for (const file of group.files) {
           const row = el('div', 'duplicate-row'), actions = el('div', 'actions');
           for (const id of file.asset_ids) actions.append(button(`애셋으로 이동: ${id}`, () => { dialog.close(); jump(id, file.path); }));
-          actions.append(button('탐색기에서 폴더 열기', () => showFolder(file.path.slice(0, file.path.lastIndexOf('/')))));
+          actions.append(setIconButton(button('', () => showFolder(file.path.slice(0, file.path.lastIndexOf('/')))), 'folderOpen', '탐색기에서 폴더 열기'));
           row.append(el('code', '', file.path), actions); box.append(row);
         }
         return box;

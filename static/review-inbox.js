@@ -1,4 +1,5 @@
 import {attachmentChip, caretOf, clipboardImages, dropImageRef, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
+import {hubIcon, setIconButton} from './actions-menu.js';
 
 const $ = id => document.getElementById(id);
 const reviewChoices = [['approved', '승인'], ['changes', '수정요청'], ['hold', '보류']];
@@ -136,19 +137,28 @@ export function makeInboxPanel({
 
     const head = el('div', 'handoff-card-head inbox-card-head');
     const ident = el('div', 'inbox-ident');
+    const locate = async () => {
+      closeDialog();
+      await jumpToAsset(row.asset_id, row.preview_file);
+    };
+    const thumb = button('', locate, 'inbox-thumb');
+    thumb.title = `${row.name} 썸네일에서 애셋 열기`;
+    thumb.setAttribute('aria-label', thumb.title);
+    const picture = el(row.thumbnail ? 'img' : 'span', 'inbox-thumb-picture');
     if (row.thumbnail) {
-      const thumb = el('img', 'inbox-thumb');
-      thumb.src = fileURL(row.thumbnail);
-      thumb.loading = 'lazy';
-      thumb.alt = row.name;
-      ident.append(thumb);
+      picture.src = fileURL(row.thumbnail);
+      picture.loading = 'lazy';
+      picture.alt = '';
     }
-    const meta = el('div', 'inbox-meta');
+    thumb.append(picture, hubIcon('search'));
+    const meta = button('', locate, 'inbox-meta');
+    meta.title = `${row.name} 애셋 열기 · ${row.path}`;
+    meta.setAttribute('aria-label', meta.title);
     const name = el('strong', '', row.name);
     name.title = row.asset_id;
     const sub = el('span', 'inbox-path', row.path);
     meta.append(name, sub);
-    ident.append(meta);
+    ident.append(thumb, meta);
 
     const right = el('div', 'inbox-head-right');
     const state = el('span', 'handoff-status');
@@ -157,9 +167,7 @@ export function makeInboxPanel({
       ? `${statusLabels[row.status] ?? row.status} · 검토 완료`
       : '미확인';
     state.append(statusDot, document.createTextNode(stateLabel));
-    const dismissBtn = button('×', () => dismissItem(row), 'quiet square inbox-dismiss');
-    dismissBtn.title = '검토 대기함에서 제외';
-    dismissBtn.setAttribute('aria-label', `${row.name} 제외`);
+    const dismissBtn = setIconButton(button('', () => dismissItem(row), 'quiet inbox-dismiss'), 'close', `${row.name} 검토 대기함에서 제외`);
     right.append(state, dismissBtn);
     head.append(ident, right);
     card.append(head);
@@ -167,13 +175,6 @@ export function makeInboxPanel({
     if (row.request_summary) {
       card.append(el('p', 'inbox-request-note', `AI 요청: ${row.request_summary}`));
     }
-
-    const navActions = el('div', 'actions inbox-nav-actions');
-    navActions.append(button('찾아가기', async () => {
-      closeDialog();
-      await jumpToAsset(row.asset_id, row.preview_file);
-    }, 'quiet'));
-    card.append(navActions);
 
     const draft = draftFor(row);
     const editor = el('div', 'inbox-editor');
@@ -298,18 +299,17 @@ export function makeInboxPanel({
     const saveBtn = button('리뷰 저장', () => saveInline(row, draft, false), 'primary');
     const saveSendBtn = button('저장 후 바로 전송', () => saveInline(row, draft, true), 'quiet');
     saveSendBtn.dataset.send = '';
-    const attachBtn = button('+ 사진 첨부', () => { savedCaret = caretOf(note); filePicker.click(); }, 'quiet');
-    attachBtn.title = '사진을 첨부하고 메모 커서 위치에 #1 #2처럼 끼워넣기';
+    const attachBtn = setIconButton(button('', () => { savedCaret = caretOf(note); filePicker.click(); }, 'quiet'),
+      'clip', '사진 첨부', '사진 첨부 · 메모 커서 위치에 #1 #2처럼 끼워넣기');
     attachBtn.onmousedown = event => event.preventDefault();
     saveRow.append(saveBtn, saveSendBtn, attachBtn, filePicker);
     if (row.preview_file && ['image', 'model', 'blend'].includes(row.preview_kind)) {
       // Leaves for the image or 3D view; saving the sketch there returns to this card with its #N in the note.
-      const sketchBtn = button('✎ 스케치', async () => {
+      const sketchBtn = setIconButton(button('', async () => {
         draft.carry = true; draft.caret = caretOf(note);
         closeDialog();
         await openEditor(row);
-      }, 'quiet');
-      sketchBtn.title = '에셋 위에 그려서 저장하면 이 카드로 돌아와 메모에 #번호가 들어갑니다';
+      }, 'quiet'), 'pencil', '스케치', '스케치 · 저장하면 이 카드의 메모에 첨부됩니다');
       sketchBtn.onmousedown = event => event.preventDefault();
       saveRow.append(sketchBtn);
     }

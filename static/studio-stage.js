@@ -1,14 +1,16 @@
 import {showVideo} from './review-media.js';
 import {showText} from './media-text.js';
 import {imageInspection} from './image-inspect.js';
+import {hubIcon, setIconButton} from './actions-menu.js';
 
 const $ = id => document.getElementById(id);
 
-export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach, pinImage, action, jump, modelContext, onGeometry, onImage}) {
+export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach, compare, candidates, action, jump, modelContext, onGeometry, onImage}) {
   const surface = $('stage-surface'), tools = $('stage-tools'), overlay = $('stage-overlay'), warning = $('stage-warning');
   const frame = $('stage-frame'), modal = $('model-dialog'), home = $('stage-home');
   const audioAnchor = document.createComment('comparison-deck'); audio.element.before(audioAnchor);
   let current, ticket = 0, viewer, pendingViewer, video, cleanup, request, toggle, resetImage;
+  const comparison = compare(() => current?.kind === 'image' ? current : null, candidates);
   function describe(message) { surface.replaceChildren(el('p', 'preview-message', message)); }
   function warn(message) { warning.textContent = message; warning.hidden = !message; }
   function closeModal(focus = false) {
@@ -36,33 +38,30 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   function grow() {
     if (!current) return;
     if (current.kind === 'image') openImage(current);
-    else expand(overlay.querySelector('[data-expand-model], [data-action=large]'));
+    else expand(overlay.querySelector('[data-action=large]'));
   }
   function common(file, withExpand = true) {
-    const actions = el('div', 'overlay-buttons'); overlay.append(actions);
     if (withExpand) {
-      const enlarge = button('⛶'); enlarge.title = '크게 보기 (F)'; enlarge.setAttribute('aria-label', '크게 보기');
-      bind(enlarge, 'large', {expand: grow}); actions.append(enlarge);
+      const actions = el('div', 'overlay-buttons');
+      const enlarge = setIconButton(button(''), 'expand', '크게 보기', '크게 보기 (F)');
+      bind(enlarge, 'large', {expand: grow}); actions.append(enlarge); overlay.append(actions);
     }
-    if (file.ext) tools.append(el('span', 'format-pill', file.ext.toUpperCase()));
-    return actions;
+    if (file.ext && file.kind !== 'image') tools.append(el('span', 'format-pill', file.ext.toUpperCase()));
   }
   function image(file) {
     common(file);
-    const sketch = button('✎ 스케치', () => openImage(file, true), 'primary');
+    const sketch = setIconButton(button('', () => openImage(file, true), 'primary'), 'pencil', '스케치');
     const channel = el('select'); channel.setAttribute('aria-label', '이미지 채널');
     channel.append(...['RGB', 'R', 'G', 'B', 'A', 'Flip G'].map(value => new Option(value)));
-    const compare = el('select'); compare.setAttribute('aria-label', '비교 핀');
-    compare.append(new Option('비교 핀', ''), new Option('A 이미지 지정', '0'), new Option('B 이미지 지정', '1'));
-    compare.onchange = () => { if (compare.value) pinImage(Number(compare.value), file); compare.value = ''; };
-    const fit = button('맞춤', () => resetImage?.());
-    tools.prepend(sketch, channel, fit, compare);
+    const fit = setIconButton(button('', () => resetImage?.()), 'fit', '화면에 맞춤');
+    comparison.sync();
+    tools.append(sketch, channel, fit, comparison.element);
     surface.classList.add('image-surface'); surface.tabIndex = 0;
     const sheet = el('div', 'inspect-sheet'), img = el('img'); img.alt = file.name; img.draggable = false;
-    const info = el('small', 'image-stage-info'), pixel = el('small', 'image-stage-info');
-    tools.insertBefore(info, tools.lastChild); overlay.append(pixel);
+    const zoomReadout = el('small', 'image-stage-info'), feedback = el('small', 'image-stage-info'), pixel = el('small', 'image-stage-info');
+    tools.append(zoomReadout, feedback); overlay.append(pixel);
     sheet.append(img); surface.replaceChildren(sheet);
-    const inspect = imageInspection(sheet, img, info, pixel);
+    const inspect = imageInspection(sheet, img, {feedback, pixel});
     const state = {channel: 'RGBA', solid: false, tiles: false, brightness: 100, contrast: 100};
     let zoom = 1, x = 0, y = 0, scale = 1, pan;
     function layout() {
@@ -72,6 +71,8 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       Object.assign(sheet.style, {width: `${img.naturalWidth}px`, height: `${img.naturalHeight}px`,
         transform: `translate(calc(-50% + ${x}px),calc(-50% + ${y}px)) scale(${scale})`});
       inspect.zoom(scale, false);
+      fit.setAttribute('aria-pressed', String(zoom === 1 && x === 0 && y === 0));
+      zoomReadout.textContent = `${Number((scale * 100).toPrecision(3))}%`;
     }
     resetImage = () => { zoom = 1; x = y = 0; layout(); };
     const resize = new ResizeObserver(layout); resize.observe(surface);
@@ -113,10 +114,16 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
         } catch (error) { if (valid()) notify(error.message, true); }
         finally { sketch.disabled = false; }
       };
-      const sketch = button('✎ 이 각도 스케치', captureSketch, 'primary');
+      const sketch = setIconButton(button('', captureSketch, 'primary'), 'pencil', '이 각도 스케치');
       tools.prepend(sketch);
     }
-    if (blend) tools.prepend(button('Blender에서 열기', () => action('blender', blend.path), 'primary'));
+    if (blend) tools.prepend(blenderButton(blend));
+  }
+  function blenderButton(file) {
+    const control = button('', () => action('blender', file.path), 'primary icon-label');
+    control.append(hubIcon('external'), 'Blender');
+    control.title = 'Blender에서 열기';
+    return control;
   }
   async function show(file, folder, local, detail) {
     stop(file?.kind === 'audio'); current = file;
@@ -136,7 +143,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       common(file); surface.classList.add('preview-content'); cleanup = showText(surface, file, {api, fileURL, copy}); return;
     }
     if (file.kind === 'blend') {
-      tools.replaceChildren(button('Blender에서 열기', () => action('blender', file.path), 'primary'));
+      tools.replaceChildren(blenderButton(file));
       const siblings = local?.path === file.folder ? local : await modelContext(file, local);
       if (!valid()) return;
       const sibling = siblings.files.find(item => item.path.slice(0, item.path.lastIndexOf('/')) === file.folder && /\.(fbx|glb)$/i.test(item.name));
@@ -163,7 +170,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
         delete surface.dataset.viewer; delete tools.dataset.viewer; delete overlay.dataset.viewer;
         common(file);
         if (sibling) tools.prepend(button(sibling.name, () => jump(file.asset_id, sibling.path)));
-        tools.prepend(button('Blender에서 열기', () => action('blender', file.path), 'primary'));
+        tools.prepend(blenderButton(file));
       }
       const {signal} = request = new AbortController();
       try {
@@ -203,16 +210,17 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     common(file, false);
     describe('이 파일은 브라우저 미리보기를 지원하지 않습니다.');
     if (file.media_url) {
-      const download = el('a', 'button quiet', '다운로드'); download.href = fileURL(file.path) + '?download=1'; tools.prepend(download);
+      const download = setIconButton(el('a', 'button quiet'), 'download', '다운로드');
+      download.href = fileURL(file.path) + '?download=1'; tools.prepend(download);
     }
   }
   window.addEventListener('pagehide', event => {
     if (!event.persisted) { stop(); pendingViewer?.then(engine => engine.dispose(), () => {}); }
   });
-  return {show, grow, modal, closeModal, stop, video: () => video, viewer: () => viewer, resetImage: () => resetImage?.(),
+  return {show, grow, closeModal, stop, video: () => video, viewer: () => viewer, resetImage: () => resetImage?.(),
     sketch(path) {
       if (current?.path !== path || !captureSketch) return false;
       captureSketch(); return true;
     },
-    modelActive: () => Boolean(overlay.querySelector('[data-expand-model]'))};
+    modelActive: () => Boolean(overlay.querySelector('.axis-gizmo'))};
 }

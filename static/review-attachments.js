@@ -1,3 +1,5 @@
+import {setIconButton} from './actions-menu.js';
+
 export const attachmentKinds = {reference: '레퍼런스', photo: '사진', image_markup: '그림 마크업', '3d_sketch': '3D 스케치'};
 const types = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'};
 const maxSize = 40 * 1024 ** 2;
@@ -55,13 +57,12 @@ export function attachmentChip({el, button, fileURL, item, ref, view, insert, re
   const thumb = button('', view, 'attachment-thumb'); thumb.append(image);
   const tag = button(ref, insert, 'attachment-ref');
   tag.title = `메모 커서 위치에 ${ref} 끼워넣기`; tag.setAttribute('aria-label', `메모에 ${ref} 끼워넣기`);
-  const drop = button('×', remove, 'attachment-remove');
-  drop.title = `${ref} 첨부 삭제`; drop.setAttribute('aria-label', drop.title);
+  const drop = setIconButton(button('', remove, 'attachment-remove'), 'trash', `${ref} 첨부 삭제`);
   // Keep the caret in the note while clicking the chip controls.
   tag.onmousedown = drop.onmousedown = event => event.preventDefault();
   function name(kind, memo) {
     thumb.title = `${ref} ${attachmentKinds[kind] ?? '첨부'}${memo ? ` · ${memo}` : ''}`;
-    thumb.setAttribute('aria-label', `${thumb.title} 크게 보기`);
+    thumb.setAttribute('aria-label', `${thumb.title} 첨부 이미지 열기`);
   }
   name(item.kind, item.note);
   chip.append(thumb, tag, drop);
@@ -201,16 +202,17 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
         if (event.key === 'Enter' && !event.isComposing && !event.ctrlKey) { event.preventDefault(); update.click(); }
       };
       lead.append(tag, badge); top.append(lead, type); edit.append(memo, update);
-      actions.append(button('다시 스케치', () => studio.open(files, file, data.id, true), 'quiet'),
-        button('파일 위치', () => action('explorer', item.path), 'quiet'), button('삭제', () => discard(true), 'quiet studio-danger'));
+      actions.append(setIconButton(button('', () => studio.open(files, file, data.id, true), 'quiet'), 'pencil', '다시 스케치'),
+        setIconButton(button('', () => action('explorer', item.path), 'quiet'), 'folderOpen', '파일 위치'),
+        setIconButton(button('', () => discard(true), 'quiet studio-danger'), 'trash', '첨부 삭제'));
       body.append(top, edit); row.append(body, actions); manage.append(row);
     }
     list.append(manage);
   }
   function zone(id, openSketch) {
     const node = el('details', 'attachment-drop');
-    const toggle = el('summary', '', '+ 첨부');
-    toggle.title = '이미지를 끌어오거나 메모에 붙여넣으면(Ctrl+V) 메모 위에 미리보기가 뜨고 #1 #2가 글에 들어갑니다.';
+    const toggle = setIconButton(el('summary'), 'clip', '이미지 첨부',
+      '이미지 첨부 · 끌어오거나 메모에 Ctrl+V로 붙여넣을 수 있습니다.');
     const choices = el('div', 'actions');
     choices.append(button('스케치', () => {
       node.open = false;

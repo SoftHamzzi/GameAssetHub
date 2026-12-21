@@ -7,9 +7,31 @@ const clients = {
   codex: ['Codex', '~/.codex/config.toml'], cursor: ['Cursor', '.cursor/mcp.json'],
 };
 const pendingStatuses = new Set(['changes', 'hold']);
+const targetPreference = 'asset-hub-ai-target';
+
+function targetIdentity(target) {
+  const windowsPath = /^(?:[a-z]:|\\\\)/i.test(target.cwd);
+  const cwd = windowsPath ? target.cwd.replaceAll('\\', '/').toLowerCase() : target.cwd;
+  const executable = target.program.split(/[\\/]/).at(-1);
+  const program = windowsPath ? executable.toLowerCase().replace(/\.exe$/, '') : executable;
+  return JSON.stringify([target.provider, cwd, target.session, target.tab, program]);
+}
+
+function rememberedTarget(choices, remembered) {
+  if (!remembered) return;
+  let match;
+  let ambiguous = false;
+  for (const target of choices) {
+    if (!target.can_send || targetIdentity(target) !== remembered.identity) continue;
+    if (target.id === remembered.id) return target;
+    if (match) ambiguous = true;
+    match = target;
+  }
+  return ambiguous ? undefined : match;
+}
 
 export function makeAIDelivery({
-  api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
+  api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
   beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved,
   uploadAttachment, removeAttachment, openAttachments, dropZone,
 }) {
@@ -18,12 +40,18 @@ export function makeAIDelivery({
   const cards = $('pending-cards'), preview = $('pending-preview'), refresh = $('ai-refresh');
   const tabs = $('mcp-tabs'), panel = $('mcp-panel'), mcpCopy = $('mcp-copy'), snippet = $('mcp-snippet');
   const modeTabs = $('ai-mode-tabs'), inboxPanelEl = $('ai-panel-inbox'), deliveryPanelEl = $('ai-panel-delivery');
+  const settings = $('settings-menu'), settingsJson = $('settings-json'), jsonText = $('settings-json-text');
+  const jsonCopy = $('settings-json-copy'), markdownText = $('settings-markdown'), settingsFeedback = $('settings-feedback');
 
-  let mode = 'delivery', scope = 'pending', count = 0, inboxCount = 0, inboxWaiting = 0, inboxReviewed = 0, badgeCount = 0;
+  let mode = null, scope = 'pending', count = 0, inboxCount = 0, inboxWaiting = 0, inboxReviewed = 0, badgeCount = 0;
+  let settingsRequest = 0;
   let revision = 0, queueRequest = 0, targetRequest = 0;
-  let rows = [], selected = '', copied = null, working = false, configs = {}, client = 'omp';
+  let rows = [], copied = null, working = false, configs = {}, client = 'omp';
+  let choices = [], remembered = null;
+  try { remembered = JSON.parse(preference(targetPreference) ?? 'null'); }
+  catch { /* Ignore an invalid saved preference. */ }
 
-  function activeQueue() { return dialog.open && !$('pending-queue').hidden; }
+  function activeQueue() { return dialog.open; }
 
   function feedback(message, error = false) {
     if (activeQueue()) {
@@ -114,7 +142,6 @@ export function makeAIDelivery({
     }
     inboxPanelEl.hidden = mode !== 'inbox';
     deliveryPanelEl.hidden = mode !== 'delivery';
-    $('pending-raw').hidden = mode !== 'delivery';
     clearCopy();
     inbox.clearCopy();
     $('pending-feedback').textContent = '';
@@ -149,27 +176,54 @@ export function makeAIDelivery({
     const next = {ArrowLeft: keys.at(index - 1), ArrowRight: keys[(index + 1) % keys.length], Home: keys[0], End: keys.at(-1)}[event.key];
     if (next) { event.preventDefault(); showClient(next); $(`mcp-tab-${next}`).focus(); }
   };
-  mcpCopy.onclick = async () => {
-    if (await copy(snippet.value, 'MCP 설정을 복사했습니다.')) feedback('MCP 설정을 복사했습니다.');
-    else { snippet.focus(); snippet.select(); }
+  function settingsStatus(message) {
+    settingsFeedback.textContent = message;
+    settingsFeedback.hidden = !message;
+  }
+
+  async function copySetting(field, message) {
+    const copied = await copy(field.value, message);
+    settingsStatus(copied ? message : '선택된 내용을 직접 복사하세요.');
+    if (!copied) { field.focus(); field.select(); }
+  }
+  mcpCopy.onclick = () => copySetting(snippet, 'MCP 설정을 복사했습니다.');
+  jsonCopy.onclick = () => copySetting(jsonText, '리뷰 JSON을 복사했어요.');
+
+  settings.onbeforetoggle = event => {
+    const request = ++settingsRequest;
+    if (event.newState !== 'open') return;
+    const current = () => request === settingsRequest;
+    $('mcp-setup').open = settingsJson.open = false;
+    $('settings-markdown-label').hidden = true;
+    markdownText.value = jsonText.value = ''; jsonCopy.disabled = true;
+    configs = {}; showClient(client);
+    settingsStatus('');
+
+    api('/api/ai/mcp-config').then(data => {
+      if (current()) { configs = data; showClient(client); }
+    }).catch(error => { if (current()) settingsStatus(error.message); });
+    api(`/api/reviews?${new URLSearchParams({status: scope})}`).then(data => {
+      if (!current() || jsonText.value) return;
+      jsonText.value = JSON.stringify(data.reviews, null, 2);
+      jsonCopy.disabled = false;
+    }).catch(error => { if (current()) settingsStatus(error.message); });
   };
 
   function renderTargets(data) {
-    const choices = data.targets.filter(target => target.can_send);
-    if (!choices.some(target => target.id === selected)) selected = '';
-    const targetId = selected || data.recommended_id || '';
+    choices = data.targets.filter(target => target.can_send);
+    const recommended = choices.find(target => target.id === data.recommended_id);
     select.replaceChildren(new Option('전달할 AI 선택', ''), ...choices.map(target => {
       const context = [target.session, target.tab].filter(Boolean).join(' / ');
-      const option = new Option(`${target.label}${context ? ` · ${context}` : ''}${target.recommended ? ' (추천)' : ''}`, target.id);
+      const option = new Option(`${target.label}${context ? ` · ${context}` : ''}${target === recommended ? ' (추천)' : ''}`, target.id);
       option.title = target.cwd; return option;
     }));
-    select.value = targetId;
+    select.value = (rememberedTarget(choices, remembered) ?? recommended)?.id ?? '';
     select.hidden = !choices.length;
     const message = $('ai-connection-message');
     message.hidden = Boolean(choices.length);
     message.textContent = choices.length ? '' : '연결된 AI 세션이 없어요. Tern에서 AI를 열거나 프롬프트를 복사하세요.';
     $('ai-connection-dot').dataset.status = select.value ? 'approved' : 'unreviewed';
-    configs = data.mcp_configs; showClient(client); controls();
+    controls();
   }
 
   async function loadTargets() {
@@ -231,7 +285,6 @@ export function makeAIDelivery({
       rows = data.reviews;
       cards.replaceChildren(...rows.map(reviewCard));
       $('pending-empty').hidden = Boolean(rows.length);
-      $('pending-text').value = JSON.stringify(rows, null, 2);
       controls();
     } catch (error) { if (request === queueRequest && activeQueue()) feedback(error.message, true); }
   }
@@ -239,9 +292,9 @@ export function makeAIDelivery({
   function clearCopy() { copied = null; preview.hidden = true; }
 
   function open(preferredMode = null) {
-    const initialMode = preferredMode || (inboxCount > 0 ? 'inbox' : 'delivery');
+    const initialMode = preferredMode || mode || (inboxCount > 0 ? 'inbox' : 'delivery');
     if (dialog.open) {
-      if (!$('pending-queue').hidden) setMode(initialMode, true);
+      setMode(initialMode, true);
       return;
     }
     scope = 'pending'; rows = []; cards.replaceChildren();
@@ -249,9 +302,7 @@ export function makeAIDelivery({
     $('pending-empty').hidden = true;
     select.replaceChildren(); select.hidden = true; $('ai-connection-dot').dataset.status = 'unreviewed';
     for (const filter of filters.children) pressed(filter, filter.dataset.status === scope);
-    $('pending-title').textContent = 'AI 검토 · 전달';
-    $('pending-queue').hidden = false; $('pending-feedback').textContent = '';
-    $('pending-raw').open = false; $('pending-text').value = '';
+    $('pending-feedback').textContent = '';
     inbox.reset('all');
     clearCopy();
     dialog.showModal();
@@ -261,15 +312,14 @@ export function makeAIDelivery({
     else loadQueue();
   }
 
-  function showPreview(title, {markdown, machine}) {
-    if (dialog.open) return;
-    $('pending-title').textContent = title;
-    $('pending-queue').hidden = true;
-    $('pending-raw').hidden = !machine; $('pending-raw').open = Boolean(machine);
-    $('pending-text').value = machine ?? '';
-    preview.value = markdown ?? ''; preview.hidden = !markdown;
-    dialog.showModal();
-    const field = markdown ? preview : $('pending-text'); field.focus(); field.select();
+  function showPreview({markdown, machine}) {
+    settings.showPopover();
+    settingsJson.open = true;
+    jsonText.value = machine; jsonCopy.disabled = false;
+    markdownText.value = markdown ?? '';
+    $('settings-markdown-label').hidden = !markdown;
+    const field = markdown ? markdownText : jsonText;
+    field.focus(); field.select();
   }
 
   async function runSend(options, direct = false) {
@@ -278,7 +328,9 @@ export function makeAIDelivery({
     let openFallback = false, failure;
     try {
       await beforeSend();
-      const targetId = direct ? selected : select.value;
+      const targetId = direct
+        ? remembered && rememberedTarget((await api('/api/ai/status')).targets, remembered)?.id
+        : select.value;
       const result = await api('/api/ai/send', jsonPost({...options, ...(targetId ? {target_id: targetId} : {})}));
       setCounts(result);
       if (result.sent_count) {
@@ -331,10 +383,22 @@ export function makeAIDelivery({
     if (!choice || choice.dataset.mode === mode || working) return;
     setMode(choice.dataset.mode, true);
   };
+  modeTabs.onkeydown = event => {
+    if (working || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 'inbox' : event.key === 'End' ? 'delivery'
+      : mode === 'inbox' ? 'delivery' : 'inbox';
+    if (next !== mode) setMode(next, true);
+    $(`ai-tab-${next}`).focus();
+  };
   refresh.onclick = loadTargets;
   select.onchange = () => {
-    selected = select.value;
-    $('ai-connection-dot').dataset.status = selected ? 'approved' : 'unreviewed';
+    const target = choices.find(item => item.id === select.value);
+    if (target) {
+      remembered = {id: target.id, identity: targetIdentity(target)};
+      preference(targetPreference, JSON.stringify(remembered));
+    }
+    $('ai-connection-dot').dataset.status = target ? 'approved' : 'unreviewed';
     controls();
   };
   filters.onclick = event => {
@@ -358,7 +422,6 @@ export function makeAIDelivery({
     finally { working = false; controls(); }
   };
   mark.onclick = () => markSent(copied);
-  $('pending-copy').onclick = () => copy($('pending-text').value, '리뷰 JSON을 복사했어요.');
   controls();
   return {setCounts, open, revision: () => revision, showPreview,
     // A sketch started from an inbox card was saved: reopen that card with the new #N in its note.

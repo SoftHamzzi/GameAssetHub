@@ -1,12 +1,15 @@
 import {bytes} from './studio-browser.js';
+import {hubIcon, setIconButton} from './actions-menu.js';
 const $ = id => document.getElementById(id);
 const time = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
 const number = new Intl.NumberFormat('ko-KR', {maximumFractionDigits: 3});
 const colors = {0: 'Grayscale', 2: 'RGB', 3: 'Indexed', 4: 'Grayscale + Alpha', 6: 'RGBA'};
 const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|export[_. -]?report).*\.json$/i;
 
+function gcd(a, b) { while (b) [a, b] = [b, a % b]; return a; }
+
 export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
-  stageNames, mutate, action, grow, star, getAsset}) {
+  stageNames, mutate, action, fileURL, star, getAsset}) {
   const info = $('inspector-info'), review = $('inspector-review'), footer = $('inspector-footer');
   const sync = $('sync-status'), reviewDot = $('review-dot');
   let file, folder, local, detail, geometry, imageSize, request, textRequest, imageRequest;
@@ -22,7 +25,16 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
   function putImage(header = null) {
     if (!imageArea) return;
     const fields = el('dl', 'meta-grid');
-    if (header || imageSize) field(fields, 'DIMENSIONS', (header ? [header.width, header.height] : imageSize).join(' × ') + ' px');
+    const dimensions = imageSize ?? (header && [header.width, header.height]);
+    if (dimensions) {
+      const [width, height] = dimensions, ratio = gcd(width, height);
+      field(fields, 'DIMENSIONS', `${width} × ${height} px`);
+      if (ratio) field(fields, 'ASPECT RATIO', `${width / ratio}:${height / ratio}`);
+    }
+    if (header?.format) field(fields, 'SOURCE FORMAT', header.format);
+    if (header && imageSize && (header.width !== imageSize[0] || header.height !== imageSize[1])) {
+      field(fields, 'SOURCE DIMENSIONS', `${header.width} × ${header.height} px`);
+    }
     if (header?.bit_depth) field(fields, 'BIT DEPTH', `${header.bit_depth} bit`);
     if (header?.color_type !== undefined) field(fields, 'COLOR TYPE', colors[header.color_type] ?? String(header.color_type));
     else if (header?.components) field(fields, 'COMPONENTS', header.components);
@@ -92,7 +104,8 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     if (!candidate) return;
     const {signal} = textRequest = new AbortController();
     let raw = '';
-    const copyText = button('복사', () => copy(raw, '텍스트를 복사했습니다.'), 'quiet'); copyText.disabled = true;
+    const copyText = setIconButton(button('', () => copy(raw, '텍스트를 복사했습니다.'), 'quiet'), 'copy', '텍스트 복사');
+    copyText.disabled = true;
     const block = section('TEXT / LICENSE', copyText); block.dataset.textPath = candidate.path;
     const card = el('div', 'license-box'), body = el('pre', '', '읽는 중…'); body.tabIndex = 0;
     card.append(el('div', 'license-title mono', candidate.name), body); block.append(card);
@@ -110,20 +123,23 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     if (!owner) { tagArea.append(el('p', 'section-info', '연결된 애셋 없음')); return; }
     const pills = el('div', 'pills');
     for (const tag of owner.tags) {
-      const remove = button(`${tag} ×`, () => mutate([owner.id], {remove_tag: tag}), 'tag-chip');
-      remove.setAttribute('aria-label', `${tag} 태그 삭제`); pills.append(remove);
+      const remove = button(tag, () => mutate([owner.id], {remove_tag: tag}), 'tag-chip icon-label');
+      remove.title = `${tag} 태그 삭제`; remove.setAttribute('aria-label', remove.title); remove.append(hubIcon('close')); pills.append(remove);
     }
     if (!owner.tags.length) pills.append(el('p', 'section-info', '태그 없음'));
     const form = el('form', 'tag-line'), input = el('input', 'tag-input'); input.maxLength = 32; input.placeholder = '태그 추가…'; input.setAttribute('aria-label', '태그 추가');
-    const add = el('button', '', '추가'); add.type = 'submit';
+    const add = setIconButton(el('button'), 'add', '태그 추가'); add.type = 'submit';
     form.onsubmit = event => { event.preventDefault(); const tag = input.value.trim(); if (tag) mutate([owner.id], {add_tag: tag}); };
     form.append(input, add); tagArea.append(pills, form);
   }
   function paintFooter() {
     const address = folder?.path ?? file?.folder ?? local?.path;
     const controls = el('div', 'actions');
-    if (address) controls.append(button('폴더 열기', () => action('folder', address)));
-    if (file?.previewable) controls.append(button('크게 보기', grow));
+    if (address) controls.append(setIconButton(button('', () => action('folder', address)), 'folderOpen', '폴더 열기'));
+    if (!folder && file?.media_url) {
+      const download = setIconButton(el('a', 'button quiet'), 'download', '파일 다운로드');
+      download.href = fileURL(file.path) + '?download=1'; controls.append(download);
+    }
     footer.replaceChildren(controls, sync);
   }
   function updateReview(data, error) {
@@ -144,7 +160,7 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     if (address || data?.writable) review.append(reviewExtra('파일 가져오기', uploadSection(data, address)));
     paintTags(); paintFooter(); paintModel(); text();
     const starButton = info.querySelector('[data-star-owner]');
-    if (starButton && owner) { starButton.textContent = owner.starred ? '♥' : '♡'; pressed(starButton, owner.starred); }
+    if (starButton && owner) pressed(starButton, owner.starred);
   }
   function show(selected, selectedFolder, location, pending) {
     request?.abort(); imageRequest?.abort(); textRequest?.abort();
@@ -157,15 +173,17 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
       const owner = selectedOwner();
       const name = el('div', 'meta-name'); name.append(el('strong', '', folder?.name ?? file?.name ?? local?.breadcrumbs.at(-1)?.name));
       if (owner) {
-        const control = button(owner.starred ? '♥' : '♡', () => star(owner.id), 'quiet');
-        control.dataset.starOwner = ''; control.setAttribute('aria-label', '애셋 즐겨찾기'); pressed(control, owner.starred); name.append(control);
+        const control = setIconButton(button('', () => star(owner.id), 'quiet'), 'star', '애셋 즐겨찾기');
+        control.dataset.starOwner = ''; pressed(control, owner.starred); name.append(control);
       }
-      const path = el('div', 'meta-path'); path.append(el('code', '', ref), button('복사', () => copy(ref, '경로를 복사했습니다.'), 'quiet'));
+      const path = el('div', 'meta-path');
+      path.append(el('code', '', ref), setIconButton(button('', () => copy(ref, '경로를 복사했습니다.'), 'quiet'), 'copy', '경로 복사'));
       meta.append(name, path);
       const values = el('dl', 'meta-grid');
       if (folder) { field(values, 'FILES', folder.file_count); field(values, 'SUBFOLDERS', folder.folder_count); }
       else if (file) {
-        field(values, 'SIZE', bytes(file.size)); field(values, 'MODIFIED', time.format(file.mtime * 1000));
+        field(values, 'SIZE', file.kind === 'image' && Number.isFinite(file.size) ? `${number.format(file.size)} bytes` : bytes(file.size));
+        field(values, 'MODIFIED', time.format(file.mtime * 1000));
         field(values, 'TYPE', file.ext.toUpperCase() || file.kind.toUpperCase());
       }
       meta.append(values);

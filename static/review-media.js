@@ -1,10 +1,11 @@
 import {imageInspection, imageTools} from './image-inspect.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
+import {setIconButton} from './actions-menu.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
-export function makeCompare(fileURL, notify) {
+export function makeCompare(fileURL, notify, el, button) {
   const dialog = $('compare'), view = $('compare-view');
   const selects = [$('image-a'), $('image-b')], panes = [$('pane-a'), $('pane-b')];
   const images = panes.map(pane => pane.querySelector('img'));
@@ -12,12 +13,48 @@ export function makeCompare(fileURL, notify) {
     const sheet = document.createElement('div'); sheet.className = 'inspect-sheet';
     image.before(sheet); sheet.append(image); return sheet;
   });
-  const inspectors = images.map((image, i) => imageInspection(sheets[i], image, $(`compare-info-${i}`), $('compare-pixel')));
-  const pins = [null, null], choices = new Map();
+  const inspectors = images.map((image, i) => imageInspection(sheets[i], image, {info: $(`compare-info-${i}`), pixel: $('compare-pixel')}));
+  const choices = new Map(), controls = [];
+  let held = null;
+  function hold(file) {
+    held = file;
+    for (const sync of controls) sync();
+  }
+  function control(current, candidates) {
+    const element = el('div', 'image-compare-control');
+    const action = setIconButton(button('', () => {
+      const file = current();
+      if (!file) return;
+      if (!held) hold(file);
+      else if (held.path !== file.path) open(held, file, candidates());
+    }), 'compare', '비교');
+    const name = el('span', 'image-compare-name');
+    name.setAttribute('aria-live', 'polite');
+    const clear = setIconButton(button('', () => { hold(null); action.focus(); }, 'quiet'), 'close', '비교 기준 이미지 A 해제');
+    element.append(action, name, clear);
+    function sync() {
+      const file = current();
+      action.disabled = !file;
+      action.setAttribute('aria-disabled', String(!file || held?.path === file.path));
+      action.title = !held ? '비교 · 현재 이미지를 기준 A로 지정' :
+        held.path === file?.path ? '비교 · 다른 이미지를 열고 누르세요' : '비교 · 기준 A와 현재 이미지';
+      element.toggleAttribute('data-held', Boolean(held));
+      name.hidden = clear.hidden = !held;
+      name.textContent = held ? `A · ${held.name}` : '';
+      name.title = held?.name ?? '';
+    }
+    controls.push(sync);
+    sync();
+    return {element, sync};
+  }
   let relative = 1, base = 'fit', x = 0, y = 0, pan = null, hovered = -1;
   const scales = [1, 1];
   const state = imageTools($('compare-inspect'), () => { refreshImages(); transform(); });
+  const fitButton = setIconButton($('zoom-reset'), 'fit', '화면에 맞춤');
+  const actualButton = $('zoom-actual');
   function transform() {
+    fitButton.setAttribute('aria-pressed', String(base === 'fit' && relative === 1 && x === 0 && y === 0));
+    actualButton.setAttribute('aria-pressed', String(base === 'actual' && relative === 1));
     for (const [i, image] of images.entries()) {
       if (!image.naturalWidth) continue;
       const factor = state.tiles ? 3 : 1;
@@ -56,12 +93,19 @@ export function makeCompare(fileURL, notify) {
     if (view.dataset.mode === 'overlay') split(index ? 0 : 100);
     view.focus(); return true;
   }
-  $('compare-close').onclick = () => dialog.close();
-  $('zoom-in').onclick = () => zoom(relative * 1.25);
-  $('zoom-out').onclick = () => zoom(relative / 1.25);
-  $('zoom-reset').onclick = () => reset();
-  $('zoom-actual').onclick = () => reset('actual');
+  setIconButton($('compare-close'), 'close', '비교 닫기').onclick = () => dialog.close();
+  setIconButton($('compare-swap'), 'swap', 'A/B 바꾸기').onclick = () => {
+    const [a, b] = selects;
+    [a.value, b.value] = [b.value, a.value];
+    a.onchange(); b.onchange();
+  };
+  setIconButton($('zoom-in'), 'zoomIn', '확대').onclick = () => zoom(relative * 1.25);
+  setIconButton($('zoom-out'), 'zoomOut', '축소').onclick = () => zoom(relative / 1.25);
+  fitButton.onclick = () => reset();
+  actualButton.onclick = () => reset('actual');
   $('overlay-range').oninput = event => split(event.target.value);
+  setIconButton($('compare-mode').querySelector('[data-mode=side]'), 'split', '나란히 비교');
+  setIconButton($('compare-mode').querySelector('[data-mode=overlay]'), 'slider', '슬라이더 비교');
   $('compare-mode').onclick = event => {
     const mode = event.target.closest('[data-mode]')?.dataset.mode;
     if (!mode) return;
@@ -111,32 +155,22 @@ export function makeCompare(fileURL, notify) {
     for (const image of images) image.removeAttribute('src');
     for (const inspect of inspectors) inspect.clear();
     choices.clear();
+    hold(null);
   };
+  function open(a, b, candidates) {
+    choices.clear();
+    for (const file of candidates) if (file.kind === 'image') choices.set(file.path, file);
+    choices.set(a.path, a); choices.set(b.path, b);
+    dialog.showModal(); reset(); split(50); delete view.dataset.deck;
+    const paths = [...choices.keys()];
+    for (const [i, select] of selects.entries()) {
+      select.replaceChildren(...paths.map(path => new Option(path, path)));
+      select.value = (i ? b : a).path; select.onchange();
+    }
+  }
   return {
-    pins, switchTo,
-    pin(index, file, announce = true) {
-      pins[index] = file;
-      if (announce) notify(`${index ? 'B' : 'A'} 이미지 지정: ${file.name}`);
-    },
-    refresh(file) {
-      for (let i = 0; i < pins.length; i++) if (pins[i]?.path === file.path) pins[i] = file;
-    },
-    open(files = [], selected = null) {
-      if (dialog.open) return true;
-      choices.clear();
-      for (const file of [...pins.filter(Boolean), ...files]) choices.set(file.path, file);
-      const first = pins[0] ?? selected ?? choices.values().next().value;
-      let second = pins[1];
-      if (!second || second.path === first?.path) second = [...choices.values()].find(file => file.path !== first?.path);
-      if (!first || !second) { notify('서로 다른 이미지 두 장을 선택하거나 A/B에 각각 지정하세요.'); return false; }
-      dialog.showModal(); reset(); split(50);
-      const paths = [...choices.keys()];
-      for (const [i, select] of selects.entries()) {
-        select.replaceChildren(...paths.map(path => new Option(path, path)));
-        select.value = (i ? second : first).path; select.onchange();
-      }
-      return true;
-    },
+    control, hold, open, switchTo,
+    refresh(file) { if (held?.path === file.path) hold(file); },
   };
 }
 
@@ -144,21 +178,29 @@ function clock(seconds) {
   if (!Number.isFinite(seconds)) return '0:00';
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
+function syncPlayButton(control, paused) {
+  const label = paused ? '재생' : '일시 정지';
+  if (control.getAttribute('aria-label') !== label) setIconButton(control, paused ? 'play' : 'pause', label, `${label} (Space)`);
+}
 function buttonsFor(media, host, notify) {
-  const loop = document.createElement('input'); loop.type = 'checkbox';
+  const loop = setIconButton(document.createElement('button'), 'repeat', '반복 재생'); loop.type = 'button';
   const speed = document.createElement('select'); speed.setAttribute('aria-label', '재생 속도');
   speed.append(...[.5, .75, 1, 1.25, 1.5, 2].map(rate => new Option(`${rate}×`, rate, rate === 1, rate === 1)));
   const volume = document.createElement('input'); volume.type = 'range'; volume.min = 0; volume.max = 1;
   volume.step = .01; volume.value = 1; volume.setAttribute('aria-label', '볼륨');
-  const mute = document.createElement('button'); mute.type = 'button'; mute.textContent = '음소거';
-  const label = document.createElement('label'); label.append(loop, ' 반복');
-  host.append(label, speed, volume, mute);
+  const mute = document.createElement('button'); mute.type = 'button';
+  host.append(loop, speed, volume, mute);
   const muteToggle = () => { media.muted = !media.muted; };
   const sync = () => {
-    volume.value = media.volume; mute.setAttribute('aria-pressed', String(media.muted));
-    speed.value = media.playbackRate; loop.checked = media.loop;
+    const muted = String(media.muted);
+    if (mute.getAttribute('aria-pressed') !== muted) {
+      setIconButton(mute, media.muted ? 'mute' : 'volume', '음소거', '음소거 (M)');
+      mute.setAttribute('aria-pressed', muted);
+    }
+    volume.value = media.volume; speed.value = media.playbackRate;
+    loop.setAttribute('aria-pressed', String(media.loop));
   };
-  loop.onchange = () => { media.loop = loop.checked; };
+  loop.onclick = () => { media.loop = !media.loop; sync(); };
   speed.onchange = () => { media.playbackRate = Number(speed.value); };
   volume.oninput = () => { media.volume = Number(volume.value); };
   mute.onclick = muteToggle; media.onvolumechange = media.onratechange = sync; sync();
@@ -213,7 +255,7 @@ export function makeAudioDeck(fileURL, notify) {
     }
     graphics.fillStyle = '#c8ccff'; graphics.fillRect(Math.min(width - 1, fraction * width), 0, 1, height);
   }
-  function sync() { $('audio-play').textContent = audio.paused ? '▶' : 'Ⅱ'; draw(); }
+  function sync() { syncPlayButton($('audio-play'), audio.paused); draw(); }
   function unavailable(reason) { note.textContent = `파형 없음: ${reason}. 탐색 막대를 사용하세요.`; }
   async function waveform(file, signal) {
     if (file.size > maxBytes || !(audio.duration > 0 && audio.duration <= maxSeconds)) {
@@ -320,8 +362,8 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
   const transport = document.createElement('div'); transport.className = 'actions video-transport';
   const tools = document.createElement('div'); tools.className = 'actions';
   const controls = buttonsFor(video, tools, notify);
-  const play = document.createElement('button'); play.textContent = '재생'; play.disabled = true;
-  const capture = document.createElement('button'); capture.type = 'button'; capture.textContent = '현재 프레임 PNG';
+  const play = document.createElement('button'); syncPlayButton(play, true); play.disabled = true;
+  const capture = setIconButton(document.createElement('button'), 'camera', '현재 프레임 PNG 다운로드'); capture.type = 'button';
   let capturing = false;
   const lifetime = new AbortController();
   function captureState() { capture.disabled = capturing || video.seeking || !video.videoWidth || Boolean(video.error); }
@@ -367,14 +409,14 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
     const duration = video.duration;
     if (Number.isFinite(duration) && duration > 0) seek.value = video.currentTime;
     stamp.textContent = `${clock(video.currentTime)} / ${clock(duration)}`;
-    play.textContent = video.paused ? '재생' : '일시 정지';
+    syncPlayButton(play, video.paused);
   }
   seek.oninput = () => { video.currentTime = Number(seek.value); sync(); };
   const message = document.createElement('small'); message.setAttribute('role', 'status');
   message.textContent = '비디오 정보를 읽고 있습니다…';
   const download = document.createElement('a'); download.href = fileURL(file.path) + '?download=1';
-  download.className = 'button quiet'; download.textContent = '다운로드';
-  const open = document.createElement('button'); open.type = 'button'; open.textContent = '기본 앱으로 열기';
+  download.className = 'button quiet'; setIconButton(download, 'download', '다운로드');
+  const open = setIconButton(document.createElement('button'), 'external', '기본 앱으로 열기');
   bind(open, 'open-file', {file});
   tools.append(capture, download, open);
   panel.append(video, transport, tools, message); surface.replaceChildren(panel);

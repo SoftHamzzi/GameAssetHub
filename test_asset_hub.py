@@ -105,7 +105,8 @@ class FixtureAPI(HTTPFixture):
             (f'{ART}/_AssetHub/ShouldNotAppear.png', b'write-only'),
             (f'{ART}/_Tripo/Inbox/Socky.fbx', b'model'), (f'{ART}/_Tripo/Inbox/Socky.fbm/Texture.png', b'texture'),
             (f'{ART}/Tools/secret.py', b'source code'), ('Outside.png', b'outside'),
-            (f'{CONTENT}/C3/Alpha/SM_Alpha.uasset', b'package'), (f'{CONTENT}/C4/Device/SM_Device.uasset', b'package'),
+            (f'{CONTENT}/AssetHubFixture/Items/Alpha/SM_Alpha.uasset', b'package'),
+            (f'{CONTENT}/AssetHubFixture/Machines/Device/SM_Device.uasset', b'package'),
         ):
             fixture(cls.root, path, data)
         fixture(cls.root, f'{ALPHA}/Export/Alpha.manifest_entry.json', {
@@ -113,11 +114,11 @@ class FixtureAPI(HTTPFixture):
             'fbx': [{'path': f'{ALPHA}/Export/SM_Alpha.fbx', 'mesh': 'SM_Alpha', 'size': [20, 40, 60]}],
         })
         fixture(cls.root, f'{QA}/C3_ItemModels.json', {
-            'items': [{'item': 'Alpha', 'folder': '/Game/C3/Alpha'}],
+            'items': [{'item': 'Alpha', 'folder': '/Game/AssetHubFixture/Items/Alpha'}],
             'manifest_entries': [f'{ALPHA}/Export/Alpha.manifest_entry.json'],
         })
         fixture(cls.root, f'{QA}/C4_DeviceModels.json', {'devices': {'Device': {
-            'report': f'{ART}/Props/Device/Export/Device.export_report.json', 'folder': '/Game/C4/Device'}}})
+            'report': f'{ART}/Props/Device/Export/Device.export_report.json', 'folder': '/Game/AssetHubFixture/Machines/Device'}}})
         fixture(cls.root, f'{ART}/Props/Device/Export/SM_Device.fbx')
         fixture(cls.root, f'{ART}/Props/Device/Export/Device.export_report.json', {
             'parts': [{'fbx': f'{ART}/Props/Device/Export/SM_Device.fbx', 'mesh': 'SM_Device',
@@ -153,7 +154,7 @@ class FixtureAPI(HTTPFixture):
     def test_request_boundary_traversal_and_cross_origin(self):
         for path in ('../Outside.png', '/Outside.png', 'C:/Outside.png', f'{ART}/../../Outside.png',
                      f'{ART}\\..\\Outside.png', f'{ART}/Props/Alpha/../Beta/Beta.glb', f'{ART}/_AssetHub/ShouldNotAppear.png',
-                     f'{ART}/Tools/secret.py', f'{CONTENT}/C3/Alpha/SM_Alpha.uasset', f'{ALPHA}/Work./Alpha.blend'):
+                     f'{ART}/Tools/secret.py', f'{CONTENT}/AssetHubFixture/Items/Alpha/SM_Alpha.uasset', f'{ALPHA}/Work./Alpha.blend'):
             with self.subTest(path=path):
                 self.request('/api/file?' + urlencode({'path': path}), expected=403)
         self.request(f'/api/file/{ART}/%2e%2e/%2e%2e/Outside.png', expected=403)
@@ -222,8 +223,8 @@ class FixtureAPI(HTTPFixture):
         self.assertEqual(missing['status'], 'missing')
         self.assertFalse(missing['content_paths_present'])
         alpha = next(x for x in missing['assets']['Props/Alpha'] if x['kind'] == 'package')
-        self.assertEqual((alpha['path'], alpha['exists']), ('/Game/C3/Alpha/SM_Alpha', True))
-        self.assertIn('/Game/C4/Device/SM_Device', {x['path'] for x in missing['assets']['Props/Device'] if x['exists']})
+        self.assertEqual((alpha['path'], alpha['exists']), ('/Game/AssetHubFixture/Items/Alpha/SM_Alpha', True))
+        self.assertIn('/Game/AssetHubFixture/Machines/Device/SM_Device', {x['path'] for x in missing['assets']['Props/Device'] if x['exists']})
         registry = fixture(self.root, f'{QA}/ContentPaths.json', {'paths': {
             'BetaMesh': {'kind': 'object', 'path': '/Game/Project/Items/Beta/SM_New.SM_New', 'owner': 'test'},
             'DeviceAlias': {'kind': 'class', 'path': '/Game/Project/Machines/BP_Hub.BP_Hub_C', 'asset_id': 'Props/Device'},
@@ -243,7 +244,7 @@ class FixtureAPI(HTTPFixture):
         with patch('server.subprocess.Popen') as launch:
             for action, path in [('blender', f'{BETA}/Beta.glb'), ('blender', '../External.blend'),
                                  ('explorer', f'{ART}/Tools/secret.py'), ('explorer', f'{ART}/_AssetHub'),
-                                 ('explorer', f'{CONTENT}/C3/Alpha/SM_Alpha.uasset')]:
+                                 ('explorer', f'{CONTENT}/AssetHubFixture/Items/Alpha/SM_Alpha.uasset')]:
                 self.request('/api/action', 'POST', {'action': action, 'path': path}, expected=403)
             self.request('/api/action', 'POST', {'action': 'blender', 'path': f'{ALPHA}/Missing.blend'}, expected=404)
             launch.assert_not_called()
@@ -255,8 +256,8 @@ class BatchAPreviews(HTTPFixture):
         super().setUpClass()
         cls.group = f'{ART}/Props/Inspection'
         fixture(cls.root, f'{QA}/ContentPaths.json', {
-            'nodes': [{'path': '/Game/QA/Inspection', 'source_asset': 'Props/Inspection', 'kind': 'directory'},
-                      {'path': '/Game/QA/Inspection/SM_Fixture', 'source_asset': 'Props/Inspection'}],
+            'nodes': [{'path': '/Game/AssetHubQA/Fixtures/Inspection', 'source_asset': 'Props/Inspection', 'kind': 'directory'},
+                      {'path': '/Game/AssetHubQA/Fixtures/Inspection/SM_Fixture', 'source_asset': 'Props/Inspection'}],
         })
         for ext in ('mp4', 'webm', 'mov', 'flac'):
             fixture(cls.root, f'{cls.group}/record.{ext}', b'0123456789')
@@ -350,7 +351,7 @@ class BatchAPreviews(HTTPFixture):
                 self.request(self.url(endpoint, path), expected=403)
         info = self.get('/api/file-context', id=asset['id'], path=self.wav)
         self.assertEqual(info['absolute'], str(self.root / self.wav))
-        self.assertEqual(info['unreal'], ['/Game/QA/Inspection', '/Game/QA/Inspection/SM_Fixture'])
+        self.assertEqual(info['unreal'], ['/Game/AssetHubQA/Fixtures/Inspection', '/Game/AssetHubQA/Fixtures/Inspection/SM_Fixture'])
         self.request('/api/file-context?' + urlencode({'id': asset['id'], 'path': f'{QA}/ContentPaths.json'}), expected=403)
         with patch('server.subprocess.Popen') as launch:
             for path in (f'{self.group}/plain.html', f'{ART}/Tools/hidden.py', f'{self.group}/../plain.py'):
@@ -1339,10 +1340,12 @@ class PreviewBrowser(HTTPFixture):
             discovery.return_value = [target]
             self.page.locator('#ai-refresh').click()
             expect(self.page.locator('#ai-target')).to_have_value('21')
+            self.page.locator('#pending-close').click()
+            self.page.locator('#hub-settings').click()
             self.page.locator('#mcp-setup summary').click()
             self.page.get_by_role('tab', name='Codex').click()
             expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'\[mcp_servers\.game-asset-hub\]'))
-            self.page.locator('#pending-close').click()
+            self.page.locator('#hub-settings').click()
             self.page.locator('#pending').click()
             expect(self.page.locator('#toast')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
             expect(self.page.locator('#pending-badge')).to_be_hidden()
@@ -1406,6 +1409,78 @@ class PreviewBrowser(HTTPFixture):
         self.assertTrue(self.page.locator('#studio-undo').is_enabled())
         self.assertEqual(self.errors, [])
 
+    def test_inbox_location_and_remembered_target_survive_reload(self):
+        from playwright.sync_api import expect
+
+        image = f'{ALPHA}/Renders/Alpha.png'
+        text = f'{BETA}/Notes.txt'
+        fixture(self.root, image, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
+        fixture(self.root, text, b'No thumbnail')
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁', file=image),
+            dict(asset_id='Props/Beta', file=text),
+        ]))
+        primary = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
+                       cwd=str(self.root), score=160, recommended=True, can_send=True)
+        other = dict(primary, id='22', label='Alternate AI', tab='Other', recommended=False)
+        with patch.object(AIBridge, 'targets', return_value=[primary, other]) as targets:
+            self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+            panel = self.page.locator('#pending-dialog')
+            target = self.page.locator('#ai-target')
+            card = panel.locator('[data-asset="Props/Alpha"]')
+            opener = self.page.locator('#pending-open')
+            opener.click()
+            expect(target).to_have_value('21')
+            expect(target.locator('[value="21"]')).to_contain_text('(추천)')
+            expect(panel.get_by_role('button', name='찾아가기', exact=True)).to_have_count(0)
+            expect(card.locator('p.inbox-request-note')).to_have_text('AI 요청: 실루엣 확인 부탁')
+            thumb = card.locator('.inbox-thumb')
+            thumb.hover()
+            expect(thumb.locator('.inbox-thumb-picture')).to_have_css('filter', 'brightness(0.55) blur(1px)')
+            expect(thumb.locator('svg')).to_have_css('opacity', '1')
+            thumb.click()
+            expect(panel).to_be_hidden()
+            expect(self.page.locator('#breadcrumb')).to_contain_text('Renders')
+
+            opener.click()
+            card.locator('.inbox-path').click()
+            expect(panel).to_be_hidden()
+            expect(self.page.locator('#breadcrumb')).to_contain_text('Renders')
+
+            opener.click()
+            thumb.press('Tab')
+            self.page.keyboard.press('Shift+Tab')
+            expect(thumb.locator('svg')).to_have_css('opacity', '1')
+            thumb.press('Space')
+            expect(panel).to_be_hidden()
+
+            opener.click()
+            placeholder = panel.locator('[data-asset="Props/Beta"] .inbox-thumb')
+            expect(placeholder.locator('span.inbox-thumb-picture')).to_be_visible()
+            placeholder.hover()
+            expect(placeholder.locator('svg')).to_have_css('opacity', '1')
+            placeholder.press('Enter')
+            expect(self.page.locator('#breadcrumb')).to_contain_text('Beta')
+
+            opener.click()
+            target.select_option('22')
+            targets.return_value = [primary, dict(other, id='99', label='Renamed AI')]
+            self.page.reload()
+            opener.click()
+            expect(target).to_have_value('99')
+
+            targets.return_value = [primary]
+            self.page.locator('#ai-refresh').click()
+            expect(target).to_have_value('21')
+            targets.return_value = [dict(other, id='100', cwd=str(self.root.parent))]
+            self.page.locator('#ai-refresh').click()
+            expect(target).to_have_value('')
+            targets.return_value = [dict(other, id='100')]
+            self.page.locator('#ai-refresh').click()
+            expect(target).to_have_value('100')
+            self.assertEqual(self.errors, [])
+
     def test_review_inbox_shows_queued_assets_and_sends_only_reviewed_subset(self):
         from playwright.sync_api import expect
 
@@ -1444,7 +1519,7 @@ class PreviewBrowser(HTTPFixture):
             note.fill('앞부분  뒷부분')
             note.evaluate("el => { el.focus(); el.setSelectionRange(4, 4); }")
             with self.page.expect_file_chooser() as chooser:
-                alpha_card.get_by_role('button', name='+ 사진 첨부', exact=True).click()
+                alpha_card.get_by_role('button', name='사진 첨부', exact=True).click()
             chooser.value.set_files([str(alpha_file), str(beta_file)])
             expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2', '#3'])
             expect(note).to_have_value('앞부분 #2 #3 뒷부분')
@@ -1830,6 +1905,11 @@ def tern_fixture(project):
 
 
 class AIBridgeTests(unittest.TestCase):
+    def setUp(self):
+        processes = patch('ai_bridge.windows_processes', return_value={})
+        processes.start()
+        self.addCleanup(processes.stop)
+
     def test_discovery_scores_live_blocks_and_avoids_recommending_other_projects(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve() / 'Project'
@@ -1840,13 +1920,42 @@ class AIBridgeTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], ['tern', 'ls', '--json'])
                 self.assertEqual(run.call_args.kwargs['timeout'], 3)
         self.assertEqual([(t['id'], t['score']) for t in targets],
-                         [('20', 160), ('21', 160), ('block-25', 160), ('26', 150), ('22', 100), ('23', 50)])
-        self.assertEqual([target['id'] for target in targets if target['recommended']], ['21'])
-        recommended = targets[1]
-        self.assertEqual((recommended['provider'], recommended['label'], recommended['session'], recommended['tab']),
+                         [('20', 160), ('21', 160), ('26', 150), ('22', 100), ('block-25', 60), ('23', 50)])
+        self.assertEqual([target['id'] for target in targets if target['recommended']], ['26'])
+        direct = targets[1]
+        self.assertEqual((direct['provider'], direct['label'], direct['session'], direct['tab']),
                          ('tern', 'Asset AI', 'Work', 'Review'))
         self.assertFalse(targets[0]['can_send'])
         self.assertFalse(next(target for target in targets if target['id'] == '22')['can_send'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process discovery')
+    def test_shell_targets_need_a_live_ai_descendant_and_requester_takes_priority(self):
+        root = Path.cwd()
+        document = tern_fixture(root)
+        document['sessions'][0]['tabs'][1]['blocks'][1]['cwd'] = str(root / 'Nested')
+        processes = {
+            120: (1, 'pwsh'), 121: (120, 'wrapper'), 122: (121, 'omp'),
+            220: (1, 'pwsh'), 221: (220, 'python'), 222: (1, 'codex'),
+        }
+
+        def query(executable, action, *args):
+            data = document if action == 'ls' else dict(pane=args[0], child=dict(pid={'20': 120, '22': 220}[args[0]]))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+
+        with patch('ai_bridge.tern_run', side_effect=query), patch('ai_bridge.time.monotonic', return_value=99999), \
+                patch('ai_bridge.windows_processes', return_value=processes):
+            targets = discover_tern(root, executable='tern-fixture', requester_id='20')
+            by_id = {target['id']: target for target in targets}
+            self.assertTrue(next(target for target in discover_tern(root, executable='tern-fixture')
+                                 if target['id'] == '26')['recommended'])
+            self.assertTrue(by_id['20']['can_send'])
+            self.assertEqual(by_id['20']['program'], 'omp')
+            self.assertTrue(by_id['20']['recommended'])
+            self.assertFalse(by_id['22']['can_send'])
+            self.assertFalse(by_id['23']['recommended'])
+        processes.pop(122)
+        with patch('ai_bridge.tern_run', side_effect=query), patch('ai_bridge.windows_processes', return_value=processes):
+            self.assertFalse(discover_tern(executable='tern-fixture', only_block='20')[0]['can_send'])
 
     def test_send_checks_live_target_pastes_and_submits_without_shell(self):
         prompt = '# 리뷰 1건\n메모: 재질 수정 & 파일 참조'
@@ -2078,9 +2187,12 @@ class AIIntegration(HTTPFixture):
         reply, = mcp_exchange(command, [mcp_call(1, 'request_asset_review', items=[
             dict(asset_id_or_path=self.alpha, summary='MCP 검토 요청 A'),
             dict(asset_id_or_path=self.beta, summary='MCP 검토 요청 B'),
-        ])])
+        ])], env=dict(os.environ, TERN_PANE='21'))
         payload = mcp_result(reply)
         self.assertEqual((payload['inbox_count'], payload['inbox_waiting_count'], payload['inbox_hash']), (2, 2, '#inbox'))
+        with patch.object(AIBridge, 'targets', return_value=[]) as targets:
+            self.get('/api/ai/status')
+            targets.assert_called_once_with('21')
         self.save(self.beta, 'changes', notes='색감 더 밝게')
         listed, = mcp_exchange(command, [mcp_call(2, 'list_pending_reviews', status='inbox_reviewed')])
         rows = mcp_result(listed)['reviews']

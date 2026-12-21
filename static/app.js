@@ -1,6 +1,6 @@
 import {makeAudioDeck, makeCompare} from './review-media.js';
 import {makeImageStudio} from './image-studio.js';
-import {makeActions} from './actions-menu.js';
+import {hubIcon, makeActions, setIconButton} from './actions-menu.js';
 import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
@@ -66,24 +66,20 @@ async function copy(text, message) {
   try { await navigator.clipboard.writeText(text); notify(message); return true; }
   catch { notify('클립보드 권한이 없습니다. 텍스트를 직접 복사하세요.', true); return false; }
 }
-const compare = makeCompare(fileURL, notify);
+const compare = makeCompare(fileURL, notify, el, button);
 const audio = makeAudioDeck(fileURL, notify);
 function images() {
   const rows = detail?.files.filter(f => f.kind === 'image') ?? browser.current()?.files.filter(f => f.kind === 'image') ?? [];
   return selectedFile?.kind === 'image' && !rows.some(f => f.path === selectedFile.path) ? [selectedFile, ...rows] : rows;
 }
-function compareOpen() { compare.open(images(), selectedFile?.kind === 'image' ? selectedFile : null); }
-function updateCompareButton() {
-  const chosen = compare.pins.filter(Boolean).length;
-  $('compare-pins').textContent = chosen ? `이미지 비교 · ${chosen}/2` : '이미지 비교';
+function* comparisonCandidates() {
+  yield* browser.current()?.files ?? [];
+  yield* detail?.files ?? [];
 }
-function pinImage(index, file, announce = true) {
-  compare.pin(index, file, announce); updateCompareButton();
-}
+function isComparePair(files) { return files.length === 2 && files.every(file => file.kind === 'image'); }
 const studio = makeImageStudio({
   fileURL,
-  pin: (index, file) => pinImage(index, file, false),
-  compare: compare.open,
+  compare: compare.control,
   save(assetId, file, mode, blob) {
     if (mode === 'markup') {
       return changeAttachments(assetId, () => attachments.upload(assetId, blob,
@@ -114,8 +110,8 @@ const studio = makeImageStudio({
       await jumpToAsset(owner, next.path, false);
     }
     if (mode === 'new_version') {
-      pinImage(0, file, false); pinImage(1, next, false);
-      notify('새 버전을 저장했습니다. C를 눌러 원본(A)과 새 버전(B)을 비교하세요.');
+      compare.hold(file);
+      notify('새 버전을 저장했습니다. 새 버전에서 비교를 누르면 원본과 비교할 수 있습니다.');
     } else notify('원본 이미지를 교체했습니다.');
   },
 });
@@ -178,14 +174,13 @@ const actionRegistry = makeActions([
   {id: 'palette', label: '동작 찾기', key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
     run: () => batchTools.openPalette()},
   {id: 'view-toggle', label: '그리드 / 목록 전환', run: () => browser.toggleView()},
-  {id: 'navigate-folder', label: '폴더 들어가기', run: ({path}) => browser.openFolder(path)},
+  {id: 'navigate-folder', label: '폴더 들어가기', icon: 'folder', run: ({path}) => browser.openFolder(path)},
   {id: 'lightbox', label: '이미지 크게 보기', when: () => Boolean(previewImage()), run: () => openImage()},
   {id: 'draw', label: '그리기 / 수정 스튜디오 열기', when: () => Boolean(previewImage()), run: () => openImage(previewImage(), true)},
   {id: 'model-expand', label: '3D 크게 보기', when: modelActive, run: largePreview},
   {id: 'zip', label: 'ZIP 내보내기', when: () => deliveryAvailable('zip'), run: () => batchTools.run('zip')},
   {id: 'contact', label: '연락 시트 인쇄', when: () => deliveryAvailable('contact'), run: () => batchTools.run('contact')},
   {id: 'duplicates', label: '정확한 중복 검사 (SHA-256)', when: () => deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
-  {id: 'compare', label: '이미지 비교', key: 'C', run: compareOpen},
   {id: 'large', label: '크게 보기', key: 'F', modal: true, when: ({modal, expand}) => Boolean(expand || (!modal || modal === modelDialog) && selectedFile?.previewable),
     run: ({expand}) => expand ? expand() : largePreview()},
   {id: 'fit', label: '화면 맞춤', key: 'Shift+F', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
@@ -209,18 +204,17 @@ const actionRegistry = makeActions([
     run: ({save}) => save ? save() : $('save-review').click()},
   {id: 'help', label: '단축키 도움말', key: '?', aria: 'Shift+/', modal: true,
     when: ({modal}) => modal?.id !== 'shortcut-help', run: ({help}) => (help ?? actionRegistry.showHelp)()},
-  {id: 'open-file', label: '파일 열기', run: ({id, file}) => openContextFile(id, file)},
-  {id: 'open-folder', label: '탐색기에서 폴더 열기', run: ({path}) => action('folder', path)},
-  {id: 'download', label: '다운로드', run: ({path}) => {
+  {id: 'open-file', label: '파일 열기', icon: 'external', run: ({id, file}) => openContextFile(id, file)},
+  {id: 'open-folder', label: '탐색기에서 폴더 열기', icon: 'folderOpen', run: ({path}) => action('folder', path)},
+  {id: 'download', label: '다운로드', icon: 'download', run: ({path}) => {
     const link = el('a'); link.href = fileURL(path) + '?download=1'; link.click();
   }},
   {id: 'reveal', label: '파일 위치', run: ({path}) => action('explorer', path)},
-  {id: 'copy-path', label: '경로 복사', run: ({path}) => copy(path, '경로를 복사했습니다.')},
-  ...[0, 1].map(index => ({id: `pin-${index}`, label: `${index ? 'B' : 'A'} 이미지 지정`, run: ({file}) => pinImage(index, file)})),
+  {id: 'copy-path', label: '경로 복사', icon: 'copy', run: ({path}) => copy(path, '경로를 복사했습니다.')},
   ...['a', 'b'].map(slot => ({id: `pin-audio-${slot}`, label: `데크 ${slot.toUpperCase()}에 지정`, run: ({file}) => {
     stage.video()?.pause(); audio.assign(slot, file);
   }})),
-  {id: 'capture', label: 'PNG 캡처', run: async ({id, file}) => {
+  {id: 'capture', label: 'PNG 캡처', icon: 'camera', run: async ({id, file}) => {
     if (selectedFile?.path !== file.path) await jumpToAsset(id, file.path);
     await currentRead;
     if (selectedFile?.path !== file.path || !modelActive()) return;
@@ -310,7 +304,6 @@ async function contextItems({id, file, folder}, signal) {
     {id: 'copy-path', label: '저장소 상대 경로 복사', context: {path}},
     ...(result?.unreal ?? []).map(path => ({id: 'copy-path', label: `복사: ${path}`, context: {path}})),
   ];
-  if (file?.kind === 'image') for (const index of [0, 1]) choices.push({id: `pin-${index}`, context: {file}});
   if (file?.kind === 'audio') for (const slot of ['a', 'b']) choices.push({id: `pin-audio-${slot}`, context: {file}});
   if (file?.kind === 'model') choices.push({id: 'capture', context: {id, file}});
   return choices;
@@ -347,12 +340,13 @@ function renderFilters() {
     }));
     if (focus !== null) group.querySelector(`[data-value="${CSS.escape(focus)}"]`)?.focus();
   }
-  pressed($('star-filter'), filters.starred); $('star-filter').textContent = filters.starred ? '♥' : '♡';
+  pressed($('star-filter'), filters.starred);
   $('filter-button').textContent = narrowed() && !collection ? '필터 ● ▾' : '필터 ▾';
 }
 function syncSelection() {
   const files = browser.checked(), ids = batchIds(), bar = $('batch-bar');
   bar.hidden = !files.length;
+  $('batch-compare').hidden = !isComparePair(files);
   $('batch-count').textContent = `${files.length} 파일 · ${ids.length} 애셋`;
   for (const id of ['batch-status', 'batch-tag', 'batch-add-tag', 'batch-remove-tag', 'batch-star', 'batch-unstar', 'batch-copy']) $(id).disabled = !ids.length;
   $('select-filtered').disabled = !browser.visible().length;
@@ -425,10 +419,10 @@ const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
   },
   watch: actionRegistry.watch, modelContext, preference, statuses});
 const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner,
-  pinImage, action, jump: jumpToAsset,
+  compare: compare.control, candidates: comparisonCandidates, action, jump: jumpToAsset,
   modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
 const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
-  stageNames, mutate: mutateReviews, action, grow: largePreview,
+  stageNames, mutate: mutateReviews, action, fileURL,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
 const batchTools = makeBatchTools({
   el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,
@@ -441,7 +435,7 @@ const batchTools = makeBatchTools({
 });
 
 let unsentReviews = 0;
-const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
+const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
   beforeSend: () => reviewWrite,
   countsChanged(count) {
     unsentReviews = count;
@@ -453,7 +447,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     await jumpToAsset(row.asset_id, row.preview_file);
     inboxSketch = row.asset_id;
     if (selectedFile?.kind === 'image') openImage(selectedFile, true);
-    else notify('각도를 잡고 「✎ 이 각도 스케치」로 그린 뒤 저장하면 검토 카드로 돌아갑니다.');
+    else notify('각도를 잡고 연필 버튼으로 스케치한 뒤 저장하면 검토 카드로 돌아갑니다.');
   },
   async onReviewSaved(id, saved) {
     drafts.delete(id);
@@ -678,9 +672,13 @@ function reviewSection(data) {
   tagInput.value = draft.pendingTag;
   tagInput.oninput = () => { draft.pendingTag = tagInput.value; remember(); };
   function renderTags() {
-    tags.replaceChildren(...draft.tags.map(tag => button(`${tag} ×`, () => {
-      draft.tags = draft.tags.filter(t => t !== tag); renderTags(); remember();
-    }, 'tag-remove')));
+    tags.replaceChildren(...draft.tags.map(tag => {
+      const remove = button(tag, () => {
+        draft.tags = draft.tags.filter(t => t !== tag); renderTags(); remember();
+      }, 'tag-remove icon-label');
+      remove.title = `${tag} 태그 삭제`; remove.setAttribute('aria-label', remove.title); remove.append(hubIcon('close'));
+      return remove;
+    }));
   }
   function addTag() {
     const tag = tagInput.value.trim();
@@ -692,7 +690,7 @@ function reviewSection(data) {
     return true;
   }
   tagInput.onkeydown = event => { if (event.key === 'Enter' && !event.ctrlKey && !event.isComposing) { event.preventDefault(); addTag(); } };
-  renderTags(); tagLine.append(tagInput, button('추가', addTag));
+  renderTags(); tagLine.append(tagInput, setIconButton(button('', addTag), 'add', '리뷰 태그 추가'));
   const save = actionButton('리뷰 저장', 'save-review', {save: () => {
     if (reviewBusy() || !addTag()) return;
     save.disabled = true;
@@ -722,7 +720,7 @@ function reviewSection(data) {
   }}, 'primary');
   save.id = 'save-review';
   const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data, strip);
-  const handoff = button('이 에셋 수정 지시 복사', () => copyAssetHandoff(data.id), 'quiet');
+  const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', '이 에셋 수정 지시 복사');
   const attach = attachments.zone(data.id, () => {
     if (selectedFile?.asset_id === data.id && stage.sketch(selectedFile.path)) return true;
     const image = previewImage();
@@ -763,7 +761,7 @@ function uploadSection(data, path) {
   for (const [key, name] of targets) choose.append(opt(key, name));
   const fileInput = el('input'); fileInput.type = 'file'; fileInput.hidden = fileInput.multiple = true;
   const receive = files => ingest(files, choose.value === 'folder' ? {target: 'folder', path} : {target: choose.value, asset_id: data.id});
-  const select = button('파일 선택', () => fileInput.click());
+  const select = setIconButton(button('', () => fileInput.click()), 'upload', '가져올 파일 선택');
   const drop = button('선택한 하위 폴더로 파일 놓기', () => fileInput.click(), 'dropzone');
   fileInput.onchange = () => { receive([...fileInput.files]); fileInput.value = ''; };
   dropZone(drop, receive); form.append(choose, select, drop, fileInput);
@@ -793,12 +791,12 @@ async function ingest(input, target) {
 $('category-filter').append(opt('', '모든 카테고리'), ...Object.entries(categoryNames).map(([id, label]) => opt(id, label)));
 $('category-filter').onchange = event => { filters.category = event.target.value; renderFilters(); browser.paint(); };
 $('clear-filters').onclick = clearFilters;
-function bindMore(id, actionId) {
+function bindSettings(id, actionId) {
   const control = bind($(id), actionId), invoke = control.onclick;
-  control.onclick = () => { $('tools-menu').hidePopover(); invoke(); };
+  control.onclick = () => { $('settings-menu').hidePopover(); invoke(); };
 }
-bindMore('quick-open', 'palette');
-for (const [kind, id] of Object.entries(delivery)) bindMore(id, kind);
+bindSettings('quick-open', 'palette');
+for (const [kind, id] of Object.entries(delivery)) bindSettings(id, kind);
 let beforeFavorites;
 $('star-filter').onclick = () => {
   const scope = $('search-scope'), current = browser.current();
@@ -811,6 +809,11 @@ $('star-filter').onclick = () => {
 };
 $('select-filtered').onclick = () => { $('filter-menu').hidePopover(); browser.selectAll(); };
 $('clear-selection').onclick = () => browser.clearSelection();
+setIconButton($('batch-compare'), 'compare', '비교', '비교 · 선택한 이미지 두 장');
+$('batch-compare').onclick = () => {
+  const files = browser.checked();
+  if (isComparePair(files)) compare.open(files[0], files[1], comparisonCandidates());
+};
 $('batch-status').onchange = event => {
   const select = event.target, status = select.value; select.value = '';
   mutateReviews(batchIds(), {status});
@@ -831,7 +834,7 @@ $('batch-copy').onclick = async () => {
     const reviews = await api('/api/reviews/export', jsonPost({asset_ids: ids}));
     const text = JSON.stringify(reviews, null, 2);
     if (!await copy(text, `선택한 리뷰 ${ids.length}개의 AI용 JSON을 복사했습니다.`) && !activeModal()) {
-      aiDelivery.showPreview('선택한 리뷰', {machine: text});
+      aiDelivery.showPreview({machine: text});
     }
   } catch (error) { notify(error.message, true); }
   finally { control.disabled = false; }
@@ -850,8 +853,7 @@ $('auto-refresh').onchange = event => {
 };
 document.addEventListener('visibilitychange', pollDisk);
 setInterval(pollDisk, 5000);
-bindMore('compare-pins', 'compare');
-bindMore('help-shortcuts', 'help');
+bindSettings('help-shortcuts', 'help');
 bind($('audio-play'), 'play', {play: audio.toggle});
 bind(audio.muteButton, 'mute', {mute: audio.mute});
 for (const slot of ['a', 'b']) bind($(`play-${slot}`), `deck-${slot}`);
@@ -860,11 +862,11 @@ async function copyAssetHandoff(id) {
     if (reviewWrite) await reviewWrite;
     const result = await api('/api/reviews/handoff?' + new URLSearchParams({id}));
     if (!await copy(result.markdown, '이 애셋의 저장된 수정 지시를 복사했습니다.') && !activeModal()) {
-      aiDelivery.showPreview('이 애셋 수정 지시', {markdown: result.markdown, machine: JSON.stringify(result.reviews, null, 2)});
+      aiDelivery.showPreview({markdown: result.markdown, machine: JSON.stringify(result.reviews, null, 2)});
     }
   } catch (error) { notify(error.message, true); }
 }
-$('inbox').onclick = () => { $('tools-menu').hidePopover(); $('inbox-files').click(); };
+$('inbox').onclick = () => { $('settings-menu').hidePopover(); $('inbox-files').click(); };
 $('inbox-files').onchange = event => { ingest(event.target.files, {target: 'inbox'}); event.target.value = ''; };
 dropZone($('inbox'), files => ingest(files, {target: 'inbox'}));
 window.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
@@ -892,10 +894,9 @@ setInspector(preference('asset-hub-inspector') !== 'false');
 function setLayout(mode) {
   workspace.dataset.layout = mode;
   const toggle = $('layout-mode');
-  pressed(toggle, mode === 'grid');
-  toggle.textContent = mode === 'grid' ? '▤' : '▦';
-  toggle.title = mode === 'grid' ? '스튜디오 분할 보기' : '그리드 전용 보기';
-  toggle.setAttribute('aria-label', toggle.title);
+  const grid = mode === 'grid';
+  pressed(toggle, grid);
+  setIconButton(toggle, grid ? 'split' : 'grid', grid ? '스튜디오 분할 보기' : '그리드 전용 보기');
   preference('asset-hub-layout', mode);
   if (mode === 'grid') stage.viewer()?.turntable(false);
 }
@@ -924,7 +925,7 @@ splitter('stage-split', '--stage', 63, 32, () => 79, event => {
   const rect = $('catalog').getBoundingClientRect(); return 100 * (event.clientY - rect.top) / rect.height;
 }, 'y');
 $('clear-thumbs').onclick = async () => {
-  $('tools-menu').hidePopover();
+  $('settings-menu').hidePopover();
   try { notify(`썸네일 캐시 ${await browser.clearThumbs()}개를 비웠습니다.`); }
   catch (error) { notify(error.message, true); }
 };
@@ -946,4 +947,43 @@ function applyDeepLink() {
   }
 }
 window.addEventListener('hashchange', applyDeepLink);
+for (const [icon, selectors] of Object.entries({
+  settings: '#hub-settings',
+  refresh: '#refresh, #disk-change, #ai-refresh',
+  star: '#star-filter, #batch-star',
+  panel: '#inspector-toggle',
+  chevron: '#pending-open',
+  search: '#quick-open',
+  help: '#help-shortcuts',
+  upload: '#inbox',
+  download: '#export-zip',
+  print: '#contact-sheet',
+  trash: '#clear-thumbs, #collection-delete',
+  pencil: '#collection-rename, #studio-draw',
+  crop: '#studio-crop',
+  play: '#audio-play',
+  reset: '#clear-filters',
+  checkList: '#select-filtered',
+  tagOff: '#batch-remove-tag',
+  tag: '#batch-add-tag',
+  starOff: '#batch-unstar',
+  zoomOut: '#size-down, #collection-remove',
+  copy: '#batch-copy, #mcp-copy, #settings-json-copy, #inbox-copy-prompt, #pending-markdown-copy',
+  add: '#collection-add, #collection-create',
+  close: '#pending-close, #reference-close, #model-close, #deck-hide, #clear-selection, #shortcut-help header button, #quick-palette [data-close], #batch-tools-dialog [data-close]',
+  grid: '#view-modes [data-view=grid]',
+  list: '#view-modes [data-view=list]',
+  zoomIn: '#size-up',
+  back: 'button[data-nav=back], #studio-prev',
+  forward: 'button[data-nav=forward], #studio-next',
+  up: 'button[data-nav=up]',
+})) {
+  for (const node of document.querySelectorAll(selectors)) {
+    const label = node.getAttribute('aria-label') || node.textContent.trim();
+    setIconButton(node, icon, label, node.title || label);
+  }
+}
+document.querySelector('.search>span').replaceChildren(hubIcon('search'));
+$('find-duplicates').classList.add('icon-label');
+$('find-duplicates').prepend(hubIcon('search'));
 renderFilters(); readCatalog();

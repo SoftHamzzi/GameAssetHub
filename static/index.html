@@ -23,22 +23,41 @@
         <button id="layout-mode" class="chrome-icon" title="그리드 전용" aria-label="그리드 전용 보기" aria-pressed="false">▦</button>
         <button id="star-filter" class="chrome-icon" title="즐겨찾기만 보기" aria-label="즐겨찾기만 보기" aria-pressed="false">♡</button>
         <button id="inspector-toggle" class="chrome-icon" title="정보 패널 전환" aria-label="정보 패널 전환" aria-pressed="true">◫</button>
-        <button class="chrome-icon" popovertarget="tools-menu" title="더 보기" aria-label="더 보기">⋯</button>
-        <div class="popup" id="tools-menu" popover aria-label="더 보기">
-          <label>테마 <select id="theme-select" aria-label="테마"></select></label>
-          <button id="quick-open" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기 <kbd>Ctrl+K</kbd></button>
-          <button id="help-shortcuts" aria-haspopup="dialog">단축키 <kbd>?</kbd></button>
-          <button id="compare-pins">이미지 비교</button>
-          <button id="export-zip" disabled>안전 ZIP 내보내기</button><button id="contact-sheet" disabled>컨택트 시트 인쇄</button>
-          <button id="find-duplicates" disabled>SHA-256 중복 검사</button>
-          <button id="inbox">Tripo 파일함 업로드</button><button id="clear-thumbs">썸네일 캐시 비우기</button>
-          <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
-        </div>
+        <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" title="설정" aria-label="설정">⚙</button>
       </div>
       <div class="ai-split" role="group" aria-label="AI 검토 · 전달">
         <button id="pending" class="primary" title="AI 검토 대기 확인 또는 리뷰 바로 전달">AI 전달</button>
         <button id="pending-open" class="primary" aria-label="AI 검토 대기 · 전달함 열기" aria-haspopup="dialog" title="AI 검토 대기 · 전달함 열기">▾</button>
         <span id="pending-badge" aria-hidden="true" hidden></span>
+      </div>
+      <div class="popup" id="settings-menu" popover aria-label="설정">
+        <h3>화면</h3>
+        <label>테마 <select id="theme-select" aria-label="테마"></select></label>
+        <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
+        <h3>도구</h3>
+        <div class="settings-tools" role="group" aria-label="보관함 도구">
+          <button id="quick-open" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기</button>
+          <button id="help-shortcuts" aria-haspopup="dialog" title="단축키 (?)">단축키</button>
+          <button id="export-zip" disabled>안전 ZIP 내보내기</button><button id="contact-sheet" disabled>컨택트 시트 인쇄</button>
+          <button id="inbox">Tripo 파일함 업로드</button><button id="clear-thumbs">썸네일 캐시 비우기</button>
+        </div>
+        <button id="find-duplicates" disabled>SHA-256 중복 검사</button>
+        <h3>AI 연결</h3>
+        <details id="mcp-setup"><summary>MCP 연결 설정</summary>
+          <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
+          <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
+          <div id="mcp-panel" role="tabpanel">
+            <p id="mcp-location" class="section-info"></p>
+            <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
+            <button id="mcp-copy">설정 복사</button>
+          </div>
+        </details>
+        <label id="settings-markdown-label" hidden>직접 복사할 채팅용 수정 지시<textarea id="settings-markdown" rows="6" readonly></textarea></label>
+        <details id="settings-json"><summary>기계용 JSON 보기 / 복사</summary>
+          <textarea id="settings-json-text" rows="6" readonly aria-label="기계용 리뷰 JSON"></textarea>
+          <button id="settings-json-copy" class="quiet">JSON 복사</button>
+        </details>
+        <p id="settings-feedback" class="section-info" role="status" hidden></p>
       </div>
     </div>
     <div class="chrome-sub">
@@ -67,7 +86,7 @@
       <header class="rail-head"><span>폴더</span><div class="segmented" role="group" aria-label="빠른 보기"><button id="all-files" aria-pressed="false" title="모든 라이브러리 파일 보기">전체</button><button id="recent-files" aria-pressed="false" title="최근 수정한 파일 보기">최근 수정</button></div></header>
       <nav id="categories" class="category-tree" aria-label="폴더 트리"></nav>
       <section class="rail-dock">
-        <details class="organization" open><summary>모음 <span>CONTAINERS</span></summary>
+        <details class="organization" open><summary>모음</summary>
           <button id="collection-create" class="collection-create" disabled>＋ 새 모음</button><div id="collection-list" class="organization-list"></div>
           <details class="collection-admin"><summary>모음 관리</summary>
             <select id="collection-target" aria-label="모음 관리 대상"></select>
@@ -96,6 +115,7 @@
         </header>
         <div id="batch-bar" class="batch-bar" role="region" aria-label="일괄 작업" hidden>
           <strong id="batch-count" aria-live="polite"></strong><button id="clear-selection" class="quiet">선택 해제</button>
+          <button id="batch-compare" hidden>비교</button>
           <select id="batch-status" aria-label="일괄 리뷰 상태"><option value="" selected disabled>상태 변경</option><option value="approved">승인</option><option value="changes">수정 요청</option><option value="hold">보류</option><option value="unreviewed">미검토</option></select>
           <input type="text" id="batch-tag" maxlength="32" aria-label="일괄 태그" placeholder="태그">
           <button id="batch-add-tag">태그 추가</button><button id="batch-remove-tag">태그 삭제</button><button id="batch-star">별표 추가</button><button id="batch-unstar">별표 해제</button>
@@ -134,7 +154,7 @@
       </div>
       <div class="actions"><button id="studio-draw" class="primary" aria-pressed="false">그리기 / 수정</button><button id="studio-close" class="quiet square" aria-label="이미지 닫기" autofocus>×</button></div>
     </header>
-    <div class="actions image-options" id="studio-inspect"><small id="studio-inspect-info"></small></div>
+    <div class="actions image-options" id="studio-inspect"></div>
     <div class="studio-tools" id="studio-tools" hidden>
       <div class="actions studio-settings">
         <div class="actions studio-icon-group" id="studio-pens" aria-label="그리기 도구">
@@ -167,8 +187,8 @@
       <p id="studio-message" class="studio-message" role="status"></p><span id="studio-cursor" class="studio-cursor" hidden></span>
     </div>
     <footer class="studio-foot">
-      <div class="studio-feedback"><span id="studio-guide">휠로 확대 · 드래그로 이동 · Esc 닫기</span><span id="studio-pixel"></span><span id="studio-status" role="status"></span></div>
-      <div class="actions" id="studio-compare"><button id="studio-pin-a">A로 지정</button><button id="studio-pin-b">B로 지정</button><button id="studio-compare-open">비교 열기</button></div>
+      <div class="studio-feedback"><span id="studio-guide">휠로 확대 · 드래그로 이동 · Esc 닫기</span><span id="studio-pixel"></span><span id="studio-inspection-feedback"></span><span id="studio-status" role="status"></span></div>
+      <div class="actions" id="studio-compare"></div>
       <div class="actions" id="studio-save" hidden><button id="studio-markup" class="primary" title="원본을 보존하고 리뷰에 첨부">리뷰에 첨부 저장</button><button id="studio-version" title="같은 폴더에 PNG 사본 저장">새 버전으로 저장</button><button id="studio-overwrite" class="studio-danger">원본 덮어쓰기</button></div>
     </footer>
   </dialog>
@@ -178,7 +198,7 @@
   </dialog>
   <dialog id="compare" class="compare" aria-labelledby="compare-title">
     <div class="compare-head"><div><span class="eyebrow">이미지 리뷰</span><h2 id="compare-title">이미지 비교</h2></div><div class="segmented" id="compare-mode"><button data-mode="side" aria-pressed="true">나란히</button><button data-mode="overlay" aria-pressed="false">슬라이더</button></div><div class="compare-zoom"><button id="zoom-out" class="square" aria-label="축소">−</button><button id="zoom-reset" aria-label="화면에 맞춤">Fit</button><button id="zoom-actual">100%</button><button id="zoom-in" class="square" aria-label="확대">+</button><span id="compare-scale"></span></div><button id="compare-close" class="quiet square" aria-label="비교 닫기">×</button></div>
-    <div class="compare-choices"><label><b>A</b><select id="image-a" aria-label="이미지 A"></select></label><label><b>B</b><select id="image-b" aria-label="이미지 B"></select></label></div>
+    <div class="compare-choices"><label><b>A</b><select id="image-a" aria-label="이미지 A"></select></label><button id="compare-swap" class="square" aria-label="A/B 바꾸기" title="A/B 바꾸기">⇄</button><label><b>B</b><select id="image-b" aria-label="이미지 B"></select></label></div>
     <div class="actions image-options" id="compare-inspect"><small>A · <span id="compare-info-0"></span></small><small>B · <span id="compare-info-1"></span></small></div>
     <div class="compare-view" id="compare-view" data-mode="side" tabindex="0"><div class="compare-pane" id="pane-a"><img alt="비교 이미지 A" draggable="false"><span class="pane-label">A · 기준</span></div><div class="compare-pane" id="pane-b"><img alt="비교 이미지 B" draggable="false"><span class="pane-label">B · 비교</span></div><span class="compare-line" aria-hidden="true"></span></div>
     <footer class="compare-foot"><span>휠로 확대 · 드래그로 이동 · Esc 닫기</span><span id="compare-pixel"></span><label id="overlay-control" hidden>분할 위치 <input id="overlay-range" type="range" min="0" max="100" value="50" aria-label="A/B 분할 위치"></label></footer>
@@ -204,8 +224,8 @@
           <button id="ai-refresh" class="quiet square" title="AI 연결 새로고침" aria-label="AI 연결 새로고침">↻</button>
         </div>
         <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" aria-label="AI 작업 보기">
-          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-selected="false">검토 대기 <span id="ai-tab-inbox-count" class="tab-badge" hidden></span></button>
-          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-selected="true">전달함 <span id="ai-tab-delivery-count" class="tab-badge" hidden></span></button>
+          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="false" tabindex="-1">검토 대기 <span id="ai-tab-inbox-count" class="tab-badge" hidden></span></button>
+          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="true">전달함 <span id="ai-tab-delivery-count" class="tab-badge" hidden></span></button>
         </div>
         <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox" hidden>
           <div class="handoff-bar">
@@ -239,23 +259,10 @@
             <button id="pending-markdown-copy">프롬프트 복사</button>
             <button id="pending-mark-sent" class="quiet" hidden>복사한 리뷰 전달 완료</button>
           </div>
-          <details id="mcp-setup"><summary>MCP 연결 설정</summary>
-            <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
-            <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
-            <div id="mcp-panel" role="tabpanel">
-              <p id="mcp-location" class="section-info"></p>
-              <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
-              <button id="mcp-copy">설정 복사</button>
-            </div>
-          </details>
         </section>
         <p id="pending-feedback" class="section-info" role="status"></p>
       </div>
       <textarea id="pending-preview" rows="6" readonly aria-label="직접 복사할 채팅용 수정 지시" hidden></textarea>
-      <details id="pending-raw"><summary>기계용 JSON 보기 / 복사</summary>
-        <textarea id="pending-text" rows="6" readonly aria-label="기계용 리뷰 JSON"></textarea>
-        <button id="pending-copy" class="quiet">JSON 복사</button>
-      </details>
     </div>
   </dialog>
   <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title">단축키</h2><button class="quiet square" aria-label="단축키 닫기">×</button></header><dl></dl></dialog>

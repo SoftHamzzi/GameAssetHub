@@ -1,5 +1,6 @@
 import {downloadAdjusted, imageInspection, imageTools} from './image-inspect.js';
 import {imageCrop} from './image-crop.js';
+import {setIconButton} from './actions-menu.js';
 
 const $ = id => document.getElementById(`studio-${id}`);
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
@@ -65,7 +66,7 @@ function render(ctx, command) {
   ctx.stroke();
 }
 
-export function makeImageStudio({fileURL, pin, compare, save, saved}) {
+export function makeImageStudio({fileURL, compare, save, saved}) {
   const dialog = document.getElementById('image-studio');
   const view = $('viewport'), sheet = $('sheet'), base = $('base'), paint = $('paint'), cursor = $('cursor');
   const color = $('color'), size = $('size'), opacity = $('opacity'), note = $('note');
@@ -74,7 +75,9 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
   let zoom = 1, x = 0, y = 0, fitted = true, drawing = false, tool = 'b', space = false, gesture;
   let history = [], step = 0, savedCommand = null, visibleFrom = 0, ctx, sampler;
   const current = () => files[index];
-  const inspect = imageInspection(sheet, base, $('inspect-info'), $('pixel'));
+  const comparison = compare(() => loaded && !saving && current()?.path ? current() : null, () => files);
+  $('compare').append(comparison.element);
+  const inspect = imageInspection(sheet, base, {pixel: $('pixel'), feedback: $('inspection-feedback')});
   const inspection = imageTools($('inspect'), () => {
     inspect.update(inspection, current(), loaded && !drawing);
     if (fitted) fit(); else transform();
@@ -104,6 +107,8 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
   function transform() {
     sheet.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${zoom})`;
     $('zoom').textContent = loaded ? `${Number((100 * zoom).toPrecision(3))}%` : '';
+    $('fit').setAttribute('aria-pressed', String(loaded && fitted));
+    $('actual').setAttribute('aria-pressed', String(loaded && !fitted && zoom === 1));
     inspect.zoom(zoom, inspection.tiles, !drawing, inspection.nearest);
     cursor.hidden = true;
   }
@@ -137,8 +142,7 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
     $('prev').disabled = saving || index === 0;
     $('next').disabled = saving || index >= files.length - 1;
     $('fit').disabled = $('actual').disabled = !loaded;
-    $('pin-a').disabled = $('pin-b').disabled = !loaded || saving;
-    $('compare-open').disabled = saving;
+    comparison.sync();
     for (const button of toolButtons) button.setAttribute('aria-pressed', button.dataset.tool === tool);
     const busy = saving || !loaded || Boolean(gesture);
     $('undo').disabled = busy || step === 0;
@@ -379,15 +383,12 @@ export function makeImageStudio({fileURL, pin, compare, save, saved}) {
     if (dialog.open) return;
     resetLayer(); base.removeAttribute('src'); files = []; space = false;
   };
-  $('close').onclick = close;
+  setIconButton($('close'), 'close', '이미지 닫기').onclick = close;
   $('draw').onclick = toggleDraw;
   $('prev').onclick = () => navigate(-1);
   $('next').onclick = () => navigate(1);
-  $('fit').onclick = () => { cancelGesture(); fit(); };
+  setIconButton($('fit'), 'fit', '화면에 맞춤').onclick = () => { cancelGesture(); fit(); };
   $('actual').onclick = () => { cancelGesture(); zoom = 1; x = y = 0; fitted = false; transform(); };
-  $('pin-a').onclick = () => { pin(0, current()); status(`A로 지정: ${current().name}`); };
-  $('pin-b').onclick = () => { pin(1, current()); status(`B로 지정: ${current().name}`); };
-  $('compare-open').onclick = () => { if (!compare(files, current())) status('비교할 이미지 두 장을 선택하세요.'); };
   $('undo').onclick = () => setStep(step - 1);
   $('redo').onclick = () => setStep(step + 1);
   $('clear').onclick = () => commit({tool: 'clear'});

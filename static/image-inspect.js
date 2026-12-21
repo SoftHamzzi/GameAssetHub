@@ -1,4 +1,5 @@
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
+import {setIconButton} from './actions-menu.js';
 
 const byteFormat = new Intl.NumberFormat('ko-KR');
 const channels = ['RGBA', 'R', 'G', 'B', 'A'];
@@ -26,8 +27,9 @@ export function imageTools(host, change, download) {
   const channel = document.createElement('select'); channel.setAttribute('aria-label', '이미지 채널');
   channel.append(...channels.map(value => new Option(value)));
   const state = {channel: 'RGBA', tiles: false, solid: false};
-  function toggle(label, key) {
-    const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+  function toggle(label, key, icon) {
+    const button = document.createElement('button'); button.type = 'button';
+    if (icon) setIconButton(button, icon, label); else button.textContent = label;
     button.setAttribute('aria-pressed', 'false');
     button.onclick = () => {
       state[key] = !state[key]; button.setAttribute('aria-pressed', String(state[key])); change(state);
@@ -35,7 +37,7 @@ export function imageTools(host, change, download) {
     return button;
   }
   channel.onchange = () => { state.channel = channel.value; change(state); };
-  host.append(toggle('단색 배경', 'solid'), channel, toggle('타일 (3×3)', 'tiles'));
+  host.append(toggle('단색 배경', 'solid', 'solid'), channel, toggle('타일 (3×3)', 'tiles', 'grid'));
   if (download) {
     Object.assign(state, {nearest: true, flip: false, bounds: false, brightness: 100, contrast: 100, padding: 0});
     function slider(key, label, min, max, unit) {
@@ -46,8 +48,8 @@ export function imageTools(host, change, download) {
       sync(); field.append(`${label} `, input, output); return field;
     }
     const nearest = toggle('최근접 픽셀 확대', 'nearest'); nearest.setAttribute('aria-pressed', 'true');
-    const save = document.createElement('button'); save.type = 'button'; save.textContent = '조정 PNG 다운로드';
-    save.title = '녹색 반전, 밝기, 대비, 투명 패딩만 적용합니다. 채널, 타일, 경계선은 포함하지 않습니다.';
+    const save = setIconButton(document.createElement('button'), 'download', '조정 PNG 다운로드',
+      '조정 PNG 다운로드 · 녹색 반전, 밝기, 대비, 투명 패딩만 적용'); save.type = 'button';
     save.onclick = async () => {
       save.disabled = true;
       try { await download(state); }
@@ -115,8 +117,27 @@ function imageMetadata(image, file, size) {
     (Number.isFinite(size) ? ` · ${byteFormat.format(size)} bytes` : ' · 파일 크기 미확인');
 }
 
+function describeImage(info, image, file, current) {
+  let size = file.size ?? file.blob?.size, suffix = '', header = '';
+  function describe(note = suffix) {
+    suffix = note;
+    info.textContent = [imageMetadata(image, file, size), header, note].filter(Boolean).join(' · ');
+  }
+  describe();
+  imageHeaderLabel(file).then(label => { if (current()) { header = label; describe(); } });
+  if (!Number.isFinite(size)) {
+    if (!fileSizes.has(file)) fileSizes.set(file, fetch(image.currentSrc || image.src, {method: 'HEAD'}).then(response => {
+      const length = response.headers.get('Content-Length');
+      return response.ok && length !== null ? Number(length) : undefined;
+    }).catch(() => undefined));
+    fileSizes.get(file).then(value => { if (current()) { size = value; describe(); } });
+  }
+  return describe;
+}
+
 // All generated pixels live outside the editable canvas and never replace img.src.
-export function imageInspection(sheet, image, info, pixel) {
+export function imageInspection(sheet, image, {pixel, info, feedback}) {
+  const output = info ?? feedback;
   const tiled = document.createElement('div'), grid = document.createElement('div');
   const boundsLine = document.createElement('div'), paddingLine = document.createElement('div');
   boundsLine.className = 'inspection-bounds'; paddingLine.className = 'inspection-padding';
@@ -133,7 +154,7 @@ export function imageInspection(sheet, image, info, pixel) {
     grid.hidden = tiled.hidden = boundsLine.hidden = paddingLine.hidden = true;
     if (allocated && allocated !== preview) allocated.width = allocated.height = 0;
     preview.width = preview.height = 0; allocated = null;
-    tiled.style.removeProperty('--tile-surface'); info.textContent = ''; leave();
+    tiled.style.removeProperty('--tile-surface'); output.textContent = ''; leave();
   }
   function update(state, file, enabled = true) {
     clear();
@@ -141,22 +162,9 @@ export function imageInspection(sheet, image, info, pixel) {
     sheet.dataset.solid = String(state.solid);
     const width = image.naturalWidth, height = image.naturalHeight;
     const ticket = version;
-    let size = file.size ?? file.blob?.size, suffix = '', header = '';
-    function describe(note = suffix) {
-      suffix = note;
-      info.textContent = [imageMetadata(image, file, size), header, note].filter(Boolean).join(' · ');
-    }
-    describe();
-    imageHeaderLabel(file).then(label => { if (ticket === version) { header = label; describe(); } });
+    const describe = info ? describeImage(info, image, file, () => ticket === version) : note => { output.textContent = note; };
     if (state.padding) {
       paddingLine.style.inset = `-${state.padding}px`; paddingLine.hidden = false;
-    }
-    if (!Number.isFinite(size)) {
-      if (!fileSizes.has(file)) fileSizes.set(file, fetch(image.currentSrc || image.src, {method: 'HEAD'}).then(response => {
-        const length = response.headers.get('Content-Length');
-        return response.ok && length !== null ? Number(length) : undefined;
-      }).catch(() => undefined));
-      fileSizes.get(file).then(value => { if (ticket === version) { size = value; describe(); } });
     }
     const factor = state.tiles ? 3 : 1;
     tiled.style.inset = factor === 3 ? '-100%' : '0';

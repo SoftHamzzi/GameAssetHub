@@ -1,3 +1,5 @@
+import {setIconButton} from './actions-menu.js';
+
 function appendInline(parent, text) {
   const tokens = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|(!?)\[([^[\]]+)\]\(([^\s)]+)\)/g;
   let at = 0;
@@ -86,7 +88,7 @@ export function showText(surface, file, {api, fileURL, copy}) {
   message.textContent = '문서를 읽고 있습니다…';
   const body = document.createElement('div'); body.className = 'text-body'; body.tabIndex = 0;
   const download = document.createElement('a'); download.href = fileURL(file.path) + '?download=1';
-  download.className = 'button quiet'; download.textContent = '원본 다운로드'; tools.append(download);
+  download.className = 'button quiet'; setIconButton(download, 'download', '원본 다운로드'); tools.append(download);
   panel.append(tools, message, body); surface.replaceChildren(panel);
   api('/api/text?' + new URLSearchParams({path: file.path}), {signal: cancel.signal}).then(data => {
     if (cancel.signal.aborted) return;
@@ -105,7 +107,7 @@ export function showText(surface, file, {api, fileURL, copy}) {
       view = view === 'raw' ? 'formatted' : 'raw'; render();
     }) : null;
     const wrap = addButton('줄바꿈', () => { wrapped = !wrapped; render(); });
-    addButton(data.truncated ? '표시 원문 복사' : '원문 복사', () => copy(raw, '원문을 복사했습니다.'));
+    setIconButton(addButton('', () => copy(raw, '원문을 복사했습니다.')), 'copy', data.truncated ? '표시 원문 복사' : '원문 복사');
     function render() {
       const md = file.ext === '.md' && view === 'formatted';
       if (toggle) toggle.textContent = view === 'formatted' ? 'Raw' : file.ext === '.md' ? 'Markdown' : 'Pretty';

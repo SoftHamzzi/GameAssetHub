@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 
+from ai_bridge import BLOCK_ID
 from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, catalog_signature, read_json, relative_parts
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
 from server import Hub, STATUSES, review_counts, review_fields
@@ -162,7 +163,9 @@ class Tools:
                     raise HubError(400, f'File is not inside {aid}: {file_ref}')
                 resolved_file = matched
             normalized.append(dict(asset_id=aid, summary=note, file=resolved_file))
-        result = self.hub.request_reviews(normalized)
+        # The stdio MCP process inherits the originating Tern pane from its client.
+        pane = os.environ.get('TERN_PANE', '')
+        result = self.hub.request_reviews(normalized, requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
         return {**result, 'inbox_hash': '#inbox'}
 
     @staticmethod
