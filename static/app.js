@@ -422,11 +422,26 @@ const batchTools = makeBatchTools({
 
 let unsentReviews = 0;
 const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
-  beforeSend: () => reviewWrite, countsChanged(count) {
+  beforeSend: () => reviewWrite,
+  countsChanged(count) {
     unsentReviews = count;
     const stamp = $('review-save-status');
     if (stamp?.dataset.saved === 'true') stamp.textContent = savedReviewMessage();
-  }});
+  },
+  jumpToAsset: (id, path) => jumpToAsset(id, path),
+  async openEditor(row) {
+    await jumpToAsset(row.asset_id, row.preview_file);
+    if (selectedFile?.kind === 'image') openImage(selectedFile, true);
+    else if (selectedFile?.kind === 'model' || selectedFile?.kind === 'blend') largePreview();
+  },
+  async onReviewSaved(id, saved) {
+    drafts.delete(id);
+    applyReview(id, saved);
+    if (detail?.id === id) { detail.review = saved; inspector.updateReview(detail); }
+    await browser.refresh({choose: false});
+    renderRail();
+  },
+});
 function savedReviewMessage() { return `저장됨 · AI 전달 대기 ${unsentReviews}건`; }
 
 function protectsInspector() {
@@ -467,6 +482,7 @@ async function readCatalog(reopen = false) {
     const location = browser.current();
     if (!location) await browser.openInitial();
     else await browser.refresh({preserve: true, choose: reopen && !protectsInspector()});
+    if (!location) applyDeepLink();
   } catch (error) {
     if (ticket !== catalogSeq) return;
     if (!assets.length) $('grid').replaceChildren(el('div', 'empty', `보관함을 열지 못했습니다: ${error.message}`));
@@ -636,6 +652,10 @@ function reviewSection(data) {
         const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}), headers => aiDelivery.setCounts({
           unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
           pending_count: Number(headers.get('X-Asset-Hub-Pending-Count')),
+          inbox_count: Number(headers.get('X-Asset-Hub-Inbox-Count')),
+          inbox_waiting_count: Number(headers.get('X-Asset-Hub-Inbox-Waiting-Count')),
+          inbox_reviewed_count: Number(headers.get('X-Asset-Hub-Inbox-Reviewed-Count')),
+          badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
         }));
         const changedInFlight = draft.status !== sent.status || draft.notes !== sent.notes ||
           draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim());
@@ -863,4 +883,17 @@ document.addEventListener('keydown', event => {
   const direction = {ArrowLeft: 'back', ArrowRight: 'forward', ArrowUp: 'up'}[event.key];
   if (direction) { event.preventDefault(); browser.nav(direction); }
 });
+function applyDeepLink() {
+  const hash = location.hash || '';
+  const queryAsset = new URLSearchParams(location.search).get('asset');
+  if (hash === '#inbox') {
+    aiDelivery.open('inbox');
+  } else if (hash.startsWith('#asset=')) {
+    const id = decodeURIComponent(hash.slice('#asset='.length));
+    if (id && assetById.has(id)) jumpToAsset(id);
+  } else if (queryAsset && assetById.has(queryAsset)) {
+    jumpToAsset(queryAsset);
+  }
+}
+window.addEventListener('hashchange', applyDeepLink);
 renderFilters(); readCatalog();

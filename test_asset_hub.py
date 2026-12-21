@@ -159,6 +159,14 @@ class FixtureAPI(HTTPFixture):
         self.request(f'/api/file/{ART}/%2e%2e/%2e%2e/Outside.png', expected=403)
         self.request('/api/assets', headers={'Host': f'example.test:{self.server.server_port}'}, expected=403)
         self.request('/api/assets', headers={'Origin': 'https://example.test'}, expected=403)
+        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}'}, expected=200)
+        self.request('/api/assets', headers={'Host': 'hamrang.tailcd6bbe.ts.net'}, expected=200)
+        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port + 1}'}, expected=403)
+        self.request('/', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}',
+                                   'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
+                                   'Sec-Fetch-Dest': 'document'}, expected=200)
+        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}',
+                                             'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, expected=403)
         self.request('/api/review', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
 
     def test_review_persists_sorted_history_and_preserves_failed_replacement(self):
@@ -1293,6 +1301,7 @@ class PreviewBrowser(HTTPFixture):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
+        (self.root / STORE).unlink(missing_ok=True)
         self.page = self.browser.new_page(viewport={'width': 1440, 'height': 900}, ignore_https_errors=True)
         self.addCleanup(self.page.close)
         self.errors = []
@@ -1362,9 +1371,14 @@ class PreviewBrowser(HTTPFixture):
         self.open_preview(path)
         self.page.get_by_role('button', name='✎ 스케치', exact=True).click()
         self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '120 × 80 px'")
-        crop = self.page.get_by_role('button', name='✂ 영역 따기', exact=True)
+        crop = self.page.get_by_role('button', name='영역 따기', exact=True)
         draw = self.page.locator('#studio-draw')
         self.assertEqual(draw.get_attribute('aria-pressed'), 'true')
+        # Verify icon-only toolbar controls have crisp SVG icons and accessible names without redundant visible text.
+        for btn_id in ('studio-fit', 'studio-crop', 'studio-undo', 'studio-redo', 'studio-clear'):
+            btn = self.page.locator(f'#{btn_id}')
+            self.assertGreaterEqual(btn.locator('svg').count(), 1)
+            self.assertEqual(btn.inner_text().strip(), '')
         crop.click()
         box = self.page.locator('#studio-base').bounding_box()
         x, y, w, h = (box[key] for key in ('x', 'y', 'width', 'height'))
@@ -1380,6 +1394,42 @@ class PreviewBrowser(HTTPFixture):
         self.assertEqual(draw.get_attribute('aria-pressed'), 'true')
         self.page.locator('#studio-viewport').click()
         self.assertTrue(self.page.locator('#studio-undo').is_enabled())
+        self.assertEqual(self.errors, [])
+
+    def test_review_inbox_shows_queued_assets_and_sends_only_reviewed_subset(self):
+        from playwright.sync_api import expect
+
+        alpha_img = f'{ALPHA}/Renders/Alpha.png'
+        beta_img = f'{BETA}/Renders/Beta.png'
+        fixture(self.root, alpha_img, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
+        fixture(self.root, beta_img, preview_png(12, 12, bytes((180, 96, 72, 255)) * 144))
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁'),
+            dict(asset_id='Props/Beta', summary='색감 확인 부탁'),
+        ]))
+        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
+                      cwd=str(self.root), score=160, recommended=True, can_send=True)
+        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as send:
+            self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+            expect(self.page.locator('#pending-badge')).to_have_text('2')
+            # Clicking the unified button when waiting items exist opens the inbox tab directly without sending.
+            self.page.locator('#pending').click()
+            expect(self.page.locator('#pending-dialog')).to_be_visible()
+            expect(self.page.locator('#ai-tab-inbox')).to_have_attribute('aria-selected', 'true')
+            expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(2)
+            alpha_card = self.page.locator('#inbox-cards .inbox-card', has_text='Alpha')
+            alpha_card.get_by_role('button', name='승인', exact=True).click()
+            alpha_card.locator('textarea').fill('깔끔해서 통과!')
+            alpha_card.get_by_role('button', name='리뷰 저장', exact=True).click()
+            expect(self.page.locator('#inbox-count')).to_have_text('미확인 1건 · 검토 완료 1건')
+            expect(self.page.locator('#pending-badge')).to_have_text('2')
+            self.page.locator('#inbox-send').click()
+            expect(self.page.locator('#pending-badge')).to_have_text('1')
+            expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(1)
+            expect(self.page.locator('#inbox-cards')).to_contain_text('Beta')
+            send.assert_called_once()
+            self.assertIn('Alpha', send.call_args.args[1])
+            self.assertNotIn('Beta', send.call_args.args[1])
         self.assertEqual(self.errors, [])
 
     def test_meshless_transform_animation_autoplays_and_scrubs(self):
@@ -1656,7 +1706,7 @@ class MCPServer(unittest.TestCase):
                 self.assertEqual(responses['ping']['result'], {})
                 tools = {tool['name']: tool['inputSchema'] for tool in responses[2]['result']['tools']}
                 self.assertEqual(set(tools), {'list_pending_reviews', 'get_asset_review', 'list_assets',
-                                              'get_hub_status', 'update_review_status'})
+                                              'get_hub_status', 'update_review_status', 'request_asset_review'})
                 self.assertEqual(tools['update_review_status']['required'], ['asset_id_or_path', 'status'])
                 row, = mcp_result(responses[3])['reviews']
                 self.assertEqual((row['asset_id'], row['path'], row['status'], row['note'], row['tags'], row['sent_at']),
@@ -1939,6 +1989,64 @@ class AIIntegration(HTTPFixture):
         self.assertCountEqual(final.splitlines(), ['original', 'left', 'right'])
         self.assertIn(final, versions)
         self.assertEqual(self.counts(), (1, 1))
+
+    def test_review_inbox_partial_review_sends_only_reviewed_items_and_keeps_waiting(self):
+        queued, _ = self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id=self.alpha, summary='실루엣과 재질 확인 부탁'),
+            dict(asset_id=self.beta, summary='손잡이 두께 확인 부탁'),
+        ]))
+        self.assertEqual((queued['inbox_count'], queued['inbox_waiting_count'], queued['inbox_reviewed_count']), (2, 2, 0))
+
+        inbox_all = self.get('/api/review-inbox', scope='all')
+        self.assertEqual(len(inbox_all['items']), 2)
+        self.assertEqual({row['inbox_state'] for row in inbox_all['items']}, {'waiting'})
+
+        # Review only Alpha (approved!) and leave Beta untouched.
+        saved_alpha, headers = self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', notes='좋아요 통과'))
+        self.assertEqual(headers.get('X-Asset-Hub-Inbox-Count'), '2')
+        self.assertEqual(headers.get('X-Asset-Hub-Inbox-Waiting-Count'), '1')
+        self.assertEqual(headers.get('X-Asset-Hub-Inbox-Reviewed-Count'), '1')
+        self.assertEqual(headers.get('X-Asset-Hub-Badge-Count'), '2')
+
+        # Sending reviewed inbox items must deliver ONLY Alpha, keeping Beta waiting in inbox.
+        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
+        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as dispatch:
+            sent = self.deliver(status='inbox_reviewed', unsent_only=True, target_id='21')
+        self.assertEqual(sent['sent_count'], 1)
+        self.assertEqual((sent['inbox_count'], sent['inbox_waiting_count'], sent['inbox_reviewed_count']), (1, 1, 0))
+        prompt = dispatch.call_args.args[1]
+        self.assertIn('Alpha', prompt)
+        self.assertIn('승인', prompt)
+        self.assertIn('좋아요 통과', prompt)
+        self.assertNotIn('Beta', prompt)
+        self.assertIn('미확인 애셋 1건', prompt)
+
+        # Re-requesting an already-approved asset and approving it again still marks it reviewed.
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='2차 재확인')]))
+        self.assertEqual(self.get('/api/review-inbox', scope='waiting')['inbox_waiting_count'], 2)
+        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', notes='좋아요 통과',
+                                                 base_updated_at=saved_alpha['updated_at']))
+        reviewed = self.get('/api/review-inbox', scope='reviewed')
+        self.assertEqual([row['asset_id'] for row in reviewed['items']], [self.alpha])
+
+        # Dismissing Beta removes it from the inbox.
+        dismissed, _ = self.request('/api/review-inbox/dismiss', 'POST', dict(asset_ids=[self.beta]))
+        self.assertEqual((dismissed['dismissed'], dismissed['inbox_count'], dismissed['inbox_waiting_count']), (1, 1, 0))
+
+    def test_mcp_request_asset_review_queues_and_lists_inbox_scopes(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        reply, = mcp_exchange(command, [mcp_call(1, 'request_asset_review', items=[
+            dict(asset_id_or_path=self.alpha, summary='MCP 검토 요청 A'),
+            dict(asset_id_or_path=self.beta, summary='MCP 검토 요청 B'),
+        ])])
+        payload = mcp_result(reply)
+        self.assertEqual((payload['inbox_count'], payload['inbox_waiting_count'], payload['inbox_hash']), (2, 2, '#inbox'))
+        self.save(self.beta, 'changes', notes='색감 더 밝게')
+        listed, = mcp_exchange(command, [mcp_call(2, 'list_pending_reviews', status='inbox_reviewed')])
+        rows = mcp_result(listed)['reviews']
+        self.assertEqual([row['asset_id'] for row in rows], [self.beta])
+        self.assertEqual(rows[0]['inbox_state'], 'reviewed')
 
 
 if __name__ == '__main__':

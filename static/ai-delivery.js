@@ -1,4 +1,5 @@
 import {attachmentKinds} from './review-attachments.js';
+import {makeInboxPanel} from './review-inbox.js';
 
 const $ = id => document.getElementById(id);
 const clients = {
@@ -7,23 +8,19 @@ const clients = {
 };
 const pendingStatuses = new Set(['changes', 'hold']);
 
-export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, beforeSend, countsChanged}) {
+export function makeAIDelivery({
+  api, jsonPost, el, button, pressed, dot, fileURL, copy, notify,
+  beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved,
+}) {
   const dialog = $('pending-dialog'), select = $('ai-target'), filters = $('pending-filters');
   const main = $('pending'), send = $('pending-send'), copyPrompt = $('pending-markdown-copy'), mark = $('pending-mark-sent');
   const cards = $('pending-cards'), preview = $('pending-preview'), refresh = $('ai-refresh');
   const tabs = $('mcp-tabs'), panel = $('mcp-panel'), mcpCopy = $('mcp-copy'), snippet = $('mcp-snippet');
-  let scope = 'pending', count = 0, revision = 0, queueRequest = 0, targetRequest = 0;
-  let rows = [], selected = '', copied = null, working = false, configs = {}, client = 'omp';
+  const modeTabs = $('ai-mode-tabs'), inboxPanelEl = $('ai-panel-inbox'), deliveryPanelEl = $('ai-panel-delivery');
 
-  function setCounts(data, expected = revision) {
-    if (expected !== revision) return;
-    revision++;
-    count = data.unsent_count;
-    const badge = $('pending-badge'); badge.hidden = !count; badge.textContent = count;
-    main.setAttribute('aria-label', count ? `AI 전달, 전달 대기 ${count}건` : 'AI 전달');
-    $('pending-count').textContent = `전달 대기 ${count}건 · 수정요청·보류 ${data.pending_count}건`;
-    countsChanged(count);
-  }
+  let mode = 'delivery', scope = 'pending', count = 0, inboxCount = 0, inboxWaiting = 0, inboxReviewed = 0, badgeCount = 0;
+  let revision = 0, queueRequest = 0, targetRequest = 0;
+  let rows = [], selected = '', copied = null, working = false, configs = {}, client = 'omp';
 
   function activeQueue() { return dialog.open && !$('pending-queue').hidden; }
 
@@ -35,6 +32,66 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
     if (message) notify(message, error);
   }
 
+  function showCopyPreview(text) {
+    preview.value = text;
+    preview.hidden = false;
+    preview.focus();
+    preview.select();
+  }
+
+  function hideCopyPreview() { preview.hidden = true; }
+
+  const inbox = makeInboxPanel({
+    api, jsonPost, el, button, pressed, dot, fileURL, copy,
+    beforeSend, jumpToAsset, openEditor, onReviewSaved,
+    getTarget: () => select.value,
+    isOpen: () => activeQueue() && mode === 'inbox',
+    closeDialog: () => dialog.close(),
+    onCounts: data => setCounts(data),
+    feedback,
+    showCopyPreview,
+    hideCopyPreview,
+    isWorking: () => working,
+    setWorking: value => { working = value; },
+    syncControls: () => controls(),
+  });
+
+  function setCounts(data, expected = revision) {
+    if (expected !== revision) return;
+    revision++;
+    count = Number(data.unsent_count) || 0;
+    inboxCount = Number(data.inbox_count) || 0;
+    inboxWaiting = Number(data.inbox_waiting_count) || 0;
+    inboxReviewed = Number(data.inbox_reviewed_count) || 0;
+    badgeCount = data.badge_count !== undefined
+      ? Number(data.badge_count) || 0
+      : Math.max(count, inboxCount);
+
+    const badge = $('pending-badge');
+    badge.hidden = !badgeCount;
+    badge.textContent = badgeCount;
+
+    const inboxTabBadge = $('ai-tab-inbox-count');
+    inboxTabBadge.hidden = !inboxCount;
+    inboxTabBadge.textContent = inboxCount;
+
+    const deliveryTabBadge = $('ai-tab-delivery-count');
+    deliveryTabBadge.hidden = !count;
+    deliveryTabBadge.textContent = count;
+
+    const summary = inboxWaiting
+      ? `AI 전달, 검토 대기 ${inboxWaiting}건 확인`
+      : badgeCount ? `AI 전달, 전달 대기 ${badgeCount}건` : 'AI 전달';
+    main.setAttribute('aria-label', summary);
+    main.title = inboxWaiting
+      ? `AI가 요청한 검토 대기 ${inboxWaiting}건 열기`
+      : badgeCount ? `AI에 ${badgeCount}건 바로 전달` : 'AI 검토 대기 · 전달함 열기';
+
+    $('pending-count').textContent = `전달 대기 ${count}건 · 수정요청·보류 ${data.pending_count}건`;
+    inbox.updateCounts(data);
+    countsChanged(count);
+  }
+
   function controls() {
     main.disabled = working;
     send.disabled = working || !select.value || !rows.some(row => !row.sent_at && pendingStatuses.has(row.status));
@@ -43,6 +100,27 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
     mark.hidden = !copied;
     mark.disabled = working;
     for (const item of cards.querySelectorAll('button')) item.disabled = working || item.dataset.send !== undefined && !select.value;
+    inbox.updateControls();
+  }
+
+  function setMode(nextMode, load = true) {
+    mode = nextMode === 'inbox' ? 'inbox' : 'delivery';
+    for (const tab of modeTabs.children) {
+      const active = tab.dataset.mode === mode;
+      tab.setAttribute('aria-selected', active);
+      tab.tabIndex = active ? 0 : -1;
+    }
+    inboxPanelEl.hidden = mode !== 'inbox';
+    deliveryPanelEl.hidden = mode !== 'delivery';
+    $('pending-raw').hidden = mode !== 'delivery';
+    clearCopy();
+    inbox.clearCopy();
+    $('pending-feedback').textContent = '';
+    if (load && activeQueue()) {
+      if (mode === 'inbox') inbox.loadList();
+      else loadQueue();
+    }
+    controls();
   }
 
   function showClient(key) {
@@ -154,17 +232,27 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
 
   function clearCopy() { copied = null; preview.hidden = true; }
 
-  function open() {
-    if (dialog.open) return;
+  function open(preferredMode = null) {
+    const initialMode = preferredMode || (inboxCount > 0 ? 'inbox' : 'delivery');
+    if (dialog.open) {
+      if (!$('pending-queue').hidden) setMode(initialMode, true);
+      return;
+    }
     scope = 'pending'; rows = []; cards.replaceChildren();
     $('pending-count').textContent = '리뷰 확인 중…';
     $('pending-empty').hidden = true;
     select.replaceChildren(); select.hidden = true; $('ai-connection-dot').dataset.status = 'unreviewed';
     for (const filter of filters.children) pressed(filter, filter.dataset.status === scope);
-    $('pending-title').textContent = 'AI 연결 · 전달함';
-    $('pending-queue').hidden = false; $('pending-feedback').textContent = ''; $('pending-raw').hidden = false;
-    $('pending-raw').open = false; $('pending-text').value = ''; clearCopy(); controls(); dialog.showModal();
-    loadTargets(); loadQueue();
+    $('pending-title').textContent = 'AI 검토 · 전달';
+    $('pending-queue').hidden = false; $('pending-feedback').textContent = '';
+    $('pending-raw').open = false; $('pending-text').value = '';
+    inbox.reset('all');
+    clearCopy();
+    dialog.showModal();
+    setMode(initialMode, false);
+    loadTargets();
+    if (initialMode === 'inbox') inbox.loadList();
+    else loadQueue();
   }
 
   function showPreview(title, {markdown, machine}) {
@@ -190,7 +278,10 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
       if (result.sent_count) {
         clearCopy();
         feedback(`"${result.target_label}"로 리뷰 ${result.sent_count}건을 바로 전달했어요!`);
-        if (activeQueue()) await loadQueue();
+        if (activeQueue()) {
+          if (mode === 'inbox') await inbox.loadList();
+          else await loadQueue();
+        }
       } else if (direct) openFallback = true;
       else feedback('새로 전달할 리뷰가 없어요.');
     } catch (error) {
@@ -201,7 +292,7 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
       }
     } finally {
       working = false; controls();
-      if (openFallback) { open(); if (failure) feedback(failure, true); }
+      if (openFallback) { open(inboxCount > 0 ? 'inbox' : 'delivery'); if (failure) feedback(failure, true); }
     }
   }
 
@@ -217,12 +308,22 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
     finally { working = false; controls(); }
   }
 
-  main.onclick = () => runSend({status: 'pending', unsent_only: true}, true);
-  $('pending-open').onclick = open;
+  main.onclick = () => {
+    if (inboxWaiting > 0) return open('inbox');
+    if (inboxReviewed > 0 || count > 0) return runSend({status: 'actionable', unsent_only: true}, true);
+    return open('delivery');
+  };
+  $('pending-open').onclick = () => open();
   $('pending-close').onclick = () => dialog.close();
   dialog.onclose = () => {
     if (dialog.open) return;
-    queueRequest++; targetRequest++; clearCopy();
+    queueRequest++; targetRequest++; clearCopy(); inbox.cancel();
+    if (location.hash === '#inbox') history.replaceState(null, '', location.pathname + location.search);
+  };
+  modeTabs.onclick = event => {
+    const choice = event.target.closest('button[data-mode]');
+    if (!choice || choice.dataset.mode === mode || working) return;
+    setMode(choice.dataset.mode, true);
   };
   refresh.onclick = loadTargets;
   select.onchange = () => {
@@ -246,12 +347,12 @@ export function makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL
       if (!activeQueue() || !result.prompt) return;
       copied = result.review_versions;
       if (await copy(result.prompt, '프롬프트를 복사했어요.')) feedback('프롬프트를 복사했어요. 붙여넣은 후 전달 완료로 표시하세요.');
-      else { preview.value = result.prompt; preview.hidden = false; preview.focus(); preview.select(); }
+      else showCopyPreview(result.prompt);
     } catch (error) { feedback(error.message, true); }
     finally { working = false; controls(); }
   };
   mark.onclick = () => markSent(copied);
   $('pending-copy').onclick = () => copy($('pending-text').value, '리뷰 JSON을 복사했어요.');
   controls();
-  return {setCounts, revision: () => revision, showPreview};
+  return {setCounts, open, revision: () => revision, showPreview};
 }

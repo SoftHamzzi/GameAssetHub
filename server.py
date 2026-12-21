@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import mimetypes
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -46,7 +48,8 @@ STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
-          '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js'}
+          '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
+          '/review-inbox.js': 'review-inbox.js'}
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg',
          '.flac': 'audio/flac', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
          '.obj': 'text/plain', '.mtl': 'text/plain', '.fbx': 'application/octet-stream', '.tga': 'image/x-tga',
@@ -60,6 +63,32 @@ MAX_IMAGE = 40 * 1024**2
 MAX_TEXT = 256 * 1024
 RESERVED = re.compile(r'(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])')
 TARGETS = {'root': '', 'concept': 'Concept', 'work': 'Work', 'render': 'Renders', 'export': 'Export', 'audio': 'Import'}
+TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')
+LOCAL_HOSTNAMES = frozenset(filter(None, ('127.0.0.1', 'localhost', socket.gethostname().lower())))
+
+
+def _allowed_host(host_header, port):
+    if not host_header:
+        return False
+    if ':' in host_header:
+        host, _, port_str = host_header.rpartition(':')
+        ts_https_proxy = host.lower().endswith('.ts.net') and port_str in ('443', '8443')
+        if port_str != str(port) and not ts_https_proxy:
+            return False
+    else:
+        host = host_header
+        if host.lower() not in LOCAL_HOSTNAMES and not (host.lower().endswith('.ts.net') and len(host) > len('.ts.net')):
+            return False
+    host_lower = host.lower()
+    if host_lower in LOCAL_HOSTNAMES:
+        return True
+    if host_lower.endswith('.ts.net') and len(host_lower) > len('.ts.net') and re.fullmatch(r'[a-z0-9.-]+', host_lower):
+        return True
+    try:
+        addr = ipaddress.ip_address(host.strip('[]'))
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private or addr in TAILSCALE_NET
 
 
 def safe_name(name):
@@ -315,18 +344,46 @@ def iso_time(value=None):
     return instant.isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
+def review_request_state(record):
+    req = record.get('review_request')
+    if not isinstance(req, dict) or req.get('active') is not True:
+        return None
+    if req.get('reviewed_at') and record.get('status') in ('approved', 'changes', 'hold'):
+        return 'reviewed'
+    return 'waiting'
+
+
 def review_event(previous, fields):
     event = {**fields, 'updated_at': iso_time()}
-    return {**previous, **event, 'sent_at': None, 'history': [*previous.get('history', [])[-9:], event]}
+    record = {**previous, **event, 'sent_at': None, 'history': [*previous.get('history', [])[-9:], event]}
+    req = previous.get('review_request')
+    if isinstance(req, dict) and req.get('active') is True:
+        next_req = dict(req)
+        next_req['reviewed_at'] = event['updated_at'] if fields['status'] in ('approved', 'changes', 'hold') else None
+        record['review_request'] = next_req
+    return record
 
 
 def review_counts(reviews):
-    pending = unsent = 0
+    pending = unsent = inbox = inbox_waiting = inbox_reviewed = badge = 0
     for review in reviews.values():
-        if review.get('status') in ('changes', 'hold'):
+        is_pending = review.get('status') in ('changes', 'hold')
+        is_unsent = is_pending and not review.get('sent_at')
+        if is_pending:
             pending += 1
-            unsent += not review.get('sent_at')
-    return dict(pending_count=pending, unsent_count=unsent)
+            unsent += is_unsent
+        state = review_request_state(review)
+        if state is not None:
+            inbox += 1
+            if state == 'waiting':
+                inbox_waiting += 1
+            else:
+                inbox_reviewed += 1
+        if is_unsent or state is not None:
+            badge += 1
+    return dict(pending_count=pending, unsent_count=unsent,
+                inbox_count=inbox, inbox_waiting_count=inbox_waiting,
+                inbox_reviewed_count=inbox_reviewed, badge_count=badge)
 
 
 class Hub:
@@ -514,7 +571,8 @@ class Hub:
                 raise HubError(409, '다른 곳에서 리뷰를 저장했습니다. 메모를 복사한 뒤 새로고침하세요.')
             fields = dict(status=status, notes=notes.strip(), tags=sorted({tag.strip() for tag in tags}),
                           starred=previous.get('starred') is True)
-            if previous and review_fields(previous) == fields:
+            completing_inbox = review_request_state(previous) == 'waiting' and status in ('approved', 'changes', 'hold')
+            if previous and review_fields(previous) == fields and not completing_inbox:
                 record = previous
             else:
                 record = reviews[asset.id] = review_event(previous, fields)
@@ -579,7 +637,8 @@ class Hub:
                         raise HubError(400, f'{asset_id}: 태그는 16개까지 추가할 수 있습니다.')
                     if tags != original_tags:
                         after['tags'] = sorted(tags)
-                if after != before:
+                completing_inbox = review_request_state(previous) == 'waiting' and after['status'] in ('approved', 'changes', 'hold')
+                if after != before or completing_inbox:
                     reviews[asset_id] = result[asset_id] = review_event(previous, after)
                     updated += 1
                 else:
@@ -587,6 +646,102 @@ class Hub:
             if updated:
                 self.write_reviews(reviews)
             return {'reviews': result, 'updated': updated, **review_counts(reviews)}
+
+    def request_reviews(self, items):
+        if not isinstance(items, list) or not 1 <= len(items) <= 200:
+            raise HubError(400, '검토 요청 애셋은 1~200개까지 등록할 수 있습니다.')
+        catalog = self.catalog()
+        normalized = []
+        seen = set()
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise HubError(400, '검토 요청 형식을 확인하세요.')
+            asset = catalog.asset(entry.get('asset_id'))
+            summary = entry.get('summary', '')
+            file_ref = entry.get('file')
+            if not isinstance(summary, str) or len(summary) > 1000:
+                raise HubError(400, '검토 요청 메모는 1,000자까지 입력하세요.')
+            if file_ref is not None:
+                if not isinstance(file_ref, str) or not file_ref.strip():
+                    raise HubError(400, '대표 파일 경로를 확인하세요.')
+                relative_parts(file_ref)
+                if not any(f['path'] == file_ref for f in asset.files):
+                    raise HubError(400, f'대표 파일이 애셋 안에 없습니다: {file_ref}')
+            if asset.id in seen:
+                continue
+            seen.add(asset.id)
+            normalized.append((asset, summary.strip(), file_ref))
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            now = iso_time()
+            queued = []
+            for asset, summary, file_ref in normalized:
+                previous = reviews.get(asset.id, {})
+                req = dict(active=True, summary=summary, file=file_ref, requested_at=now, reviewed_at=None)
+                record = {**review_fields(previous), **previous, 'review_request': req}
+                reviews[asset.id] = record
+                queued.append(dict(asset_id=asset.id, path=asset.folder_ref, summary=summary, file=file_ref, requested_at=now))
+            self.write_reviews(reviews)
+            return dict(queued=queued, **review_counts(reviews))
+
+    def dismiss_review_requests(self, data):
+        ids = self.review_asset_ids(data)
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            dismissed = 0
+            for asset_id in ids:
+                entry = reviews.get(asset_id)
+                req = entry.get('review_request') if isinstance(entry, dict) else None
+                if isinstance(req, dict) and req.get('active') is True:
+                    entry['review_request'] = {**req, 'active': False}
+                    dismissed += 1
+            if dismissed:
+                self.write_reviews(reviews)
+            return dict(dismissed=dismissed, **review_counts(reviews))
+
+    def review_inbox_rows(self, scope='all', *, catalog=None, reviews=None):
+        if scope not in ('all', 'waiting', 'reviewed'):
+            raise HubError(400, '검토 대기함 필터를 확인하세요.')
+        catalog = self.catalog() if catalog is None else catalog
+        reviews = self.reviews() if reviews is None else reviews
+        rows = []
+        for asset_id, record in reviews.items():
+            state = review_request_state(record)
+            if state is None or (scope != 'all' and state != scope):
+                continue
+            req = record['review_request']
+            fields = review_fields(record)
+            asset = catalog.assets.get(asset_id)
+            preview_file = req.get('file')
+            preview_kind = ''
+            if asset is not None:
+                chosen = next((f for f in asset.files if f['path'] == preview_file), None) if preview_file else None
+                if chosen is None:
+                    chosen = (next((f for f in asset.files if f['kind'] in ('model', 'image')), None)
+                              or (asset.files[0] if asset.files else None))
+                if chosen is not None:
+                    preview_file = chosen['path']
+                    preview_kind = chosen['kind']
+            rows.append(dict(
+                asset_id=asset_id,
+                name=asset.name if asset else asset_id.rsplit('/', 1)[-1],
+                path=asset.folder_ref if asset else asset_id,
+                category=asset.category if asset else '',
+                thumbnail=asset.summary(record)['thumbnail'] if asset else None,
+                preview_file=preview_file,
+                preview_kind=preview_kind,
+                status=fields['status'],
+                note=fields['notes'],
+                tags=fields['tags'],
+                updated_at=record.get('updated_at'),
+                sent_at=record.get('sent_at'),
+                inbox_state=state,
+                request_summary=req.get('summary', ''),
+                requested_at=req.get('requested_at'),
+                reviewed_at=req.get('reviewed_at'),
+                attachments=self.review_attachments(record),
+            ))
+        return sorted(rows, key=lambda r: (r['inbox_state'] == 'waiting', r['reviewed_at'] or r['requested_at'] or ''), reverse=True)
 
     def export_reviews(self, data):
         ids = self.review_asset_ids(data)
@@ -722,7 +877,7 @@ class Hub:
 
     def review_rows(self, status='pending', include_attachments=True, unsent_only=False, asset_ids=None,
                     *, catalog=None, reviews=None):
-        if status not in (*STATUSES, 'pending', 'all'):
+        if status not in (*STATUSES, 'pending', 'all', 'inbox', 'inbox_reviewed', 'actionable'):
             raise HubError(400, '전달할 리뷰 상태를 확인하세요.')
         catalog = self.catalog() if catalog is None else catalog
         reviews = self.reviews() if reviews is None else reviews
@@ -732,15 +887,32 @@ class Hub:
                 continue
             fields = review_fields(record)
             value = fields['status']
-            if value not in STATUSES or (status == 'pending' and value not in PENDING_STATUSES
-                                         or status not in ('all', 'pending') and status != value):
-                continue
-            if unsent_only and (value not in PENDING_STATUSES or record.get('sent_at')):
+            inbox_state = review_request_state(record)
+            if status == 'inbox':
+                if inbox_state is None:
+                    continue
+            elif status == 'inbox_reviewed':
+                if inbox_state != 'reviewed':
+                    continue
+                if unsent_only and record.get('sent_at'):
+                    continue
+            elif status == 'actionable':
+                ready_inbox = inbox_state == 'reviewed' and (not unsent_only or not record.get('sent_at'))
+                ready_pending = value in PENDING_STATUSES and (not unsent_only or not record.get('sent_at'))
+                if not (ready_inbox or ready_pending):
+                    continue
+            else:
+                if value not in STATUSES or (status == 'pending' and value not in PENDING_STATUSES
+                                             or status not in ('all', 'pending') and status != value):
+                    continue
+                if unsent_only and (value not in PENDING_STATUSES or record.get('sent_at')):
+                    continue
+            if value not in STATUSES:
                 continue
             asset = catalog.assets.get(asset_id)
             row = dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id, status=value,
                        note=fields['notes'], tags=fields['tags'], updated_at=record.get('updated_at'),
-                       sent_at=record.get('sent_at'))
+                       sent_at=record.get('sent_at'), inbox_state=inbox_state)
             if include_attachments:
                 row['attachments'] = self.review_attachments(record)
             rows.append(row)
@@ -760,6 +932,8 @@ class Hub:
                 entry = reviews.get(asset_id)
                 if entry is not None and entry.get('updated_at') == version:
                     entry['sent_at'] = stamp
+                    if review_request_state(entry) == 'reviewed':
+                        entry['review_request'] = {**entry['review_request'], 'active': False, 'sent_at': stamp}
                     count += 1
             if count:
                 self.write_reviews(reviews)
@@ -769,9 +943,9 @@ class Hub:
         args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
-        unsent_only = data.get('unsent_only', status == 'pending')
+        unsent_only = data.get('unsent_only', status in ('pending', 'actionable'))
         ids, expected = data.get('asset_ids'), data.get('review_versions')
-        if (data.keys() - args or not isinstance(status, str) or status not in (*STATUSES, 'pending', 'all')
+        if (data.keys() - args or not isinstance(status, str) or status not in (*STATUSES, 'pending', 'all', 'inbox_reviewed', 'actionable')
                 or any(type(flag) is not bool for flag in (dry_run, mark_sent, unsent_only))
                 or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
                 or ('asset_ids' in data and (not isinstance(ids, list) or not ids
@@ -789,9 +963,11 @@ class Hub:
             reviews = self.reviews()
             rows = self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None, reviews=reviews)
             versions = {row['asset_id']: row['updated_at'] for row in rows}
-            prompt = build_prompt(rows)
+            counts_before = review_counts(reviews)
+            remaining_inbox = counts_before['inbox_waiting_count'] if status in ('inbox_reviewed', 'actionable') else 0
+            prompt = build_prompt(rows, remaining_inbox=remaining_inbox)
             result = dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
-                          review_versions=versions, **review_counts(reviews))
+                          review_versions=versions, **counts_before)
             if dry_run or not rows:
                 return dict(result, mode='dry_run' if dry_run else 'empty')
             if target_id is None:
@@ -1016,10 +1192,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def check_client(self):
-        host = f'127.0.0.1:{self.server.server_port}'
+        req_host = self.headers.get('Host', '')
         origin = self.headers.get('Origin')
-        if (self.client_address[0] not in ('127.0.0.1', '::1') or self.headers.get('Host') != host or
-                origin not in (None, f'http://{host}') or self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site')):
+        fetch_site = self.headers.get('Sec-Fetch-Site')
+        req_path = urlsplit(self.path).path
+        top_nav = (self.command in ('GET', 'HEAD') and not req_path.startswith('/api/') and
+                   self.headers.get('Sec-Fetch-Mode') == 'navigate' and
+                   self.headers.get('Sec-Fetch-Dest') in ('document', None))
+        if (self.client_address[0] not in ('127.0.0.1', '::1') or not _allowed_host(req_host, self.server.server_port) or
+                origin not in (None, f'http://{req_host}', f'https://{req_host}') or
+                (not top_nav and fetch_site in ('cross-site', 'same-site'))):
             raise HubError(403, '이 주소는 루프백에서만 사용할 수 있습니다.')
         if self.command in ('POST', 'DELETE') and self.headers.get('X-Asset-Hub') != '1':
             raise HubError(403, '허브에서 보낸 요청만 허용됩니다.')
@@ -1139,9 +1321,24 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/review':
                     record, counts = hub.save_review(self.read_body())
                     self.send_json(200, record, X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
-                                   X_Asset_Hub_Pending_Count=str(counts['pending_count']))
+                                   X_Asset_Hub_Pending_Count=str(counts['pending_count']),
+                                   X_Asset_Hub_Inbox_Count=str(counts['inbox_count']),
+                                   X_Asset_Hub_Inbox_Waiting_Count=str(counts['inbox_waiting_count']),
+                                   X_Asset_Hub_Inbox_Reviewed_Count=str(counts['inbox_reviewed_count']),
+                                   X_Asset_Hub_Badge_Count=str(counts['badge_count']))
                 elif path == '/api/ai/send':
                     self.send_json(200, hub.ai_send(self.read_body()))
+                elif path == '/api/review-inbox':
+                    body = self.read_body()
+                    items = body.get('items')
+                    if items is None and 'asset_ids' in body:
+                        ids = body.get('asset_ids')
+                        if not isinstance(ids, list):
+                            raise HubError(400, '애셋 목록 형식을 확인하세요.')
+                        items = [dict(asset_id=item, summary=body.get('summary', ''), file=body.get('file')) for item in ids]
+                    self.send_json(200, hub.request_reviews(items))
+                elif path == '/api/review-inbox/dismiss':
+                    self.send_json(200, hub.dismiss_review_requests(self.read_body()))
                 elif path == '/api/reviews/batch':
                     self.send_json(200, hub.batch_reviews(self.read_body()))
                 elif path == '/api/reviews/export':
@@ -1252,6 +1449,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/reviews':
                 reviews = hub.reviews()
                 self.send_json(200, dict(reviews=hub.review_rows(query.get('status', 'pending'), reviews=reviews),
+                                         **review_counts(reviews)))
+            elif path == '/api/review-inbox':
+                reviews = hub.reviews()
+                self.send_json(200, dict(items=hub.review_inbox_rows(query.get('scope', 'all'), reviews=reviews),
                                          **review_counts(reviews)))
             elif path == '/api/reviews/pending':
                 self.send_json(200, {k: v for k, v in sorted(hub.reviews().items()) if v.get('status') == 'changes'})

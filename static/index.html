@@ -35,9 +35,9 @@
           <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
         </div>
       </div>
-      <div class="ai-split" role="group" aria-label="AI 리뷰 전달">
-        <button id="pending" class="primary" title="AI에 검토 대기 리뷰 바로 전달">AI 전달</button>
-        <button id="pending-open" class="primary" aria-label="AI 연결 · 전달함 열기" aria-haspopup="dialog" title="AI 연결 · 전달함 열기">▾</button>
+      <div class="ai-split" role="group" aria-label="AI 검토 · 전달">
+        <button id="pending" class="primary" title="AI 검토 대기 확인 또는 리뷰 바로 전달">AI 전달</button>
+        <button id="pending-open" class="primary" aria-label="AI 검토 대기 · 전달함 열기" aria-haspopup="dialog" title="AI 검토 대기 · 전달함 열기">▾</button>
         <span id="pending-badge" aria-hidden="true" hidden></span>
       </div>
     </div>
@@ -126,25 +126,39 @@
     <header class="compare-head studio-head">
       <div class="studio-identity"><span class="eyebrow">이미지 스튜디오</span><h2 id="studio-title"></h2><small id="studio-resolution"></small></div>
       <div class="actions studio-nav"><button id="studio-prev" class="square" title="이전 이미지 (←)" aria-label="이전 이미지">‹</button><span id="studio-count" class="counter"></span><button id="studio-next" class="square" title="다음 이미지 (→)" aria-label="다음 이미지">›</button></div>
-      <div class="actions studio-view-tools"><button id="studio-fit">화면에 맞춤</button><button id="studio-actual" title="실제 픽셀 크기">1:1</button><span id="studio-zoom" class="counter"></span><button id="studio-crop">✂ 영역 따기</button></div>
+      <div class="actions studio-view-tools">
+        <button id="studio-fit" class="studio-icon-btn" title="화면에 맞춤 (0)" aria-label="화면에 맞춤"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg></button>
+        <button id="studio-actual" title="실제 픽셀 크기 (1)" aria-label="실제 픽셀 크기">1:1</button>
+        <span id="studio-zoom" class="counter"></span>
+        <button id="studio-crop" class="studio-icon-btn" title="영역 따기" aria-label="영역 따기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2"/></svg></button>
+      </div>
       <div class="actions"><button id="studio-draw" class="primary" aria-pressed="false">그리기 / 수정</button><button id="studio-close" class="quiet square" aria-label="이미지 닫기" autofocus>×</button></div>
     </header>
     <div class="actions image-options" id="studio-inspect"><small id="studio-inspect-info"></small></div>
     <div class="studio-tools" id="studio-tools" hidden>
-      <div class="actions" id="studio-pens" aria-label="그리기 도구">
-        <button data-tool="v" title="보기 / 이동 (V)">이동 <kbd>V</kbd></button><button data-tool="b" title="브러시 (B)">브러시 <kbd>B</kbd></button>
-        <button data-tool="a" title="화살표 (A) · Shift를 누르면 직선">화살표 <kbd>A</kbd></button><button data-tool="r" title="사각형 (R)">사각형 <kbd>R</kbd></button>
-        <button data-tool="o" title="원 / 타원 (O)">타원 <kbd>O</kbd></button><button data-tool="t" title="텍스트 메모 (T)">텍스트 <kbd>T</kbd></button>
-        <button data-tool="i" title="스포이드 (I)">스포이드 <kbd>I</kbd></button><button data-tool="e" title="지우개 (E)">지우개 <kbd>E</kbd></button>
-      </div>
       <div class="actions studio-settings">
+        <div class="actions studio-icon-group" id="studio-pens" aria-label="그리기 도구">
+          <button data-tool="v" class="studio-icon-btn" title="보기 / 이동 (V)" aria-label="보기 / 이동"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg></button>
+          <button data-tool="b" class="studio-icon-btn" title="브러시 (B)" aria-label="브러시"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L11 16l-4 1 1-4Z"/><path d="M7 17c-1.5 0-3 1.2-3 3 1.8 0 3.5-.8 4-2"/></svg></button>
+          <button data-tool="a" class="studio-icon-btn" title="화살표 (A) · Shift 직선" aria-label="화살표"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5M11 5h8v8"/></svg></button>
+          <button data-tool="r" class="studio-icon-btn" title="사각형 (R)" aria-label="사각형"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
+          <button data-tool="o" class="studio-icon-btn" title="원 / 타원 (O)" aria-label="원 / 타원"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg></button>
+          <button data-tool="t" class="studio-icon-btn" title="텍스트 메모 (T)" aria-label="텍스트 메모"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
+          <button data-tool="i" class="studio-icon-btn" title="스포이드 (I)" aria-label="스포이드"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5a2.1 2.1 0 0 0-3 0l-2 2-1.5-1.5-1.5 1.5 1.5 1.5-7 7V19h3.5l7-7 1.5 1.5 1.5-1.5L17 10.5l2-2a2.1 2.1 0 0 0 0-3Z"/></svg></button>
+          <button data-tool="e" class="studio-icon-btn" title="지우개 (E)" aria-label="지우개"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20H9l-6-6a2 2 0 0 1 0-2.8l8.5-8.5a2 2 0 0 1 2.8 0l7 7a2 2 0 0 1 0 2.8L13.8 20M8.5 8.5l7 7"/></svg></button>
+        </div>
+        <span class="studio-sep" aria-hidden="true"></span>
         <div id="studio-swatches" class="actions" aria-label="빠른 색상">
           <button data-color="#ff4757" style="--swatch:#ff4757" aria-label="빨강" title="빨강"></button><button data-color="#ffd43b" style="--swatch:#ffd43b" aria-label="노랑" title="노랑"></button><button data-color="#2ed573" style="--swatch:#2ed573" aria-label="초록" title="초록"></button><button data-color="#1e90ff" style="--swatch:#1e90ff" aria-label="파랑" title="파랑"></button><button data-color="#ffffff" style="--swatch:#ffffff" aria-label="흰색" title="흰색"></button><button data-color="#111318" style="--swatch:#111318" aria-label="검정" title="검정"></button>
         </div>
         <input id="studio-color" type="color" value="#ff4757" title="사용자 색상" aria-label="사용자 색상">
         <label>굵기 <input id="studio-size" type="range" min="2" max="64" value="8"><output id="studio-size-value" for="studio-size">8 px</output></label>
         <label>불투명도 <input id="studio-opacity" type="range" min="10" max="100" value="100"><output id="studio-opacity-value" for="studio-opacity">100%</output></label>
-        <div class="actions studio-history"><button id="studio-undo" title="실행 취소 (Ctrl+Z)">실행 취소</button><button id="studio-redo" title="다시 실행 (Ctrl+Y)">다시 실행</button><button id="studio-clear">모두 지우기</button></div>
+        <div class="actions studio-history">
+          <button id="studio-undo" class="studio-icon-btn" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+          <button id="studio-redo" class="studio-icon-btn" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg></button>
+          <button id="studio-clear" class="studio-icon-btn" title="모두 지우기" aria-label="모두 지우기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
+        </div>
       </div>
       <label id="studio-note-field" class="studio-note" hidden>텍스트 메모 <input id="studio-note" maxlength="100" placeholder="메모를 입력한 뒤 이미지 위를 누르세요"></label>
     </div>
@@ -180,7 +194,7 @@
     </div>
   </dialog>
   <dialog id="pending-dialog" class="pending-dialog" aria-labelledby="pending-title">
-    <header class="compare-head"><h2 id="pending-title">AI 연결 · 전달함</h2><button id="pending-close" class="quiet square" aria-label="전달함 닫기" autofocus>×</button></header>
+    <header class="compare-head"><h2 id="pending-title">AI 검토 · 전달</h2><button id="pending-close" class="quiet square" aria-label="전달함 닫기" autofocus>×</button></header>
     <div class="handoff-body">
       <div id="pending-queue" class="handoff-queue">
         <div class="ai-connection">
@@ -189,30 +203,53 @@
           <p id="ai-connection-message" role="status"></p>
           <button id="ai-refresh" class="quiet square" title="AI 연결 새로고침" aria-label="AI 연결 새로고침">↻</button>
         </div>
-        <div class="handoff-bar">
-          <div id="pending-filters" class="segmented" role="group" aria-label="리뷰 상태 필터">
-            <button data-status="pending" aria-pressed="true">전달함</button><button data-status="changes" aria-pressed="false">수정요청</button>
-            <button data-status="hold" aria-pressed="false">보류</button><button data-status="all" aria-pressed="false">전체 리뷰</button>
+        <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" aria-label="AI 작업 보기">
+          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-selected="false">검토 대기 <span id="ai-tab-inbox-count" class="tab-badge" hidden></span></button>
+          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-selected="true">전달함 <span id="ai-tab-delivery-count" class="tab-badge" hidden></span></button>
+        </div>
+        <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox" hidden>
+          <div class="handoff-bar">
+            <div id="inbox-filters" class="segmented" role="group" aria-label="검토 상태 필터">
+              <button data-scope="all" aria-pressed="true">전체</button>
+              <button data-scope="waiting" aria-pressed="false">미확인</button>
+              <button data-scope="reviewed" aria-pressed="false">검토 완료</button>
+            </div>
+            <span id="inbox-count" role="status"></span>
           </div>
-          <span id="pending-count" role="status"></span>
-        </div>
-        <p id="pending-empty" class="muted" hidden>이 보기에 저장된 리뷰가 없어요.</p>
-        <div id="pending-cards" class="handoff-cards"></div>
-        <div class="actions ai-deliver-actions">
-          <button id="pending-send" class="primary">지금 바로 AI에 전달</button>
-          <button id="pending-markdown-copy">프롬프트 복사</button>
-          <button id="pending-mark-sent" class="quiet" hidden>복사한 리뷰 전달 완료</button>
-        </div>
+          <p id="inbox-empty" class="muted" hidden>AI가 검토 요청한 애셋이 아직 없어요.</p>
+          <div id="inbox-cards" class="handoff-cards inbox-cards"></div>
+          <div class="actions ai-deliver-actions">
+            <button id="inbox-send" class="primary">검토한 항목 AI 전달</button>
+            <button id="inbox-copy-prompt">검토 결과 복사</button>
+            <button id="inbox-mark-sent" class="quiet" hidden>복사한 결과 전달 완료</button>
+          </div>
+        </section>
+        <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery">
+          <div class="handoff-bar">
+            <div id="pending-filters" class="segmented" role="group" aria-label="리뷰 상태 필터">
+              <button data-status="pending" aria-pressed="true">전달함</button><button data-status="changes" aria-pressed="false">수정요청</button>
+              <button data-status="hold" aria-pressed="false">보류</button><button data-status="all" aria-pressed="false">전체 리뷰</button>
+            </div>
+            <span id="pending-count" role="status"></span>
+          </div>
+          <p id="pending-empty" class="muted" hidden>이 보기에 저장된 리뷰가 없어요.</p>
+          <div id="pending-cards" class="handoff-cards"></div>
+          <div class="actions ai-deliver-actions">
+            <button id="pending-send" class="primary">지금 바로 AI에 전달</button>
+            <button id="pending-markdown-copy">프롬프트 복사</button>
+            <button id="pending-mark-sent" class="quiet" hidden>복사한 리뷰 전달 완료</button>
+          </div>
+          <details id="mcp-setup"><summary>MCP 연결 설정</summary>
+            <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
+            <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
+            <div id="mcp-panel" role="tabpanel">
+              <p id="mcp-location" class="section-info"></p>
+              <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
+              <button id="mcp-copy">설정 복사</button>
+            </div>
+          </details>
+        </section>
         <p id="pending-feedback" class="section-info" role="status"></p>
-        <details id="mcp-setup"><summary>MCP 연결 설정</summary>
-          <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
-          <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
-          <div id="mcp-panel" role="tabpanel">
-            <p id="mcp-location" class="section-info"></p>
-            <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
-            <button id="mcp-copy">설정 복사</button>
-          </div>
-        </details>
       </div>
       <textarea id="pending-preview" rows="6" readonly aria-label="직접 복사할 채팅용 수정 지시" hidden></textarea>
       <details id="pending-raw"><summary>기계용 JSON 보기 / 복사</summary>

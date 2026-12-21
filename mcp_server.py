@@ -13,7 +13,7 @@ from server import Hub, STATUSES, review_counts, review_fields
 
 VERSIONS = ('2025-03-26', '2024-11-05')
 REVIEW_STATUSES = list(STATUSES)
-SCOPES = [*REVIEW_STATUSES, 'pending', 'all']
+SCOPES = [*REVIEW_STATUSES, 'pending', 'all', 'inbox', 'inbox_reviewed']
 SORTS = ['mtime-desc', 'mtime-asc', 'name-asc', 'name-desc', 'size-desc', 'size-asc', 'status']
 MAX_FRAME = 8 * 1024 * 1024
 
@@ -36,7 +36,7 @@ def tool(name, description, properties=None, required=()):
 ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-relative folder/file, or absolute local path.')
 TOOLS = [
     tool('list_pending_reviews', 'List saved reviews, with local attachment paths and delivery timestamps.', {
-        'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; all includes every saved status.'),
+        'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; inbox/inbox_reviewed inspect AI review requests; all includes every saved status.'),
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
     tool('get_asset_review', 'Read full catalog metadata, the saved review, and local attachments.',
@@ -45,6 +45,15 @@ TOOLS = [
         'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
         'note': {'type': ['string', 'null'], 'maxLength': 12000, 'default': None}, 'append_note': boolean(False),
     }, ('asset_id_or_path', 'status')),
+    tool('request_asset_review', 'Queue one or more assets in the top-right AI review inbox for user inspection.', {
+        'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
+                             'description': 'Single asset ID or path to queue.'},
+        'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
+        'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
+                 'description': 'Optional preferred project-relative file path to focus first.'},
+        'items': {'type': ['array', 'null'], 'maxItems': 200, 'default': None,
+                  'description': 'Batch list of {asset_id_or_path, summary?, file?} entries.'},
+    }),
     tool('list_assets', 'Search the catalog by folder, file kind, name, path, or review tag.', {
         'folder': string(default='', maxLength=4096), 'kind': string(default='', maxLength=64),
         'query': string(default='', maxLength=512), 'sort': string(enum=SORTS, default='mtime-desc'),
@@ -66,12 +75,13 @@ def tool_arguments(schema, supplied):
         raise RPCError(-32602, 'Unexpected tool arguments')
     if set(schema.get('required', ())) - supplied.keys():
         raise RPCError(-32602, 'Missing required tool arguments')
-    types = {'string': str, 'boolean': bool, 'integer': int, 'null': type(None)}
+    types = {'string': str, 'boolean': bool, 'integer': int, 'null': type(None), 'array': list}
     for name, value in supplied.items():
         spec = schema['properties'][name]
         allowed = spec['type'] if isinstance(spec['type'], list) else [spec['type']]
         if (type(value) not in [types[kind] for kind in allowed] or 'enum' in spec and value not in spec['enum'] or
                 isinstance(value, str) and not spec.get('minLength', 0) <= len(value) <= spec.get('maxLength', MAX_FRAME) or
+                isinstance(value, list) and len(value) > spec.get('maxItems', MAX_FRAME) or
                 type(value) is int and not spec.get('minimum', value) <= value <= spec.get('maximum', value)):
             raise RPCError(-32602, f'Invalid argument: {name}')
     return supplied
@@ -126,6 +136,34 @@ class Tools:
         asset_id = self.asset_id(self.catalog(), asset_id_or_path)
         record = self.hub.update_review_status(asset_id, status, note, append_note)
         return dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
+
+    def request_asset_review(self, asset_id_or_path=None, summary='', file=None, items=None):
+        catalog = self.catalog()
+        raw = []
+        if items is not None:
+            if not items:
+                raise HubError(400, 'Provide at least one item in items.')
+            for entry in items:
+                if not isinstance(entry, dict) or not isinstance(entry.get('asset_id_or_path'), str):
+                    raise HubError(400, 'Each item must be an object with asset_id_or_path.')
+                raw.append((entry['asset_id_or_path'], entry.get('summary', ''), entry.get('file')))
+        elif asset_id_or_path is not None:
+            raw.append((asset_id_or_path, summary, file))
+        else:
+            raise HubError(400, 'Provide asset_id_or_path or items.')
+        normalized = []
+        for ref, note, file_ref in raw:
+            aid = self.asset_id(catalog, ref)
+            resolved_file = None
+            if file_ref is not None:
+                norm_file = self.relative_ref(file_ref)
+                matched = next((f['path'] for f in catalog.assets[aid].files if os.path.normcase(f['path']) == norm_file), None)
+                if matched is None:
+                    raise HubError(400, f'File is not inside {aid}: {file_ref}')
+                resolved_file = matched
+            normalized.append(dict(asset_id=aid, summary=note, file=resolved_file))
+        result = self.hub.request_reviews(normalized)
+        return {**result, 'inbox_hash': '#inbox'}
 
     @staticmethod
     def review(record):

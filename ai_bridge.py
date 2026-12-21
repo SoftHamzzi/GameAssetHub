@@ -126,7 +126,7 @@ def send_to_tern(block_id, prompt):
     return target
 
 
-def build_prompt(reviews):
+def build_prompt(reviews, *, remaining_inbox=0):
     if not reviews:
         return ''
     lines = [f'# GameAssetHub 리뷰 {len(reviews)}건', '아래 애셋 리뷰를 확인하고 요청 사항을 검토해 주세요.']
@@ -137,6 +137,8 @@ def build_prompt(reviews):
         for item in review['attachments']:
             note = label(item.get('note'))
             lines.append(f'   - {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}' + (f' ({note})' if note else ''))
+    if remaining_inbox:
+        lines.extend(('', f'※ 검토 대기함에 아직 미확인 애셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
     lines.extend(('', '`game-asset-hub` MCP 도구로 리뷰를 읽고 상태를 업데이트할 수도 있습니다.'))
     return '\n'.join(lines)
 
