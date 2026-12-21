@@ -293,6 +293,7 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .license-title {padding:4px 7px;background:var(--surface);font-size:10px}
 .license-box pre {margin:0;padding:6px 7px;max-height:150px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;font:10px/1.4 Consolas,monospace}
 .inspector-footer {flex:none;display:grid;gap:5px;padding:6px 9px;border-top:1px solid var(--border)}
+.inspector-open-folder {margin-inline-start:auto}
 .inspector-footer small {font-size:10px;color:var(--muted)}
 .inspector-footer [data-state=ready] {color:var(--ok)}
 .inspector-footer [data-state=invalid] {color:var(--danger)}

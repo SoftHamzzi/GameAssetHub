@@ -135,11 +135,11 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
   function paintFooter() {
     const address = folder?.path ?? file?.folder ?? local?.path;
     const controls = el('div', 'actions');
-    if (address) controls.append(setIconButton(button('', () => action('folder', address)), 'folderOpen', '폴더 열기'));
     if (!folder && file?.media_url) {
       const download = setIconButton(el('a', 'button quiet'), 'download', '파일 다운로드');
       download.href = fileURL(file.path) + '?download=1'; controls.append(download);
     }
+    if (address) controls.append(setIconButton(button('', () => action('folder', address), 'inspector-open-folder'), 'folderOpen', '폴더 열기'));
     footer.replaceChildren(controls, sync);
   }
   function updateReview(data, error) {
