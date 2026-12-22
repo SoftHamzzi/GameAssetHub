@@ -983,7 +983,7 @@ assert.deepEqual(order('name-asc', {kind: 'model', starred: true, reviews: new S
 assert.deepEqual(order('name-asc', {kind: 'text', starred: true}), []);
 assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
 """
-        result = subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script, module],
+        result = subprocess.run(['node', '--input-type=module', '-e', script, module],
                                 input=json.dumps(self.get('/api/assets')['assets']), text=True,
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2041,7 +2041,7 @@ assert.equal(detectLanguage(['ko-KR', 'ja']), 'ko');
 assert.equal(detectLanguage(['fr', 'zhx', 'ru']), 'en');
 assert.equal(detectLanguage([]), 'en');
 """
-        subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script, module],
+        subprocess.run(['node', '--input-type=module', '-e', script, module],
                        check=True, capture_output=True, timeout=5)
 
 
@@ -2230,7 +2230,7 @@ assert.equal(unsaved.match, undefined);
 assert.match(String(unsaved.notice), /모델이 .*Unbound_inner_pile_001.*해당 파일이 없어요.*이미지가 파일로 저장되지/);
 assert.doesNotMatch(String(referencedTexture([texture], 'Carpet2.png').notice), /파일로 저장되지/);
 """
-        result = subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script,
+        result = subprocess.run(['node', '--input-type=module', '-e', script,
                                  (HERE / 'static/model-assets.js').as_uri()], capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
