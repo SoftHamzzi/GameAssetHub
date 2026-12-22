@@ -91,7 +91,8 @@ No Tern connection is required for manual copy or MCP. Tern discovery uses the w
 An AI can ask you to look at its work instead of waiting for you to find it. It calls the MCP tool `request_asset_review` (or `POST /api/review-inbox`) with the asset and a short note, and the asset shows up under **AI 전달 → 검토 대기** with the red badge.
 
 - Each card shows the AI's note and lets you choose **승인** (Approve), **수정요청** (Changes requested), or **보류** (Hold), write the review, and save without leaving the dialog. Click the thumbnail, asset name, or path to open the asset in the catalog.
-- **+ 사진 첨부**, paste, or drop adds numbered previews to the card exactly as in the review panel. **✎ 스케치** opens the image, or the 3D view where you pick an angle with **✎ 이 각도 스케치**; saving the sketch brings you back to the card with its `#N` in the note.
+- Both editors show the AI's request. The AI's suggested picks start checked and marked **추천** (Recommended); after saving, your picks take precedence. Open **+ 메모 수정** on a lettered option, even when it is unchecked. **기타** (Other) has one text field and no separate note. Enter or Escape closes an option note to a short preview; Shift+Enter adds a line. **리뷰 저장** saves the whole review. **이유** (Reason) is available even without options. Previous review memos stay visible and read-only.
+- Use the paperclip, paste, or drop to put numbered photo references in an option note or the reason. The pencil opens the image or 3D view for a sketch and puts its `#N` back in the same field.
 - **검토한 N건 AI 전달** sends only the cards you have reviewed and tells the AI how many requests are still unreviewed. **저장 후 바로 전송** saves and sends one card. **×** on a card removes the request without reviewing it.
 
 For local automation, `GET /api/review-inbox?scope=all|waiting|reviewed` lists requests, `POST /api/review-inbox` queues `{"items":[{"asset_id":...,"summary":...,"file":...}]}`, and `POST /api/review-inbox/dismiss` takes `{"asset_ids":[...]}`. `POST /api/ai/send` accepts the statuses `inbox_reviewed` (reviewed requests) and `actionable` (those plus unsent reviews).
@@ -118,6 +119,12 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, use the dialog's native TOML snippet if editing `config.toml` directly. The MCP process uses Python 3.11+ with no packages to install. It accepts standard newline-delimited JSON and `Content-Length`-framed stdio on MCP `2024-11-05` or `2025-03-26`. Config lookup is `--config`, then `GAMEASSETHUB_CONFIG`, then `hub_config.json` under `--root` or beside the script. Pass `--root` if the web server uses `--repo-root`; the generated snippets preserve the web server's active project and state settings.
 
 The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
+
+`request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Supply them on the single-asset call or separately in each `items` entry.
+
+When a request or review has choice data, `list_pending_reviews` returns `choice` on its row, and `get_asset_review` returns it under `review.choice`: `question`, `options`, `picked`, `other`, `reason`, and `recommended` (always an array). `option_notes` maps lettered options to text. An older separate Other note is appended to `other` when the review is read. `other_checked` is true if Other was selected without text. The previous memo stays separate and can still be updated through MCP's `note` argument. AI delivery includes the picks, recommendations, notes, reason, and picture refs.
+
+Saving a changed approval, change request, or hold with a pick or text answer appends a UTF-8 JSON line to `taste_log.jsonl` in the hub state directory. The optional `option_images` maps option-note keys to project-relative attachment paths; images referenced in the reason or Other text follow the focused file in `images`. An unchanged save does not append. `get_hub_status` reports `config.taste_log`.
 
 ## Keyboard shortcuts
 

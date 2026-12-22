@@ -30,6 +30,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   const folders = new Map();
   let tree = [], history = [], cursor = -1, current, shown = [], selected = null, sourceFiles = [], anchor;
   let listing, renderer, queueRun, cacheEpoch = '', queued = new Map();
+  let filterFiles, filterRequest, matchingFolders;
   const failed = new Set();
   let active = null;
   const observer = new IntersectionObserver(entries => {
@@ -92,11 +93,13 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
 
   function setTree(items) {
     tree = items; folders.clear();
-    function visit(nodes, legacy = '') {
+    filterFiles = filterRequest = matchingFolders = undefined;
+    function visit(nodes, legacy = '', parent = null) {
       for (const node of nodes) {
         const label = node.library === 'art_docs' && !legacy ? 'ArtDocs' : node.name;
         node.legacy = legacy ? `${legacy}/${label}` : label;
-        folders.set(node.path, node); visit(node.children, node.legacy);
+        node.parent = parent;
+        folders.set(node.path, node); visit(node.children, node.legacy, node.path);
       }
     }
     visit(tree);
@@ -112,8 +115,10 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     function group(nodes) {
       const list = el('ul');
       for (const node of nodes) {
+        if (matchingFolders && !matchingFolders.has(node.path)) continue;
         const item = el('li'), row = el('div', 'tree-row'), open = expanded.has(node.path);
-        if (node.children.length) {
+        const hasChildren = matchingFolders ? node.children.some(child => matchingFolders.has(child.path)) : node.children.length;
+        if (hasChildren) {
           const toggle = setIconButton(button('', () => {
             if (open) expanded.delete(node.path); else expanded.add(node.path);
             paintTree();
@@ -131,7 +136,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         go.title = node.path; pressed(go, active);
         if (active) activeFolder = go;
         row.append(go); item.append(row);
-        if (open && node.children.length) item.append(group(node.children));
+        if (open && hasChildren) item.append(group(node.children));
         list.append(item);
       }
       return list;
@@ -202,7 +207,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       }
       if (local.hero && !index.has(local.hero.path)) index.set(local.hero.path, local.hero);
       for (const crumb of local.breadcrumbs) expanded.add(crumb.path);
-      paintNav(); paintTree(moved); paint();
+      paintNav(); paint(moved);
       if (!choose) return;
       const pathToSelect = preferred || (preserve ? selected : null);
       const folder = local.folders.find(f => f.path === pathToSelect);
@@ -292,7 +297,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     entry.append(menu); watch(open, folder ? {folder: file} : {id: file.asset_id, file}, menu);
     return entry;
   }
-  function paint() {
+  function paint(reveal = false) {
     if (!current) return;
     const focus = grid.contains(document.activeElement) ? document.activeElement : null;
     const focusedPath = focus?.closest('[data-entry]')?.dataset.entry;
@@ -308,16 +313,39 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       return (dir === 'desc' ? -result : result) || compare(a, b);
     };
     shown = sourceFiles.filter(file => matches(file, owner(file.asset_id), terms)).sort(sortRows);
-    const folders = flatScope || narrowed() ? [] :
-      current.folders.filter(folder => terms.every(term => folder.path.toLocaleLowerCase().includes(term))).sort(sortRows);
+    matchingFolders = undefined;
+    if (narrowed() || terms.length) {
+      if (filterFiles) {
+        matchingFolders = new Set();
+        for (const file of filterFiles) {
+          if (!matchingFolders.has(file.folder) && matches(file, owner(file.asset_id), terms)) {
+            for (let path = file.folder; path != null && !matchingFolders.has(path); path = folders.get(path)?.parent) {
+              matchingFolders.add(path);
+            }
+          }
+        }
+      } else if (!filterRequest) {
+        const request = filterRequest = api('/api/folder-filter-index');
+        request.then(files => {
+          if (filterRequest !== request) return;
+          filterFiles = files; paint();
+        }, error => {
+          if (filterRequest !== request) return;
+          filterRequest = undefined; notify(error.message, true);
+        });
+      }
+    }
+    paintTree(reveal === true);
+    const visibleFolders = current.recent || flatScope && !matchingFolders ? [] :
+      current.folders.filter(folder => !matchingFolders || matchingFolders.has(folder.path)).sort(sortRows);
     const fragment = document.createDocumentFragment(), now = Date.now() / 1000;
     function heading(name, count) {
       const band = el('h3', 'file-group', name);
       band.append(el('small', '', `${count}개`)); fragment.append(band);
     }
     haltThumbs();
-    if (grouped && shown.length && folders.length) heading('폴더', folders.length);
-    for (const folder of folders) fragment.append(card(folder, {folder: true, now}));
+    if (grouped && shown.length && visibleFolders.length) heading('폴더', visibleFolders.length);
+    for (const folder of visibleFolders) fragment.append(card(folder, {folder: true, now}));
     if (grouped && shown.length) {
       const groups = [[], [], []];
       for (const file of shown) groups[file.kind === 'model' || file.kind === 'blend' ? 0 : file.kind === 'image' ? 1 : 2].push(file);
@@ -332,7 +360,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     } else {
       for (const file of shown) fragment.append(card(file, {showParent, now}));
     }
-    if (!shown.length && !folders.length) fragment.append(el('p', 'empty', '표시할 파일이나 폴더가 없습니다.'));
+    if (!shown.length && !visibleFolders.length) fragment.append(el('p', 'empty', '표시할 파일이나 폴더가 없습니다.'));
     grid.replaceChildren(fragment);
     paintSelection();
     if (focusedPath) grid.querySelector(`[data-entry="${CSS.escape(focusedPath)}"] .${focus.classList[0]}`)?.focus({preventScroll: true});

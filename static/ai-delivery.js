@@ -244,6 +244,22 @@ export function makeAIDelivery({
     state.append(statusDot, document.createTextNode(`${statusDot.title} · ${delivery}`));
     const name = el('strong', '', row.path); name.title = row.asset_id; head.append(name, state);
     card.append(head);
+    const choice = row.choice;
+    if (choice) {
+      const answer = el('div', 'handoff-notes');
+      if (choice.question) answer.append(el('p', '', choice.question));
+      const notes = choice.option_notes ?? {};
+      for (const {key, label} of choice.options) {
+        const selected = choice.picked.includes(key), recommended = choice.recommended.includes(key);
+        const note = Object.hasOwn(notes, key) ? notes[key] : '';
+        answer.append(el('p', '', `${key} ${label} (${selected ? '선택' : '미선택'}${recommended ? ', 추천' : ''})${note ? `: ${note}` : ''}`));
+      }
+      if (choice.other || choice.other_checked) {
+        answer.append(el('p', '', `기타 (선택)${choice.other ? `: ${choice.other}` : ''}`));
+      }
+      if (choice.reason) answer.append(el('p', '', `이유: ${choice.reason}`));
+      if (answer.childElementCount) card.append(answer);
+    }
     if (row.note) card.append(el('p', 'handoff-notes', row.note));
     if (row.attachments.length) {
       const list = el('div', 'handoff-thumbs');

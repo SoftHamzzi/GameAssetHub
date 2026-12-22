@@ -10,7 +10,7 @@ import sys
 from ai_bridge import BLOCK_ID
 from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, catalog_signature, read_json, relative_parts
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
-from server import Hub, STATUSES, review_counts, review_fields
+from server import Hub, OPTION_KEY, REQUEST_CHOICE_FIELDS, STATUSES, choice_for, review_counts, review_fields
 
 VERSIONS = ('2025-03-26', '2024-11-05')
 REVIEW_STATUSES = list(STATUSES)
@@ -35,12 +35,25 @@ def tool(name, description, properties=None, required=()):
 
 
 ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-relative folder/file, or absolute local path.')
+REQUEST_FIELDS = {
+    'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
+    'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
+             'description': 'Optional preferred project-relative file path to focus first.'},
+    'question': string(maxLength=2000, description='Optional question for the reviewer.'),
+    'options': dict(type='array', minItems=2, maxItems=8,
+                    items=dict(type='object', required=['key', 'label'], additionalProperties=False,
+                               properties=dict(key=string(pattern=f'^{OPTION_KEY.pattern}$'),
+                                               label=string(minLength=1, maxLength=500)))),
+    'recommended': {'type': ['array', 'string', 'null'], 'maxLength': 16, 'maxItems': 8,
+                    'items': string(pattern=f'^{OPTION_KEY.pattern}$'),
+                    'description': 'Recommended option keys, preselected and marked in the editor. A single key or null is also accepted.'},
+}
 TOOLS = [
-    tool('list_pending_reviews', 'List saved reviews, with local attachment paths and delivery timestamps.', {
+    tool('list_pending_reviews', 'List saved reviews, structured choices, local attachment paths, and delivery timestamps.', {
         'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; inbox/inbox_reviewed inspect AI review requests; all includes every saved status.'),
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
-    tool('get_asset_review', 'Read full catalog metadata, the saved review, and local attachments.',
+    tool('get_asset_review', 'Read full catalog metadata, the saved review and its structured choice, and local attachments.',
          {'asset_id_or_path': ASSET_REF}, ('asset_id_or_path',)),
     tool('update_review_status', 'Set a review status and optionally replace or append its note.', {
         'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
@@ -49,11 +62,11 @@ TOOLS = [
     tool('request_asset_review', 'Queue one or more assets in the top-right AI review inbox for user inspection.', {
         'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
                              'description': 'Single asset ID or path to queue.'},
-        'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
-        'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
-                 'description': 'Optional preferred project-relative file path to focus first.'},
-        'items': {'type': ['array', 'null'], 'maxItems': 200, 'default': None,
-                  'description': 'Batch list of {asset_id_or_path, summary?, file?} entries.'},
+        **REQUEST_FIELDS,
+        'items': {'type': ['array', 'null'], 'minItems': 1, 'maxItems': 200, 'default': None,
+                  'description': 'Batch of asset review requests; each item may set its own question, options and recommendation.',
+                  'items': dict(type='object', properties={'asset_id_or_path': ASSET_REF, **REQUEST_FIELDS},
+                                required=['asset_id_or_path'], additionalProperties=False)},
     }),
     tool('list_assets', 'Search the catalog by folder, file kind, name, path, or review tag.', {
         'folder': string(default='', maxLength=4096), 'kind': string(default='', maxLength=64),
@@ -123,7 +136,8 @@ class Tools:
         return matches[0]
 
     def list_pending_reviews(self, status='changes', include_attachments=True, unsent_only=False):
-        return {'reviews': self.hub.review_rows(status, include_attachments, unsent_only, catalog=self.catalog())}
+        return {'reviews': self.hub.review_rows(status, include_attachments, unsent_only,
+                                               catalog=self.catalog(), include_choice=True)}
 
     def get_asset_review(self, asset_id_or_path):
         catalog = self.catalog()
@@ -138,31 +152,27 @@ class Tools:
         record = self.hub.update_review_status(asset_id, status, note, append_note)
         return dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
 
-    def request_asset_review(self, asset_id_or_path=None, summary='', file=None, items=None):
+    def request_asset_review(self, asset_id_or_path=None, summary='', file=None, items=None, **choice):
+        if items is None and asset_id_or_path is not None:
+            items = [dict(asset_id_or_path=asset_id_or_path, summary=summary, file=file, **choice)]
+        if not isinstance(items, list) or not items:
+            raise HubError(400, 'Provide asset_id_or_path or a nonempty list of items.')
         catalog = self.catalog()
-        raw = []
-        if items is not None:
-            if not items:
-                raise HubError(400, 'Provide at least one item in items.')
-            for entry in items:
-                if not isinstance(entry, dict) or not isinstance(entry.get('asset_id_or_path'), str):
-                    raise HubError(400, 'Each item must be an object with asset_id_or_path.')
-                raw.append((entry['asset_id_or_path'], entry.get('summary', ''), entry.get('file')))
-        elif asset_id_or_path is not None:
-            raw.append((asset_id_or_path, summary, file))
-        else:
-            raise HubError(400, 'Provide asset_id_or_path or items.')
         normalized = []
-        for ref, note, file_ref in raw:
-            aid = self.asset_id(catalog, ref)
-            resolved_file = None
+        for entry in items:
+            if not isinstance(entry, dict) or not isinstance(entry.get('asset_id_or_path'), str):
+                raise HubError(400, 'Each item must be an object with asset_id_or_path.')
+            aid = self.asset_id(catalog, entry['asset_id_or_path'])
+            file_ref, resolved_file = entry.get('file'), None
             if file_ref is not None:
+                if not isinstance(file_ref, str):
+                    raise HubError(400, 'File must be a path string.')
                 norm_file = self.relative_ref(file_ref)
-                matched = next((f['path'] for f in catalog.assets[aid].files if os.path.normcase(f['path']) == norm_file), None)
-                if matched is None:
+                resolved_file = next((f['path'] for f in catalog.assets[aid].files if os.path.normcase(f['path']) == norm_file), None)
+                if resolved_file is None:
                     raise HubError(400, f'File is not inside {aid}: {file_ref}')
-                resolved_file = matched
-            normalized.append(dict(asset_id=aid, summary=note, file=resolved_file))
+            normalized.append(dict(asset_id=aid, summary=entry.get('summary', ''), file=resolved_file,
+                                   **{key: entry[key] for key in REQUEST_CHOICE_FIELDS if key in entry}))
         # The stdio MCP process inherits the originating Tern pane from its client.
         pane = os.environ.get('TERN_PANE', '')
         result = self.hub.request_reviews(normalized, requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
@@ -170,8 +180,11 @@ class Tools:
 
     @staticmethod
     def review(record):
-        return {**record, **review_fields(record), 'note': record.get('notes', ''),
-                'sent_at': record.get('sent_at'), 'updated_at': record.get('updated_at')}
+        result = {**record, **review_fields(record), 'note': record.get('notes', ''),
+                  'sent_at': record.get('sent_at'), 'updated_at': record.get('updated_at')}
+        if (choice := choice_for(record)) is not None:
+            result['choice'] = choice
+        return result
 
     def list_assets(self, folder='', kind='', query='', sort='mtime-desc', limit=50):
         folder = self.relative_ref(folder) if folder else ''
@@ -217,6 +230,7 @@ class Tools:
                     asset_count=len(catalog.assets), counts=catalog.counts(), **review_counts(hub.reviews()),
                     config={**hub.config(), 'config_path': str(hub.config_path) if hub.config_path else None,
                             'state_dir': str(paths.state_dir), 'review_store': str(hub.review_path(read=True)),
+                            'taste_log': str(hub.taste_log_path()),
                             'custom_dispatch': bool(paths.ai_dispatch)})
 
 

@@ -1,5 +1,6 @@
-import {attachmentChip, caretOf, clipboardImages, dropImageRef, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
+import {attachmentChip, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
+import {choiceDraft, choiceFields, choiceInput, choiceText, dropChoiceRef, previousReviewNote, reviewChoice, setChoiceText} from './studio-inspector.js';
 
 const $ = id => document.getElementById(id);
 const reviewChoices = [['approved', '승인'], ['changes', '수정요청'], ['hold', '보류']];
@@ -39,6 +40,7 @@ export function makeInboxPanel({
     for (const btn of cards.querySelectorAll('button')) {
       btn.disabled = busy || (btn.dataset.send !== undefined && !hasTarget);
     }
+    for (const choice of cards.querySelectorAll('.review-choice')) choice.inert = busy;
   }
 
   function clearCopy() { copied = null; hideCopyPreview(); }
@@ -46,24 +48,28 @@ export function makeInboxPanel({
   function draftFor(row) {
     let draft = drafts.get(row.asset_id);
     // A draft carried through a sketch round trip keeps its text; the sketch only moved the review version.
-    if (draft?.carry) draft.base = row.updated_at ?? null;
-    else if (!draft || draft.base !== row.updated_at) {
+    if (draft?.carry && draft.requestedAt === row.requested_at) draft.base = row.updated_at ?? null;
+    else if (!draft || draft.base !== (row.updated_at ?? null) || draft.requestedAt !== row.requested_at) {
       draft = {
         status: row.inbox_state === 'reviewed' ? row.status : (row.status !== 'unreviewed' ? row.status : 'approved'),
         statusTouched: row.inbox_state === 'reviewed' || row.status !== 'unreviewed',
         notes: row.note ?? '',
         tags: [...(row.tags ?? [])],
         base: row.updated_at ?? null,
+        requestedAt: row.requested_at,
+        ...choiceDraft(row.choice, row.choice?.recommended, row.choice_saved),
       };
       drafts.set(row.asset_id, draft);
     }
     const refs = pendingRefs.get(row.asset_id);
     if (refs) {
       pendingRefs.delete(row.asset_id);
-      draft.notes = spliceRefs(draft.notes, refs, draft.caret?.start, draft.caret?.end).text;
+      const {key = '', caret} = draft.sketch ?? {};
+      setChoiceText(draft, key, spliceRefs(choiceText(draft, key), refs, caret?.start, caret?.end).text);
+      draft.activeField = key;
       if (!draft.statusTouched) { draft.status = 'changes'; draft.statusTouched = true; }
     }
-    draft.carry = false; draft.caret = null;
+    draft.carry = false; draft.sketch = null;
     return draft;
   }
 
@@ -76,9 +82,11 @@ export function makeInboxPanel({
       const saved = await api('/api/review', jsonPost({
         asset_id: row.asset_id,
         status: draft.status,
-        notes: draft.notes,
         tags: draft.tags,
         base_updated_at: draft.base,
+        base_requested_at: draft.requestedAt,
+        focused_file: row.preview_file ?? null,
+        ...choiceFields(draft),
       }), headers => {
         latestCounts = {
           unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
@@ -196,28 +204,15 @@ export function makeInboxPanel({
     paintChoices();
 
     const chips = el('div', 'attachment-chips inbox-attachments');
-    const note = el('textarea', 'inbox-note-input');
-    note.rows = 2;
-    note.dataset.pasteImages = '1';
-    note.placeholder = '리뷰 메모 입력 · 사진 붙여넣기(Ctrl+V)나 첨부로 #1 #2처럼 글 위치에 끼워넣을 수 있어요';
-    note.setAttribute('aria-label', `${row.name} 리뷰 메모`);
-    note.value = draft.notes;
-    note.oninput = () => { draft.notes = note.value; };
-    note.onkeydown = event => {
-      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-        event.preventDefault();
-        saveInline(row, draft, false);
-      }
-    };
     function paintStrip() {
       const list = row.attachments ?? [];
       chips.hidden = !list.length;
       chips.replaceChildren(...list.map((item, index) => {
-        const ref = `#${index + 1}`;
+        const ref = item.ref ?? `#${index + 1}`;
         return attachmentChip({el, button, fileURL, item, ref,
           view: () => openAttachments(list, index, row.asset_id),
-          insert: () => insertImageRef(note, ref),
-          remove: () => removeImage(item, index + 1)}).chip;
+          insert: () => insertImageRef(choiceInput(editor), ref),
+          remove: () => removeImage(item, Number(ref.slice(1)))}).chip;
       }));
     }
     function applyAttachments(result) {
@@ -232,7 +227,7 @@ export function makeInboxPanel({
       try {
         await beforeSend();
         applyAttachments(await removeAttachment(row.asset_id, item));
-        note.value = draft.notes = dropImageRef(note.value, number);
+        dropChoiceRef(editor, number);
         feedback(`${row.name}에서 첨부 #${number}을 삭제했어요.`);
       } catch (error) {
         feedback(error.message, true);
@@ -242,7 +237,7 @@ export function makeInboxPanel({
     }
     paintStrip();
 
-    async function attachImages(fileList, caret = null) {
+    async function attachImages(fileList, key, caret) {
       const images = filterImageFiles(fileList);
       if (!images.length) {
         feedback('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)만 첨부할 수 있어요.', true);
@@ -265,56 +260,35 @@ export function makeInboxPanel({
             paintChoices();
           }
           applyAttachments(lastResult);
-          insertImageRef(note, refs, caret);
-          feedback(`${row.name}에 사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
         }
       } catch (error) {
         feedback(error.message, true);
+        return;
       } finally {
         setWorking(false); syncControls();
       }
+      if (refs.length) {
+        insertImageRef(choiceInput(editor, key), refs, caret);
+        feedback(`${row.name}에 사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
+      }
     }
-
-    note.onpaste = event => {
-      const images = clipboardImages(event);
-      if (!images.length) return;
-      event.preventDefault();
-      attachImages(images, caretOf(note));
-    };
-    dropZone(editor, files => attachImages(files, caretOf(note)));
-
-    const filePicker = el('input');
-    filePicker.type = 'file';
-    filePicker.accept = 'image/png,image/jpeg,image/webp';
-    filePicker.multiple = true;
-    filePicker.hidden = true;
-    let savedCaret = null;
-    filePicker.onchange = () => {
-      const picked = [...filePicker.files];
-      filePicker.value = '';
-      if (picked.length) attachImages(picked, savedCaret);
-    };
 
     const saveRow = el('div', 'actions inbox-save-row');
-    const saveBtn = button('리뷰 저장', () => saveInline(row, draft, false), 'primary');
+    const save = () => saveInline(row, draft, false);
+    const saveBtn = button('리뷰 저장', save, 'primary');
     const saveSendBtn = button('저장 후 바로 전송', () => saveInline(row, draft, true), 'quiet');
     saveSendBtn.dataset.send = '';
-    const attachBtn = setIconButton(button('', () => { savedCaret = caretOf(note); filePicker.click(); }, 'quiet'),
-      'clip', '사진 첨부', '사진 첨부 · 메모 커서 위치에 #1 #2처럼 끼워넣기');
-    attachBtn.onmousedown = event => event.preventDefault();
-    saveRow.append(saveBtn, saveSendBtn, attachBtn, filePicker);
-    if (row.preview_file && ['image', 'model', 'blend'].includes(row.preview_kind)) {
-      // Leaves for the image or 3D view; saving the sketch there returns to this card with its #N in the note.
-      const sketchBtn = setIconButton(button('', async () => {
-        draft.carry = true; draft.caret = caretOf(note);
-        closeDialog();
-        await openEditor(row);
-      }, 'quiet'), 'pencil', '스케치', '스케치 · 저장하면 이 카드의 메모에 첨부됩니다');
-      sketchBtn.onmousedown = event => event.preventDefault();
-      saveRow.append(sketchBtn);
-    }
-
-    editor.append(choices, chips, note, saveRow);
+    saveRow.append(saveBtn, saveSendBtn);
+    const sketch = row.preview_file && ['image', 'model', 'blend'].includes(row.preview_kind) ? async (key, caret) => {
+      draft.carry = true; draft.sketch = {key, caret};
+      closeDialog();
+      await openEditor(row);
+    } : null;
+    const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save, remember() {}},
+      row.choice ?? {}, draft);
+    editor.append(choices);
+    if (draft.notes) editor.append(previousReviewNote(el, draft.notes));
+    editor.append(chips, answer, saveRow);
     card.append(editor);
     return card;
   }
@@ -331,7 +305,7 @@ export function makeInboxPanel({
       syncControls();
       const card = focusAsset && [...cards.children].find(node => node.dataset.asset === focusAsset);
       focusAsset = null;
-      if (card) { card.scrollIntoView({block: 'nearest'}); card.querySelector('textarea').focus(); }
+      if (card) { card.scrollIntoView({block: 'nearest'}); choiceInput(card)?.focus(); }
     } catch (error) {
       if (request === listRequest && isOpen()) feedback(error.message, true);
     }

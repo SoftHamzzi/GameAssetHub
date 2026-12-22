@@ -4,8 +4,8 @@ import {hubIcon, makeActions, setIconButton} from './actions-menu.js';
 import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
-import {makeInspector} from './studio-inspector.js';
-import {caretOf, clipboardImages, dropImageRef, filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
+import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
+import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 
 const $ = id => document.getElementById(id);
@@ -98,7 +98,12 @@ const studio = makeImageStudio({
         aiDelivery.returnSketch(assetId, ref);
         return 'close';
       }
-      if (detail?.id === assetId) insertImageRef($('review-notes'), ref);
+      const target = inspectorSketch;
+      inspectorSketch = null;
+      if (detail?.id === assetId) {
+        insertImageRef(choiceInput($('review-panel'), target?.id === assetId ? target.key : undefined),
+          ref, target?.id === assetId ? target.caret : null);
+      }
       return;
     }
     const next = {...file, ...result, size, name: result.path.split('/').at(-1),
@@ -124,7 +129,7 @@ function openImage(file = previewImage(), drawing = false) {
   if (file) studio.open(images(), file, attachmentOwner(file), drawing);
 }
 // Asset whose sketch was started from a review inbox card; saving it returns to that card.
-let inboxSketch = null;
+let inboxSketch = null, inspectorSketch = null;
 function openSketch(blob, file, kind, label) {
   const id = attachmentOwner(file);
   if (id) studio.open([{name: `${file.name} · ${label}`, blob, attachment: {kind, source: file.path}}], null, id, true);
@@ -134,14 +139,14 @@ const modelDialog = $('model-dialog');
 const activeModal = () => document.activeElement?.closest('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
 const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, notify, studio, action, dropZone,
   markupPrefix: () => markupPrefix,
-  note: () => $('review-notes'),
+  note: () => choiceInput($('review-panel')),
   onAttached(id, refs) {
-    if (detail?.id === id) insertImageRef($('review-notes'), refs);
+    if (detail?.id === id) insertImageRef(choiceInput($('review-panel')), refs);
   },
   onRemoved(id, number) {
-    const notes = detail?.id === id && $('review-notes');
-    const next = notes && dropImageRef(notes.value, number);
-    if (notes && next !== notes.value) { notes.value = next; notes.dispatchEvent(new Event('input', {bubbles: true})); }
+    if (detail?.id !== id) return;
+    if (drafts.has(id)) dropChoiceRef($('review-panel'), number);
+    else inspector.updateReview(detail);
   },
   change: changeAttachments, owner: () => {
     const modal = activeModal();
@@ -441,6 +446,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
   jumpToAsset: (id, path) => jumpToAsset(id, path),
   async openEditor(row) {
     await jumpToAsset(row.asset_id, row.preview_file);
+    inspectorSketch = null;
     inboxSketch = row.asset_id;
     if (selectedFile?.kind === 'image') openImage(selectedFile, true);
     else notify('각도를 잡고 연필 버튼으로 스케치한 뒤 저장하면 검토 카드로 돌아갑니다.');
@@ -604,12 +610,16 @@ function reviewExtra(title, ...content) {
 }
 
 function reviewSection(data) {
+  const req = data.review.review_request;
+  const request = req && (req.active || req.reviewed_at ||
+    (req.requested_at && req.requested_at === data.review.choice_requested_at)) ? req : {};
   const draft = drafts.get(data.id) ?? {status: data.review.status ?? 'unreviewed', notes: data.review.notes ?? '',
-    tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null};
+    tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
+    request, ...choiceDraft(data.review.choice, request.recommended, data.review.choice || request.reviewed_at)};
   function remember() {
     drafts.set(data.id, draft); stamp.dataset.saved = 'false'; stamp.textContent = '저장되지 않은 변경';
   }
-  const box = el('section', 'review-editor'), list = el('div', 'review-buttons'), notes = el('textarea', 'review-notes');
+  const box = el('section', 'review-editor'), list = el('div', 'review-buttons');
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
   list.role = 'group'; list.setAttribute('aria-label', '리뷰 상태');
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
@@ -625,43 +635,23 @@ function reviewSection(data) {
   });
   function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
   list.append(...statusButtons); renderStatus();
-  notes.value = draft.notes; notes.maxLength = 12000;
-  notes.placeholder = '관찰한 점, 수정할 부분을 적으세요. 사진 붙여넣기(Ctrl+V)로 #1 #2처럼 글 위치에 끼워넣을 수 있어요.';
-  notes.id = 'review-notes';
-  notes.dataset.pasteImages = '1';
-  const noteLabel = el('label', 'review-label', '리뷰 메모'); noteLabel.htmlFor = notes.id;
-  notes.oninput = () => {
-    draft.notes = notes.value;
-    if (draft.notes.trim() && draft.status === 'unreviewed') { draft.status = 'changes'; renderStatus(); }
-    remember();
-  };
   const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
-  async function attachIntoNotes(files, caret) {
+  async function attachIntoChoice(files, key, caret) {
     const images = filterImageFiles(files);
-    if (!images.length) return;
+    if (!images.length) { notify('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)만 첨부할 수 있어요.', true); return; }
     const refs = [];
+    remember();
     try {
       for (const file of images) {
         const result = await changeAttachments(data.id, () => attachments.upload(data.id, file, {kind: 'photo'}));
         refs.push(`#${result.markups.length}`);
       }
       if (detail?.id === data.id && refs.length) {
-        insertImageRef($('review-notes'), refs, caret);
-        notify(`사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
+        insertImageRef(choiceInput($('review-panel'), key), refs, caret);
+        notify(`사진 ${refs.join(', ')}을 첨부했어요.`);
       }
     } catch (error) { notify(error.message, true); }
   }
-  notes.onpaste = event => {
-    const images = clipboardImages(event);
-    if (!images.length) return;
-    event.preventDefault();
-    attachIntoNotes(images, caretOf(notes));
-  };
-  dropZone(notes, files => attachIntoNotes(files, caretOf(notes)));
-  const template = button('수정 메모 틀', () => {
-    if (!notes.value.trim()) { notes.value = '관찰:\n기대:\n수정할 점:'; notes.oninput(); }
-    notes.focus();
-  }, 'quiet');
   tagInput.placeholder = '태그 추가 (예: 재질)'; tagInput.maxLength = 32; tagInput.setAttribute('aria-label', '리뷰 태그');
   tagInput.value = draft.pendingTag;
   tagInput.oninput = () => { draft.pendingTag = tagInput.value; remember(); };
@@ -688,7 +678,9 @@ function reviewSection(data) {
   const save = actionButton('리뷰 저장', 'save-review', {save: () => {
     if (reviewBusy() || !addTag()) return;
     save.disabled = true;
-    const sent = {status: draft.status, notes: draft.notes, tags: [...draft.tags], base_updated_at: draft.base_updated_at};
+    const focused = data.files.find(file => file.path === selectedFile?.path);
+    const sent = {status: draft.status, tags: [...draft.tags], base_updated_at: draft.base_updated_at,
+      base_requested_at: draft.request.requested_at ?? null, focused_file: focused?.path ?? null, ...choiceFields(draft)};
     return writeReview(async () => {
       try {
         const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}), headers => aiDelivery.setCounts({
@@ -699,8 +691,11 @@ function reviewSection(data) {
           inbox_reviewed_count: Number(headers.get('X-Asset-Hub-Inbox-Reviewed-Count')),
           badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
         }));
-        const changedInFlight = draft.status !== sent.status || draft.notes !== sent.notes ||
-          draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim());
+        const currentChoice = choiceFields(draft);
+        const changedInFlight = draft.status !== sent.status ||
+          draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim()) ||
+          currentChoice.picked !== sent.picked || currentChoice.other !== sent.other || currentChoice.reason !== sent.reason ||
+          currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked;
         draft.base_updated_at = saved.updated_at; data.review = saved;
         if (!changedInFlight) {
           drafts.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
@@ -715,14 +710,30 @@ function reviewSection(data) {
   save.id = 'save-review';
   const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data, strip);
   const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', '이 에셋 수정 지시 복사');
-  const attach = attachments.zone(data.id, () => {
+  function startSketch(key, caret) {
+    inboxSketch = null;
+    remember();
+    inspectorSketch = {id: data.id, key, caret};
     if (selectedFile?.asset_id === data.id && stage.sketch(selectedFile.path)) return true;
     const image = previewImage();
-    if (!image || attachmentOwner(image) !== data.id) return false;
-    openImage(image, true); return true;
-  });
-  box.append(list, noteLabel, strip, notes, attach, markups, save, stamp, reviewExtra('태그와 리뷰 도구',
-    tags, tagLine, template, handoff));
+    if (image && attachmentOwner(image) === data.id) { openImage(image, true); return true; }
+    inspectorSketch = null;
+    return false;
+  }
+  const attach = attachments.zone(data.id, () => startSketch(draft.activeField, null));
+  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice,
+    sketch(key, caret) { if (!startSketch(key, caret)) notify('스케치할 사진이나 모델을 먼저 선택하세요.', true); },
+    remember() {
+      if (draft.status === 'unreviewed' && (draft.reason.trim() || draft.otherChecked ||
+          draft.picked.length || Object.values(draft.optionNotes).some(text => text.trim()))) {
+        draft.status = 'changes'; renderStatus();
+      }
+      remember();
+    }}, draft.request, draft);
+  box.append(list);
+  if (draft.request.summary) box.append(el('p', 'inbox-request-note', `AI 요청: ${draft.request.summary}`));
+  if (draft.notes) box.append(previousReviewNote(el, draft.notes));
+  box.append(strip, answer, markups, save, stamp, reviewExtra('태그와 리뷰 도구', tags, tagLine, attach, handoff));
   return box;
 }
 function linksSection(data) {

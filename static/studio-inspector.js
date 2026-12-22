@@ -1,10 +1,182 @@
 import {bytes} from './studio-browser.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
+import {caretOf, clipboardImages, dropImageRef} from './review-attachments.js';
 const $ = id => document.getElementById(id);
 const time = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
 const number = new Intl.NumberFormat('ko-KR', {maximumFractionDigits: 3});
 const colors = {0: 'Grayscale', 2: 'RGB', 3: 'Indexed', 4: 'Grayscale + Alpha', 6: 'RGBA'};
 const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|export[_. -]?report).*\.json$/i;
+const closeOption = new WeakMap();
+document.addEventListener('click', event => {
+  const control = event.target.closest('.review-choice-field, .review-note-link');
+  for (const option of document.querySelectorAll('.review-option[data-note-open]')) {
+    if (!option.contains(control)) closeOption.get(option)();
+  }
+});
+
+export function choiceDraft(choice, recommended, saved) {
+  return {picked: saved ? choice?.picked ?? [] : recommended ?? [], other: choice?.other ?? '', reason: choice?.reason ?? '',
+    otherChecked: Boolean(choice?.other || choice?.other_checked), optionNotes: choice?.option_notes ?? {}, activeField: '', openNote: null};
+}
+
+export function choiceFields(draft) {
+  return {picked: draft.picked, other: draft.otherChecked ? draft.other : '', reason: draft.reason,
+    option_notes: draft.optionNotes, other_checked: draft.otherChecked};
+}
+
+export function choiceInput(host, key = host?.querySelector('.review-choice')?.dataset.activeField ?? '') {
+  return host?.querySelector(`textarea[data-choice-field="${CSS.escape(key)}"]`);
+}
+
+export function choiceText(draft, key) {
+  return key ? (Object.hasOwn(draft.optionNotes, key) ? draft.optionNotes[key] : '') : draft.reason;
+}
+
+export function setChoiceText(draft, key, text) {
+  if (key) draft.optionNotes = {...draft.optionNotes, [key]: text};
+  else draft.reason = text;
+}
+
+export function dropChoiceRef(host, number) {
+  for (const field of host.querySelectorAll('textarea[data-choice-field], .review-other')) {
+    const next = dropImageRef(field.value, number);
+    if (next !== field.value) {
+      field.value = next;
+      field.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+  }
+}
+
+export function reviewChoice({el, button, dropZone, upload, sketch, remember, save}, {question, options, recommended}, draft) {
+  const box = el('div', 'review-choice'), picker = el('input');
+  box.dataset.activeField = draft.activeField;
+  picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp';
+  picker.multiple = true; picker.hidden = true;
+  picker.onclick = event => event.stopPropagation();
+  let pickTarget;
+  picker.onchange = () => {
+    const files = [...picker.files];
+    picker.value = '';
+    if (files.length) upload(files, pickTarget.key, pickTarget.caret);
+  };
+
+  function field(key, name, placeholder) {
+    const wrap = el('div', 'review-choice-field'), text = el('textarea');
+    text.rows = 2; text.maxLength = 2000; text.value = choiceText(draft, key);
+    text.placeholder = placeholder; text.dataset.choiceField = key; text.dataset.pasteImages = '1';
+    text.setAttribute('aria-label', name);
+    text.onfocus = () => { box.dataset.activeField = draft.activeField = key; };
+    text.oninput = () => { setChoiceText(draft, key, text.value); remember(); };
+    if (save) text.onkeydown = event => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); save(); }
+    };
+    text.onpaste = event => {
+      const files = clipboardImages(event);
+      if (files.length) { event.preventDefault(); upload(files, key, caretOf(text)); }
+    };
+    dropZone(text, files => upload(files, key, caretOf(text)));
+    const tools = el('div', 'actions'), photo = setIconButton(button('', () => {
+      pickTarget = {key, caret: caretOf(text)}; picker.click();
+    }, 'quiet'), 'clip', `${name} 사진 첨부`);
+    photo.onmousedown = event => event.preventDefault();
+    tools.append(photo);
+    if (sketch) {
+      const pen = setIconButton(button('', () => sketch(key, caretOf(text)), 'quiet'), 'pencil', `${name} 스케치`);
+      pen.onmousedown = event => event.preventDefault();
+      tools.append(pen);
+    }
+    wrap.append(text, tools);
+    return wrap;
+  }
+
+  if (options?.length) {
+    const choices = el('fieldset', 'review-choice-options');
+    choices.append(el('legend', '', question || '선택지'));
+    for (const {key, label} of options) {
+      const group = el('div', 'review-option'), mark = el('label'), check = el('input');
+      const title = `${key}  ${label}`;
+      const memo = field(key, `${title} 메모`, '이 선택지에 대해 더 적으세요. 사진도 붙여넣을 수 있어요.');
+      const text = memo.querySelector('textarea');
+      const preview = el('span', 'review-note-preview'), photos = el('small', 'review-note-photos');
+      const toggle = button('', () => showNote(true, true), 'review-note-link');
+      toggle.setAttribute('aria-label', `${title} 메모 수정`);
+      toggle.append(preview, photos);
+      check.type = 'checkbox'; check.checked = draft.picked.includes(key);
+      function paintPreview() {
+        const refs = new Set();
+        const line = text.value.replace(/(?<![\w#])#([0-9]+)\b/g, (match, digits) => {
+          const index = digits.replace(/^0+/, '');
+          if (!index) return match;
+          refs.add(index);
+          return '';
+        }).trim().replace(/\s+/g, ' ');
+        const chars = [...line];
+        preview.textContent = '+ ' + (chars.length > 38 ? `${chars.slice(0, 38).join('').trimEnd()}...` :
+          line || (refs.size ? '' : '메모 수정'));
+        photos.hidden = !refs.size;
+        photos.textContent = `사진 ${refs.size}장`;
+      }
+      function showNote(open, focus = false) {
+        if (open) {
+          const previous = choices.querySelector('.review-option[data-note-open]');
+          if (previous && previous !== group) closeOption.get(previous)();
+          draft.openNote = key;
+        } else if (draft.openNote === key) draft.openNote = null;
+        memo.hidden = !open; toggle.hidden = open;
+        group.toggleAttribute('data-note-open', open);
+        toggle.setAttribute('aria-expanded', String(open));
+        if (focus) (open ? text : toggle).focus();
+      }
+      closeOption.set(group, () => showNote(false));
+      text.addEventListener('input', paintPreview);
+      text.onkeydown = event => {
+        if (event.isComposing || event.key !== 'Escape' && event.key !== 'Enter') return;
+        event.stopPropagation();
+        if (event.key === 'Enter' && event.shiftKey) return;
+        event.preventDefault();
+        showNote(false, true);
+      };
+      check.onchange = () => {
+        const selected = new Set(draft.picked);
+        if (check.checked) selected.add(key);
+        else selected.delete(key);
+        draft.picked = options.map(option => option.key).filter(option => selected.has(option));
+        remember();
+      };
+      showNote(draft.openNote === key);
+      paintPreview();
+      mark.append(check, el('span', '', title));
+      if (recommended?.includes(key)) mark.append(el('small', 'choice-recommended', '추천'));
+      group.append(mark, toggle, memo); choices.append(group);
+    }
+    const group = el('div', 'review-option'), mark = el('label'), check = el('input'), other = el('textarea', 'review-other');
+    check.type = 'checkbox'; check.checked = draft.otherChecked;
+    other.rows = 1; other.value = draft.other; other.maxLength = Math.max(500, draft.other.length);
+    other.placeholder = '다른 선택을 적으세요'; other.setAttribute('aria-label', '기타 내용');
+    other.hidden = !check.checked;
+    other.oninput = () => { draft.other = other.value; remember(); };
+    check.onchange = () => {
+      draft.otherChecked = check.checked; other.hidden = !check.checked;
+      if (check.checked) other.focus();
+      remember();
+    };
+    mark.append(check, el('span', '', '기타'));
+    group.append(mark, other); choices.append(group);
+    box.append(choices);
+  } else if (question) {
+    box.append(el('p', 'inbox-request-note', question));
+  }
+  const reason = '이유 (한 줄이면 충분해요)';
+  box.append(el('span', 'review-label', reason),
+    field('', reason, '왜 이걸 골랐는지, 왜 다른 걸 버렸는지 한 줄'), picker);
+  return box;
+}
+
+export function previousReviewNote(el, note) {
+  const review = el('div', 'previous-review-note');
+  review.append(el('span', 'review-label', '이전 리뷰 메모'), el('p', '', note));
+  return review;
+}
 
 function gcd(a, b) { while (b) [a, b] = [b, a % b]; return a; }
 

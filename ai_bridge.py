@@ -225,6 +225,26 @@ def send_to_tern(block_id, prompt):
     return target
 
 
+def choice_lines(choice):
+    def memo(value):
+        return clean(value).strip().replace('\n', '\n   ')
+
+    if choice.get('question'):
+        yield f'질문: {memo(choice["question"])}'
+    notes = choice.get('option_notes', {})
+    for option in choice['options']:
+        key = option['key']
+        picked = '선택' if key in choice['picked'] else '미선택'
+        recommended = ', 추천' if key in choice['recommended'] else ''
+        note = memo(notes.get(key, ''))
+        yield f'{key} {memo(option["label"])} ({picked}{recommended})' + (f': {note}' if note else '')
+    if choice.get('other') or choice.get('other_checked'):
+        details = memo(choice['other'])
+        yield '기타 (선택)' + (f': {details}' if details else '')
+    if choice.get('reason'):
+        yield f'이유: {memo(choice["reason"])}'
+
+
 def build_prompt(reviews, *, remaining_inbox=0):
     if not reviews:
         return ''
@@ -232,11 +252,15 @@ def build_prompt(reviews, *, remaining_inbox=0):
     for index, review in enumerate(reviews, 1):
         path = clean(review['path']).replace('\n', ' ')
         note = clean(review['note']).strip().replace('\n', '\n   ') or '(없음)'
-        lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}', f'   메모: {note}'))
+        lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
+        if choice := review.get('choice'):
+            lines.extend(f'   {line}' for line in choice_lines(choice))
         for idx, item in enumerate(review['attachments'], 1):
-            note = label(item.get('note'))
+            attachment_note = label(item.get('note'))
             ref = item.get('ref') or f'#{idx}'
-            lines.append(f'   - [{ref}] {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}' + (f' ({note})' if note else ''))
+            lines.append(f'   - [{ref}] {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}'
+                         + (f' ({attachment_note})' if attachment_note else ''))
+        lines.append(f'   메모: {note}')
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 애셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
     lines.extend(('', '`game-asset-hub` MCP 도구로 리뷰를 읽고 상태를 업데이트할 수도 있습니다.'))

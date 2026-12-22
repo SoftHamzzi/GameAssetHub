@@ -89,7 +89,8 @@ Tern이 없어도 수동 복사와 MCP는 사용할 수 있습니다. Tern은 `t
 AI가 만든 결과를 사람이 찾아다니지 않아도 되도록, AI가 먼저 검토를 요청할 수 있습니다. AI가 MCP 도구 `request_asset_review`(또는 `POST /api/review-inbox`)로 애셋과 짧은 메모를 올리면 **AI 전달 → 검토 대기**에 카드가 생기고 빨간 배지가 뜹니다.
 
 - 카드에는 AI의 메모가 보입니다. 창을 벗어나지 않고 **승인**, **수정요청**, **보류**를 고르고 리뷰를 써서 저장합니다. 썸네일이나 애셋 이름, 경로를 누르면 목록에서 해당 애셋이 열립니다.
-- **+ 사진 첨부**, 붙여넣기, 끌어 놓기로 넣은 사진은 리뷰 패널과 똑같이 번호 붙은 미리보기로 뜹니다. **✎ 스케치**는 이미지를 열거나, 3D 화면에서 **✎ 이 각도 스케치**로 각도를 골라 그리게 합니다. 스케치를 저장하면 카드로 돌아오고 메모에 `#N`이 들어갑니다.
+- 대기함과 애셋 리뷰 탭에 AI 요청이 보입니다. 처음에는 AI가 고른 항목이 체크되고 **추천**으로 표시됩니다. 한 번 저장하면 내가 고른 상태가 다시 열립니다. A, B 같은 선택지는 체크하지 않아도 **+ 메모 수정**을 눌러 적을 수 있습니다. **기타**에는 별도 메모 없이 칸 하나에 적습니다. 선택지 메모는 Enter나 Esc로 접으면 한 줄 미리보기가 뜨고, Shift+Enter로 줄을 바꿉니다. 저장은 **리뷰 저장**으로 합니다. 선택지 없이도 **이유**를 남길 수 있고, 기존 리뷰 메모는 읽기 전용으로 남습니다.
+- 각 메모와 이유에서 클립 버튼, 붙여넣기, 끌어 놓기로 사진 번호를 넣을 수 있습니다. 연필 버튼으로 이미지나 3D 스케치를 저장하면 시작한 글 칸에 `#N`이 들어갑니다.
 - **검토한 N건 AI 전달**은 검토를 마친 카드만 보내고, 아직 보지 않은 요청이 몇 건인지 AI에게 알려 줍니다. **저장 후 바로 전송**은 카드 하나를 저장하고 바로 보냅니다. 카드의 **×**는 검토 없이 요청만 지웁니다.
 
 로컬 자동화에서는 `GET /api/review-inbox?scope=all|waiting|reviewed`로 요청을 보고, `POST /api/review-inbox`에 `{"items":[{"asset_id":...,"summary":...,"file":...}]}`를 보내 요청을 올리고, `POST /api/review-inbox/dismiss`에 `{"asset_ids":[...]}`를 보내 지웁니다. `POST /api/ai/send`의 `status`에는 `inbox_reviewed`(검토를 마친 요청)와 `actionable`(여기에 미전달 리뷰까지)을 쓸 수 있습니다.
@@ -116,6 +117,12 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 출력 대상은 `omp`, `claude`, `codex`, `cursor`, `generic`(기본)입니다. Codex의 `config.toml`을 직접 편집할 때는 MCP 연결 설정의 TOML을 복사하세요. MCP 서버는 Python 3.11 이상만 필요합니다. MCP `2024-11-05` 및 `2025-03-26`의 줄 구분 JSON과 `Content-Length` 프레이밍을 지원합니다. 설정은 `--config`, `GAMEASSETHUB_CONFIG`, `--root` 안이나 스크립트 옆의 `hub_config.json` 순서로 찾습니다. 웹 서버에서 `--repo-root`를 사용했다면 `--root`를 함께 지정하세요. MCP 연결 설정에서 복사한 내용에는 현재 프로젝트와 상태 경로가 반영됩니다.
 
 `game-asset-hub`의 도구는 `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `list_assets`, `get_hub_status`입니다. 웹과 같은 카탈로그와 리뷰 파일을 사용하므로, 로컬 애셋 정보를 읽고 리뷰를 변경해도 되는 클라이언트에만 연결하세요.
+
+`request_asset_review`는 `question`(질문), `options`(서로 다른 짧은 키 `A`, `B`, `C` 등을 담은 `{key, label}` 2~8개, `other`는 기타용), `recommended`(추천하는 키 배열, 키 하나도 허용, `null`은 추천 없음)를 선택적으로 받습니다. 애셋 하나를 요청할 때나 `items` 안의 각 항목에 넣을 수 있습니다.
+
+선택지나 답변이 있으면 `list_pending_reviews`의 각 항목 `choice`와 `get_asset_review`의 `review.choice`에서 `question`, `options`, `picked`, `other`, `reason`, `recommended`(항상 배열)를 읽을 수 있습니다. `option_notes`에는 A, B 같은 선택지의 메모만 담깁니다. 예전에 별도로 저장한 기타 메모는 읽을 때 `other` 내용 뒤에 붙습니다. 기타를 체크하고 내용은 비워 두면 `other_checked`가 `true`입니다. 기존 리뷰 메모는 별개이며 MCP의 `note`로 계속 수정할 수 있습니다. AI 전달에는 추천, 실제 선택, 각 메모, 이유와 사진 번호가 포함됩니다.
+
+선택이나 글 답변이 있는 리뷰를 승인, 수정요청, 보류로 변경해 저장하면 상태 폴더의 `taste_log.jsonl`에 UTF-8 JSON 한 줄이 추가됩니다. 항목별 메모에서 가리킨 사진은 `option_images`에 프로젝트 상대 경로로 쌓이고, 이유나 기타 내용에서 가리킨 사진은 `images`에서 대표 파일 경로 뒤에 들어갑니다. 변경 없이 다시 저장하면 추가하지 않습니다. `get_hub_status`의 `config.taste_log`에서 경로를 확인할 수 있습니다.
 
 ## 단축키
 

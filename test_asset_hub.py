@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
 from catalog import Catalog, HubError, Paths, read_json  # noqa: E402
-from server import MAX_IMAGE, MAX_TEXT, REVIEW_FILE, create_server, valid_png  # noqa: E402
+from server import MAX_IMAGE, MAX_TEXT, REVIEW_FILE, TASTE_LOG, create_server, valid_png  # noqa: E402
 from thumbnails import MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
 ART = 'Project/SourceArt'
@@ -1314,6 +1314,121 @@ class PreviewBrowser(HTTPFixture):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
 
+    def test_review_choices_and_recommendations_agree_in_both_editors(self):
+        from playwright.sync_api import expect
+
+        path = f'{ART}/Props/Recommendation/Review.png'
+        fixture(self.root, path, png((80, 90, 100)))
+        asset_id = 'Props/Recommendation'
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id=asset_id, summary='두 실루엣을 비교해 주세요.', file=path, question='어느 쪽이 좋은가요?',
+            options=[dict(key='A', label='둥근 모서리'), dict(key='B', label='넓은 바닥')], recommended=['A', 'B'])]))
+        self.open_preview(path)
+        self.page.locator('#review-tab').click()
+        inspector = self.page.locator('#review-panel')
+        expect(inspector.get_by_text('AI 요청: 두 실루엣을 비교해 주세요.')).to_be_visible()
+        expect(inspector.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
+        expect(inspector.get_by_role('checkbox', name=re.compile('^B '))).to_be_checked()
+        expect(inspector.get_by_text('추천', exact=True)).to_have_count(2)
+        expect(inspector.locator('textarea:visible')).to_have_count(1)
+        expect(inspector.locator('.review-note-preview')).to_have_text(['+ 메모 수정'] * 2)
+        expect(inspector.get_by_role('button', name='기타 메모 수정')).to_have_count(0)
+        inspector.get_by_role('checkbox', name='기타', exact=True).check()
+        expect(inspector.get_by_role('textbox', name='기타 내용')).to_be_visible()
+        inspector.get_by_role('checkbox', name='기타', exact=True).uncheck()
+        self.page.locator('#pending').click()
+        card = self.page.locator('.inbox-card', has_text='Recommendation')
+        expect(card.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
+        expect(card.get_by_role('checkbox', name=re.compile('^B '))).to_be_checked()
+        expect(card.get_by_text('추천', exact=True)).to_have_count(2)
+        expect(card.locator('textarea:visible')).to_have_count(1)
+        self.page.locator('#pending-close').click()
+
+        inspector.get_by_role('checkbox', name=re.compile('^B ')).uncheck()
+        toggle = inspector.get_by_role('button', name=re.compile('^B .* 메모 수정$'))
+        memo = inspector.get_by_role('textbox', name=re.compile('^B .* 메모$'), include_hidden=True)
+        expect(memo).to_be_hidden()
+        toggle.click()
+        expect(memo).to_be_focused()
+        long_line = '바닥이 너무 넓어 보여서 다른 실루엣을 골랐어요. 아래 모서리를 조금 줄이면 더 좋아요.'
+        memo.fill(long_line)
+        memo.press('End')
+        memo.press('Shift+Enter')
+        memo.press_sequentially('둘째 줄')
+        expect(memo).to_have_value(long_line + '\n둘째 줄')
+        memo.press('Enter')
+        expect(memo).to_be_hidden()
+        expect(toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
+        expect(self.page.locator('#review-save-status')).to_have_text('저장되지 않은 변경')
+        self.assertNotIn('choice', self.get('/api/review', id=asset_id))
+        toggle.click()
+        expect(memo).to_have_value(long_line + '\n둘째 줄')
+        memo.press('Escape')
+        expect(memo).to_be_hidden()
+        toggle.click()
+        inspector.get_by_role('textbox', name=re.compile('^이유')).click()
+        expect(memo).to_be_hidden()
+
+        inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#review-save-status')).to_contain_text('저장됨')
+        answer = self.get('/api/review', id=asset_id)['choice']
+        self.assertEqual(answer['picked'], ['A'])
+        self.assertEqual(answer['option_notes'], {'B': long_line + '\n둘째 줄'})
+
+        self.page.reload()
+        self.page.locator('#pending').click()
+        if not card.is_visible():
+            self.page.locator('#ai-tab-inbox').click()
+        expect(card.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
+        expect(card.get_by_role('checkbox', name=re.compile('^B '))).not_to_be_checked()
+        inbox_toggle = card.get_by_role('button', name=re.compile('^B .* 메모 수정$'))
+        inbox_memo = card.get_by_role('textbox', name=re.compile('^B .* 메모$'), include_hidden=True)
+        expect(inbox_memo).to_be_hidden()
+        expect(inbox_toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
+        inbox_toggle.click()
+        expect(inbox_memo).to_have_value(long_line + '\n둘째 줄')
+        inbox_memo.press('Escape')
+        expect(inbox_memo).to_be_hidden()
+        expect(card).to_be_visible()
+
+        expect(card.get_by_role('button', name='기타 메모 수정')).to_have_count(0)
+        card.get_by_role('checkbox', name='기타', exact=True).check()
+        card.get_by_role('textbox', name='기타 내용').fill('중간 높이')
+        card.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#pending-feedback')).to_contain_text('저장 완료')
+        answer['other'] = '중간 높이'
+        self.assertEqual(self.get('/api/review', id=asset_id)['choice'], answer)
+
+    def test_kind_and_search_filters_keep_only_matching_folder_ancestors(self):
+        from playwright.sync_api import expect
+
+        root = f'{ART}/Props'
+        outer = f'{root}/NestedFilter'
+        inner = f'{outer}/Work'
+        fixture(self.root, f'{inner}/Export/Needle.obj', b'v 0 0 0\n')
+        fixture(self.root, f'{root}/ImageFilterOnly/Renders/Test.png', png((11, 22, 33)))
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?' + urlencode({'folder': root}))
+        folder = lambda path: self.page.locator(f'#grid [data-entry="{path}"]')
+        tree = lambda path: self.page.locator(f'#categories .tree-choice[data-path="{path}"]')
+        other = f'{root}/ImageFilterOnly'
+        expect(folder(other)).to_be_visible()
+        self.page.locator('#filter-button').click()
+        self.page.locator('#kind-filters [data-value="model"]').click()
+        self.page.locator('#filter-button').click()
+        expect(folder(outer)).to_be_visible()
+        expect(tree(outer)).to_be_visible()
+        expect(folder(other)).not_to_be_visible()
+        expect(tree(other)).not_to_be_visible()
+        self.page.locator('#search').fill('Needle')
+        expect(folder(outer)).to_be_visible()
+        folder(outer).get_by_role('button', name='NestedFilter 폴더 들어가기').click()
+        expect(folder(inner)).to_be_visible()
+        expect(tree(inner)).to_be_visible()
+        self.page.locator('#search').fill('not-a-matching-file')
+        expect(folder(inner)).not_to_be_visible()
+        expect(tree(inner)).not_to_be_visible()
+
     def test_review_opens_delivery_dialog_before_sending(self):
         from playwright.sync_api import expect
 
@@ -1327,9 +1442,10 @@ class PreviewBrowser(HTTPFixture):
             self.page.locator('#review-tab').click()
             statuses = self.page.locator('.review-buttons button')
             expect(statuses).to_have_text(['수정요청', '승인', '보류', '미검토'])
-            self.page.locator('#review-notes').fill('빛 방향 변경')
+            reason = self.page.locator('#review-panel textarea[data-choice-field=""]')
+            reason.fill('빛 방향 변경')
             expect(statuses.first).to_have_attribute('aria-pressed', 'true')
-            self.page.locator('#review-notes').press('Control+Enter')
+            reason.press('Control+Enter')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('#review-save-status')).to_have_text('저장됨 · AI 전달 대기 1건')
 
@@ -1364,23 +1480,17 @@ class PreviewBrowser(HTTPFixture):
             self.page.locator('#save-review').click()
             expect(statuses.last).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#toast')).to_have_text('리뷰를 저장했습니다.')
-            self.page.locator('.attachment-drop summary').click()
             with self.page.expect_file_chooser() as chooser:
-                self.page.get_by_role('button', name='사진 · 레퍼런스', exact=True).click()
+                self.page.get_by_role('button', name='이유 (한 줄이면 충분해요) 사진 첨부', exact=True).click()
             chooser.value.set_files(str(image))
-            self.page.locator('#reference-attach').click()
-            expect(self.page.locator('#reference-dialog')).to_be_hidden()
             expect(statuses.first).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('.attachment-chips img')).to_be_visible()
             expect(self.page.locator('.attachment-chips .attachment-ref')).to_have_text('#1')
-            expect(self.page.locator('#review-notes')).to_have_value(re.compile(r'#1'))
-            # The preview sits above the note, and its × removes both the attachment and the #1 in the text.
-            self.assertTrue(self.page.evaluate("""() => Boolean(document.querySelector('#review-attachment-strip')
-                .compareDocumentPosition(document.querySelector('#review-notes')) & Node.DOCUMENT_POSITION_FOLLOWING)"""))
+            expect(reason).to_have_value(re.compile(r'#1'))
             self.page.locator('#review-attachment-strip .attachment-remove').click()
             expect(self.page.locator('.attachment-chips img')).to_have_count(0)
-            expect(self.page.locator('#review-notes')).not_to_have_value(re.compile(r'#1'))
+            expect(reason).not_to_have_value(re.compile(r'#1'))
             self.assertEqual(self.get('/api/asset', id='Props/Delivery')['review']['markups'], [])
         self.assertEqual(self.errors, [])
 
@@ -1513,7 +1623,7 @@ class PreviewBrowser(HTTPFixture):
             note = alpha_card.locator('textarea')
             # Sketching from the card leaves the dialog, and saving the sketch returns to it with #1 in the kept text.
             note.fill('손잡이')
-            alpha_card.get_by_role('button', name='✎ 스케치', exact=True).click()
+            alpha_card.get_by_role('button', name='이유 (한 줄이면 충분해요) 스케치', exact=True).click()
             expect(self.page.locator('#pending-dialog')).to_be_hidden()
             self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '12 × 12 px'")
             self.page.locator('#studio-viewport').click()
@@ -1525,7 +1635,7 @@ class PreviewBrowser(HTTPFixture):
             note.fill('앞부분  뒷부분')
             note.evaluate("el => { el.focus(); el.setSelectionRange(4, 4); }")
             with self.page.expect_file_chooser() as chooser:
-                alpha_card.get_by_role('button', name='사진 첨부', exact=True).click()
+                alpha_card.get_by_role('button', name='이유 (한 줄이면 충분해요) 사진 첨부', exact=True).click()
             chooser.value.set_files([str(alpha_file), str(beta_file)])
             expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2', '#3'])
             expect(note).to_have_value('앞부분 #2 #3 뒷부분')
@@ -2025,6 +2135,8 @@ class AIIntegration(HTTPFixture):
 
     def setUp(self):
         (self.root / STORE).unlink(missing_ok=True)
+        self.taste_log = self.root / STATE / TASTE_LOG
+        self.taste_log.unlink(missing_ok=True)
         self.get('/api/assets')
 
     def save(self, asset_id, status='changes', **fields):
@@ -2204,6 +2316,180 @@ class AIIntegration(HTTPFixture):
         rows = mcp_result(listed)['reviews']
         self.assertEqual([row['asset_id'] for row in rows], [self.beta])
         self.assertEqual(rows[0]['inbox_state'], 'reviewed')
+        self.assertNotIn('choice', rows[0])
+        self.assertFalse(self.taste_log.exists())
+
+    def test_structured_review_round_trip_and_single_append(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        question = '어떤 모양이 더 읽기 쉬운가요?'
+        options = [dict(key=key, label=label) for key, label in zip('ABC', ('둥근 모서리', '넓은 바닥', '가느다란 목'))]
+        focused = f'{ALPHA}/Alpha.obj'
+        queued, waiting = mcp_exchange(command, [
+            mcp_call(1, 'request_asset_review', asset_id_or_path=self.alpha, file=focused,
+                     question=question, options=options, recommended='B'),
+            mcp_call(2, 'list_pending_reviews', status='inbox'),
+        ])
+        self.assertEqual(mcp_result(queued)['queued'][0]['options'], options)
+        waiting_choice = dict(question=question, options=options, picked=[], other='', reason='', recommended=['B'])
+        mcp_waiting, = mcp_result(waiting)['reviews']
+        self.assertEqual(mcp_waiting['choice'], waiting_choice)
+
+        inbox, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual(inbox['choice'], waiting_choice)
+        self.assertFalse(inbox['choice_saved'])
+        asset = self.get('/api/asset', id=self.alpha)
+        self.assertEqual(asset['review']['review_request']['options'], options)
+        self.assertEqual(asset['review']['review_request']['recommended'], ['B'])
+        self.assertNotIn('choice', asset['review'])
+
+        note = '손잡이를 다시 보세요.'
+        updated, = mcp_exchange(command, [mcp_call(6, 'update_review_status', asset_id_or_path=self.alpha,
+                                                   status='unreviewed', note=note)])
+        self.assertEqual(mcp_result(updated)['review']['note'], note)
+        upload_url = '/api/save-markup?' + urlencode({'asset_id': self.alpha, 'kind': 'photo'})
+        option_photo, _ = self.request(upload_url, 'POST', png((9, 8, 7)), {'Content-Type': 'image/png'}, expected=201)
+        reason_photo, _ = self.request(upload_url, 'POST', png((7, 8, 9)), {'Content-Type': 'image/png'}, expected=201)
+        self.assertFalse(self.get('/api/review-inbox', scope='waiting')['items'][0]['choice_saved'])
+        answer = dict(picked=['A', 'C'], other=' 중간 두께 ', reason='  모양이 선명해요.\n멀리서도 보여요. #2  ',
+                      option_notes={'A': '곡선 확인 #1 #1', 'B': '너무 넓어요.'})
+        body = dict(asset_id=self.alpha, status='changes', base_requested_at=inbox['requested_at'],
+                    base_updated_at=reason_photo['review']['updated_at'], **answer)
+        self.request('/api/review', 'POST', {**body, 'picked': ['D']}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'picked': ['A', 'A']}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'reason': '가' * 2001}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'other': '가' * 501}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'option_notes': {'D': '없는 선택지'}}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'option_notes': {'other': '별도 기타 메모'}}, expected=400)
+        self.request('/api/review', 'POST', {**body, 'option_notes': {'A': '가' * 2001}}, expected=400)
+        self.assertFalse(self.taste_log.exists())
+
+        saved, _ = self.request('/api/review', 'POST', body)
+        self.assertEqual(saved['choice'], answer)
+        self.assertEqual(saved['notes'], note)
+        self.assertEqual(saved['review_request']['recommended'], ['B'])
+        self.request('/api/review', 'POST', {**body, 'base_updated_at': saved['updated_at'], 'picked': ['C', 'A']})
+        lines = self.taste_log.read_text(encoding='utf-8').splitlines()
+        fields, = map(json.loads, lines)
+        at = saved['updated_at']
+        self.assertEqual(fields, dict(schema=1, id=f'hub:{self.alpha}:{at}', at=at, source='hub',
+                         project=self.root.name, subject=question, asset=self.alpha, images=[focused, reason_photo['attachment']['path']],
+                         question=question, options=options, **answer, note=note, status='changes', recommended=['B'],
+                         option_images={'A': [option_photo['attachment']['path']]}))
+
+        listed, detailed, status = mcp_exchange(command, [
+            mcp_call(3, 'list_pending_reviews', status='inbox_reviewed'),
+            mcp_call(4, 'get_asset_review', asset_id_or_path=self.alpha),
+            mcp_call(5, 'get_hub_status'),
+        ])
+        expected = {**waiting_choice, **answer}
+        self.assertEqual(mcp_result(listed)['reviews'][0]['choice'], expected)
+        self.assertEqual(mcp_result(detailed)['review']['choice'], expected)
+        self.assertEqual(mcp_result(detailed)['review']['note'], note)
+        self.assertEqual(self.get('/api/asset', id=self.alpha)['review']['choice'], answer)
+        reviewed, = self.get('/api/review-inbox', scope='reviewed')['items']
+        self.assertTrue(reviewed['choice_saved'])
+        self.assertEqual(reviewed['choice'], expected)
+        prompt = self.deliver(status='inbox_reviewed', dry_run=True)['prompt']
+        self.assertIn('A 둥근 모서리 (선택): 곡선 확인 #1', prompt)
+        self.assertIn('B 넓은 바닥 (미선택, 추천): 너무 넓어요.', prompt)
+        self.assertIn('기타 (선택): 중간 두께', prompt)
+        self.assertIn('멀리서도 보여요. #2', prompt)
+        self.assertIn('[#1]', prompt)
+        self.assertGreater(prompt.index(note), prompt.index('[#2]'))
+        self.assertEqual(Path(mcp_result(status)['config']['taste_log']), self.taste_log)
+
+        self.save(self.alpha, 'hold', notes=note, base_updated_at=at, **answer)
+        first, second = self.taste_log.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(first, lines[0])
+        self.assertEqual(json.loads(second)['status'], 'hold')
+
+        path = option_photo['attachment']['path']
+        removed, _ = self.request('/api/review-attachment?' + urlencode(dict(asset_id=self.alpha, path=path)),
+                                  'DELETE', headers={'X-Asset-Hub': '1'})
+        self.assertEqual(removed['review']['choice']['option_notes']['A'], '곡선 확인 ')
+        self.assertIn('멀리서도 보여요. #1', removed['review']['choice']['reason'])
+        self.assertEqual(self.taste_log.read_text(encoding='utf-8').splitlines(), [first, second])
+        appended, = mcp_exchange(command, [mcp_call(7, 'update_review_status', asset_id_or_path=self.alpha,
+                                                    status='hold', note='추가 참고', append_note=True)])
+        self.assertEqual(mcp_result(appended)['review']['note'], note + '\n추가 참고')
+
+    def test_legacy_other_note_moves_without_losing_text_or_adding_a_log_entry_on_read(self):
+        options = [dict(key='A', label='원형'), dict(key='B', label='사각형')]
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, options=options)]))
+        saved = self.save(self.alpha, other='중간 두께', option_notes={'A': '곡선'})
+        original = self.taste_log.read_text(encoding='utf-8')
+        path = self.root / STORE
+        reviews = json.loads(path.read_text(encoding='utf-8'))
+        legacy = '중간 높이\n' + '가' * 500
+        reviews[self.alpha]['choice']['option_notes']['other'] = legacy
+        path.write_text(json.dumps(reviews, ensure_ascii=False), encoding='utf-8')
+
+        migrated = {**saved['choice'], 'other': '중간 두께\n' + legacy}
+        self.assertEqual(self.get('/api/review', id=self.alpha)['choice'], migrated)
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        reply, = mcp_exchange(command, [mcp_call(1, 'get_asset_review', asset_id_or_path=self.alpha)])
+        self.assertEqual(mcp_result(reply)['review']['choice']['other'], migrated['other'])
+        self.assertIn('기타 (선택): 중간 두께\n   중간 높이', self.deliver(status='inbox_reviewed', dry_run=True)['prompt'])
+        self.assertEqual(self.taste_log.read_text(encoding='utf-8'), original)
+
+        re_saved = self.save(self.alpha, 'hold', base_updated_at=saved['updated_at'], **migrated)
+        self.assertEqual(re_saved['choice'], migrated)
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))[self.alpha]['choice'], migrated)
+        first, newest = self.taste_log.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(first + '\n', original)
+        self.assertEqual(json.loads(newest)['other'], migrated['other'])
+        self.assertEqual(json.loads(newest)['option_notes'], {'A': '곡선'})
+
+    def test_structured_request_validation_refuses_entire_batch(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        options = [dict(key='A', label='첫째'), dict(key='B', label='둘째')]
+        invalid = [
+            dict(options=options[:1]), dict(options=[*options, options[0]]),
+            dict(options=[options[0], dict(key='bad key', label='둘째')]),
+            dict(options=[options[0], dict(key='B', label=' ')]),
+            dict(options=options, recommended='C'), dict(options=options, recommended=['A', 'A']),
+            dict(options=options, recommended=['A', 'C']), dict(question=27), dict(options=None),
+            dict(options=[dict(key=str(index), label='선택') for index in range(9)]),
+        ]
+        replies = mcp_exchange(command, [
+            mcp_call(index, 'request_asset_review', items=[
+                dict(asset_id_or_path=self.alpha, options=options),
+                dict(asset_id_or_path=self.beta, **patch),
+            ]) for index, patch in enumerate(invalid, 1)
+        ])
+        for params, reply in zip(invalid, replies, strict=True):
+            with self.subTest(params=params):
+                self.assertTrue(reply['result']['isError'])
+        self.assertEqual(self.get('/api/review-inbox')['items'], [])
+        queued, = mcp_exchange(command, [mcp_call(10, 'request_asset_review', items=[
+            dict(asset_id_or_path=self.beta, question='어느 쪽?', options=options, recommended=['A', 'B']),
+        ])])
+        self.assertEqual(mcp_result(queued)['queued'][0]['options'], options)
+        # The reviewer can leave all fields blank, even for a request with options.
+        empty = self.save(self.beta, 'approved', picked=[], other='', reason='')
+        self.assertEqual(empty['choice']['picked'], [])
+        self.assertTrue(self.get('/api/review-inbox', scope='reviewed')['items'][0]['choice_saved'])
+        self.assertFalse(self.taste_log.exists())
+
+    def test_reason_without_request_and_requeue_does_not_reuse_answers(self):
+        self.save(self.alpha, 'approved', reason='레이어가 읽혀요.')
+        entry, = map(json.loads, self.taste_log.read_text(encoding='utf-8').splitlines())
+        self.assertEqual((entry['subject'], entry['options'], entry['reason']), ('', [], '레이어가 읽혀요.'))
+        self.assertIsNone(entry['question'])
+
+        options = [dict(key='A', label='첫째'), dict(key='B', label='둘째')]
+        body = dict(items=[dict(asset_id=self.alpha, summary='다시 비교', options=options)])
+        queued, _ = self.request('/api/review-inbox', 'POST', body)
+        requested_at = queued['queued'][0]['requested_at']
+        inbox, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual(inbox['choice']['reason'], '')
+        self.request('/api/review-inbox', 'POST', body)
+        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', picked=['A'],
+                     base_updated_at=inbox['updated_at'], base_requested_at=requested_at), expected=409)
+        self.assertEqual(len(self.taste_log.read_text(encoding='utf-8').splitlines()), 1)
 
 
 if __name__ == '__main__':

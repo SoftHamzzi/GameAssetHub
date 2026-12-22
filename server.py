@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import webbrowser
 import zlib
 
-from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt
+from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt, choice_lines
 from batch_tools import FileTools, Organization, checked_location, checked_path, open_record
 from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, FolderBrowser, HubError, Paths, catalog_signature, directory_tree, is_text, read_json,
@@ -38,6 +38,12 @@ HOME = Path(__file__).resolve().parent
 STATUSES = STATUS_LABELS.keys()
 PENDING_STATUSES = frozenset(('changes', 'hold'))
 REVIEW_FILE = '.asset_hub_reviews.json'
+TASTE_LOG = 'taste_log.jsonl'
+ANSWERED_STATUSES = ('approved', 'changes', 'hold')
+CHOICE_FIELDS = ('picked', 'other', 'reason', 'option_notes', 'other_checked')
+IMAGE_REF = re.compile(r'(?<![\w#])#([0-9]+)\b')
+REQUEST_CHOICE_FIELDS = ('question', 'options', 'recommended')
+OPTION_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
@@ -339,6 +345,92 @@ def review_fields(record):
                 tags=record.get('tags', []), starred=record.get('starred') is True)
 
 
+def request_choice(data):
+    fields = {key: data[key] for key in REQUEST_CHOICE_FIELDS if key in data}
+    question = fields.get('question', '')
+    if not isinstance(question, str) or len(question) > 2000:
+        raise HubError(400, '검토 질문은 2,000자까지 입력하세요.')
+    keys = set()
+    if 'options' in fields:
+        options = fields['options']
+        if not isinstance(options, list) or not 2 <= len(options) <= 8:
+            raise HubError(400, '선택지는 2~8개까지 입력하세요.')
+        for option in options:
+            if not isinstance(option, dict) or option.keys() != {'key', 'label'}:
+                raise HubError(400, '선택지에 키와 이름을 입력하세요.')
+            key, label = option['key'], option['label']
+            if (not isinstance(key, str) or not OPTION_KEY.fullmatch(key) or key in keys or key == 'other' or
+                    not isinstance(label, str) or not label.strip() or len(label) > 500):
+                raise HubError(400, '선택지 키(영문, 숫자, _, -, 최대 16자)와 이름(최대 500자)을 확인하세요. 키는 중복될 수 없습니다.')
+            keys.add(key)
+    if 'recommended' in fields:
+        recommended = recommended_keys(fields['recommended'])
+        if (not isinstance(recommended, list) or len(recommended) > len(keys) or
+                any(not isinstance(key, str) or key not in keys for key in recommended) or
+                len(set(recommended)) != len(recommended)):
+            raise HubError(400, '추천에는 선택지 키만 중복 없이 넣어야 합니다.')
+        fields['recommended'] = recommended
+    return fields
+
+
+def recommended_keys(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else value
+
+
+def answer_request(record):
+    req = record.get('review_request')
+    if isinstance(req, dict) and (req.get('active') or req.get('reviewed_at') or
+                                  req.get('requested_at') and req['requested_at'] == record.get('choice_requested_at')):
+        return req
+    return {}
+
+
+def choice_for(record):
+    req = answer_request(record)
+    answer = record.get('choice', {})
+    if not answer and not any(key in req for key in REQUEST_CHOICE_FIELDS):
+        return None
+    choice = dict(question=req.get('question'), options=req.get('options', []),
+                  picked=answer.get('picked', []), other=answer.get('other', ''), reason=answer.get('reason', ''))
+    for key in ('option_notes', 'other_checked'):
+        if key in answer:
+            choice[key] = answer[key]
+    choice['recommended'] = req.get('recommended', [])
+    return choice
+
+
+def drop_image_ref(text, number):
+    def replace(match):
+        digits = match[1].lstrip('0')
+        if len(digits) > 9:
+            return match[0]
+        index = int(digits or '0')
+        if index < number:
+            return match[0]
+        return '' if index == number else f'#{index - 1}{match[2]}'
+    return re.sub(IMAGE_REF.pattern + '( ?)', replace, text)
+
+
+def referenced_images(text, attachments, paths):
+    images = {}
+    limit_digits = len(str(len(attachments)))
+    for match in IMAGE_REF.finditer(text):
+        digits = match[1].lstrip('0')
+        if not digits or len(digits) > limit_digits:
+            continue
+        index = int(digits) - 1
+        if index < len(attachments):
+            path = attachments[index]['path']
+            try:
+                if paths.attachment_root(path):
+                    images[path] = None
+            except HubError:
+                continue
+    return list(images)
+
+
 def iso_time(value=None):
     instant = datetime.now(timezone.utc) if value is None else datetime.fromtimestamp(value, timezone.utc)
     return instant.isoformat(timespec='microseconds').replace('+00:00', 'Z')
@@ -348,18 +440,18 @@ def review_request_state(record):
     req = record.get('review_request')
     if not isinstance(req, dict) or req.get('active') is not True:
         return None
-    if req.get('reviewed_at') and record.get('status') in ('approved', 'changes', 'hold'):
+    if req.get('reviewed_at') and record.get('status') in ANSWERED_STATUSES:
         return 'reviewed'
     return 'waiting'
 
 
-def review_event(previous, fields):
+def review_event(previous, fields, *, answer_request_on_save=True):
     event = {**fields, 'updated_at': iso_time()}
     record = {**previous, **event, 'sent_at': None, 'history': [*previous.get('history', [])[-9:], event]}
     req = previous.get('review_request')
-    if isinstance(req, dict) and req.get('active') is True:
+    if answer_request_on_save and isinstance(req, dict) and req.get('active') is True:
         next_req = dict(req)
-        next_req['reviewed_at'] = event['updated_at'] if fields['status'] in ('approved', 'changes', 'hold') else None
+        next_req['reviewed_at'] = event['updated_at'] if fields['status'] in ANSWERED_STATUSES else None
         record['review_request'] = next_req
     return record
 
@@ -498,6 +590,13 @@ class Hub:
             raise HubError(403, '리뷰 저장 위치는 일반 파일이어야 합니다.')
         return path
 
+    def taste_log_path(self):
+        state = self.paths.state_dir
+        path, info = checked_location(state / TASTE_LOG, state, allow_missing=True)
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            raise HubError(403, '취향 기록 위치는 일반 파일이어야 합니다.')
+        return path
+
     @contextmanager
     def review_transaction(self, *, write=False):
         # HTTP and stdio may write from different processes. The lock file stays in place
@@ -536,6 +635,18 @@ class Hub:
         if not isinstance(reviews, dict) or not all(isinstance(value, dict) for value in reviews.values()):
             raise HubError(409, 'reviews.json 형식이 올바르지 않아 덮어쓰지 않았습니다.')
         for record in reviews.values():
+            req = record.get('review_request')
+            if isinstance(req, dict) and 'recommended' in req:
+                req['recommended'] = recommended_keys(req['recommended'])
+            if isinstance(choice := record.get('choice'), dict):
+                option_notes = choice.get('option_notes')
+                if isinstance(option_notes, dict) and 'other' in option_notes:
+                    legacy = option_notes.pop('other')
+                    if legacy:
+                        choice['other'] = '\n'.join(filter(None, (choice.get('other'), legacy)))
+                        choice.pop('other_checked', None)
+                    if not option_notes:
+                        choice.pop('option_notes')
             if 'markups' not in record:
                 continue
             markups = record['markups']
@@ -559,7 +670,9 @@ class Hub:
 
     def save_review(self, data):
         asset = self.catalog().asset(data.get('asset_id'))
-        status, notes, tags = data.get('status'), data.get('notes', ''), data.get('tags', [])
+        status, tags = data.get('status'), data.get('tags', [])
+        notes_supplied = 'notes' in data
+        notes = data.get('notes', '')
         if (not isinstance(status, str) or status not in STATUSES or not isinstance(notes, str) or len(notes) > 12000 or
                 not isinstance(tags, list) or len(tags) > 16 or
                 any(not valid_tag(tag) for tag in tags)):
@@ -569,13 +682,80 @@ class Hub:
             previous = reviews.get(asset.id, {})
             if data.get('base_updated_at') != previous.get('updated_at'):
                 raise HubError(409, '다른 곳에서 리뷰를 저장했습니다. 메모를 복사한 뒤 새로고침하세요.')
-            fields = dict(status=status, notes=notes.strip(), tags=sorted({tag.strip() for tag in tags}),
-                          starred=previous.get('starred') is True)
-            completing_inbox = review_request_state(previous) == 'waiting' and status in ('approved', 'changes', 'hold')
-            if previous and review_fields(previous) == fields and not completing_inbox:
-                record = previous
+            if not notes_supplied and any(key in data for key in CHOICE_FIELDS):
+                notes = previous.get('notes', '')
+            fields = dict(status=status, notes=notes.strip() if notes_supplied else notes,
+                          tags=sorted({tag.strip() for tag in tags}), starred=previous.get('starred') is True)
+            req = answer_request(previous)
+            if 'base_requested_at' in data and data['base_requested_at'] != req.get('requested_at'):
+                raise HubError(409, '검토 요청이 바뀌었습니다. 작성한 내용을 복사한 뒤 새로고침하세요.')
+            old_choice = previous.get('choice')
+            answer = old_choice
+            if any(key in data for key in CHOICE_FIELDS):
+                before = old_choice or {}
+                picked = data.get('picked', before.get('picked', []))
+                other = data.get('other', before.get('other', ''))
+                other_checked = data.get('other_checked', before.get('other_checked', False))
+                reason = data.get('reason', before.get('reason', ''))
+                option_notes = data.get('option_notes', before.get('option_notes', {}))
+                keys = [option['key'] for option in req.get('options', ())]
+                if (not isinstance(picked, list) or len(picked) > len(keys) or
+                        any(not isinstance(key, str) or key not in keys for key in picked) or len(set(picked)) != len(picked)):
+                    raise HubError(400, '현재 검토 요청의 선택지를 확인하세요.')
+                # Old split fields could contain more than 500 characters combined; preserve that text on save.
+                if not isinstance(other, str) or len(other) > max(500, len(before.get('other', ''))) or not isinstance(reason, str) or len(reason) > 2000:
+                    raise HubError(400, '기타(500자)와 이유(2,000자) 길이를 확인하세요.')
+                if type(other_checked) is not bool or other_checked and not keys:
+                    raise HubError(400, '기타 선택 상태를 확인하세요.')
+                if (not isinstance(option_notes, dict) or option_notes.keys() - set(keys) or
+                        any(not isinstance(text, str) or len(text) > 2000 for text in option_notes.values())):
+                    raise HubError(400, '현재 선택지의 메모를 확인하세요. 각 메모는 2,000자까지 입력할 수 있습니다.')
+                answer = dict(picked=[key for key in keys if key in picked], other=other, reason=reason)
+                if other_checked and not other:
+                    answer['other_checked'] = True
+                if kept_notes := {key: text for key, text in option_notes.items() if text}:
+                    answer['option_notes'] = kept_notes
+                if not any(answer.values()) and not req.get('recommended'):
+                    answer = None
+            focus = data.get('focused_file')
+            if focus is not None and (not isinstance(focus, str) or not any(f['path'] == focus for f in asset.files)):
+                raise HubError(400, '검토 중인 파일이 애셋 안에 없습니다.')
+            completing_inbox = review_request_state(previous) == 'waiting' and status in ANSWERED_STATUSES
+            if previous and review_fields(previous) == fields and answer == old_choice and not completing_inbox:
+                return previous, review_counts(reviews)
+            record = reviews[asset.id] = review_event(previous, fields)
+            if answer is None:
+                record.pop('choice', None)
+                record.pop('choice_requested_at', None)
             else:
-                record = reviews[asset.id] = review_event(previous, fields)
+                record['choice'] = answer
+                if req.get('requested_at'):
+                    record['choice_requested_at'] = req['requested_at']
+            logged_answer = {key: value for key, value in answer.items() if key != 'other_checked'} if answer else {}
+            if status in ANSWERED_STATUSES and any(logged_answer.values()):
+                at = record['updated_at']
+                focus = focus or req.get('file')
+                markups = record.get('markups', [])
+                images = list(dict.fromkeys(referenced_images(answer['reason'], markups, self.paths)
+                                            + referenced_images(answer['other'], markups, self.paths)))
+                if focus and focus not in images:
+                    images.insert(0, focus)
+                taste = dict(schema=1, id=f'hub:{asset.id}:{at}', at=at, source='hub', project=self.paths.repo.name,
+                             subject=req.get('question') or req.get('summary', ''), asset=asset.id,
+                             images=images, question=req.get('question'), options=req.get('options', []),
+                             **logged_answer, note=notes, status=status, recommended=req.get('recommended', []))
+                option_images = {key: paths for key, text in answer.get('option_notes', {}).items()
+                                 if (paths := referenced_images(text, markups, self.paths))}
+                if option_images:
+                    taste['option_images'] = option_images
+                # Open/validate the log before publishing the review. HTTP and MCP readers and writers share this latch.
+                line = json.dumps(taste, ensure_ascii=False).encode('utf-8') + b'\n'
+                with self.taste_log_path().open('ab') as log:
+                    self.write_reviews(reviews)
+                    log.write(line)
+                    log.flush()
+                    os.fsync(log.fileno())
+            else:
                 self.write_reviews(reviews)
             return record, review_counts(reviews)
 
@@ -637,7 +817,7 @@ class Hub:
                         raise HubError(400, f'{asset_id}: 태그는 16개까지 추가할 수 있습니다.')
                     if tags != original_tags:
                         after['tags'] = sorted(tags)
-                completing_inbox = review_request_state(previous) == 'waiting' and after['status'] in ('approved', 'changes', 'hold')
+                completing_inbox = review_request_state(previous) == 'waiting' and after['status'] in ANSWERED_STATUSES
                 if after != before or completing_inbox:
                     reviews[asset_id] = result[asset_id] = review_event(previous, after)
                     updated += 1
@@ -667,22 +847,27 @@ class Hub:
                 relative_parts(file_ref)
                 if not any(f['path'] == file_ref for f in asset.files):
                     raise HubError(400, f'대표 파일이 애셋 안에 없습니다: {file_ref}')
+            choice = request_choice(entry)
             if asset.id in seen:
                 continue
             seen.add(asset.id)
-            normalized.append((asset, summary.strip(), file_ref))
+            normalized.append((asset, summary.strip(), file_ref, choice))
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             now = iso_time()
             queued = []
-            for asset, summary, file_ref in normalized:
+            for asset, summary, file_ref, choice in normalized:
                 previous = reviews.get(asset.id, {})
-                req = dict(active=True, summary=summary, file=file_ref, requested_at=now, reviewed_at=None)
+                req = dict(active=True, summary=summary, file=file_ref, requested_at=now, reviewed_at=None, **choice)
                 if requester_id is not None:
                     req['requester_id'] = requester_id
                 record = {**review_fields(previous), **previous, 'review_request': req}
+                # Each request answers its own question, even when reusing the same option keys.
+                record.pop('choice', None)
+                record.pop('choice_requested_at', None)
                 reviews[asset.id] = record
-                queued.append(dict(asset_id=asset.id, path=asset.folder_ref, summary=summary, file=file_ref, requested_at=now))
+                queued.append(dict(asset_id=asset.id, path=asset.folder_ref, summary=summary, file=file_ref, requested_at=now,
+                                   **choice))
             self.write_reviews(reviews)
             return dict(queued=queued, **review_counts(reviews))
 
@@ -739,6 +924,8 @@ class Hub:
                 sent_at=record.get('sent_at'),
                 inbox_state=state,
                 request_summary=req.get('summary', ''),
+                choice=choice_for(record),
+                choice_saved='choice' in record or bool(req.get('reviewed_at')),
                 requested_at=req.get('requested_at'),
                 reviewed_at=req.get('reviewed_at'),
                 attachments=self.review_attachments(record),
@@ -807,7 +994,7 @@ class Hub:
             with staged_image(folder, data) as temp:
                 path = numbered_file(temp, folder, names)
                 entry = dict(path=self.paths.markup_prefix + path.name, **fields, created_at=iso_time())
-                record = reviews[asset.id] = review_event(previous, review)
+                record = reviews[asset.id] = review_event(previous, review, answer_request_on_save=False)
                 record['markups'] = [*previous.get('markups', []), entry]
                 try:
                     self.write_reviews(reviews)
@@ -838,7 +1025,7 @@ class Hub:
             record = original
             if not (delete or detach):
                 if any(entry.get(key) != value for key, value in fields.items()):
-                    record = reviews[asset.id] = review_event(original, review_fields(original))
+                    record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
                     record['markups'] = [{**item, **fields} if item is entry else item for item in previous]
                     self.write_reviews(reviews)
             else:
@@ -854,8 +1041,18 @@ class Hub:
                     if any(other_id != asset.id and any(item['path'] == ref for item in other.get('markups', []))
                            for other_id, other in reviews.items()):
                         raise HubError(409, '다른 리뷰가 사용 중인 첨부 파일입니다.')
-                record = reviews[asset.id] = review_event(original, review_fields(original))
+                record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
                 record['markups'] = [item for item in previous if item['path'] != ref]
+                if choice := original.get('choice'):
+                    removed = previous.index(entry) + 1
+                    renumbered = dict(choice, reason=drop_image_ref(choice.get('reason', ''), removed),
+                                      other=drop_image_ref(choice.get('other', ''), removed))
+                    if 'option_notes' in choice:
+                        renumbered['option_notes'] = {key: cleaned for key, value in choice['option_notes'].items()
+                                                      if (cleaned := drop_image_ref(value, removed))}
+                        if not renumbered['option_notes']:
+                            del renumbered['option_notes']
+                    record['choice'] = renumbered
                 self.write_reviews(reviews)
                 if path is not None:
                     try:
@@ -869,17 +1066,17 @@ class Hub:
 
     def review_attachments(self, record):
         attachments = []
-        for item in record.get('markups', []):
+        for index, item in enumerate(record.get('markups', []), 1):
             try:
                 if self.paths.attachment_root(item['path']):
-                    attachments.append({**item, 'ref': f'#{len(attachments) + 1}',
+                    attachments.append({**item, 'ref': f'#{index}',
                                         'absolute_path': str(self.paths.media(item['path']))})
             except HubError:
                 continue
         return attachments
 
     def review_rows(self, status='pending', include_attachments=True, unsent_only=False, asset_ids=None,
-                    *, catalog=None, reviews=None):
+                    *, catalog=None, reviews=None, include_choice=False):
         if status not in (*STATUSES, 'pending', 'all', 'inbox', 'inbox_reviewed', 'actionable'):
             raise HubError(400, '전달할 리뷰 상태를 확인하세요.')
         catalog = self.catalog() if catalog is None else catalog
@@ -916,6 +1113,8 @@ class Hub:
             row = dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id, status=value,
                        note=fields['notes'], tags=fields['tags'], updated_at=record.get('updated_at'),
                        sent_at=record.get('sent_at'), inbox_state=inbox_state)
+            if include_choice and (choice := choice_for(record)) is not None:
+                row['choice'] = choice
             if include_attachments:
                 row['attachments'] = self.review_attachments(record)
             rows.append(row)
@@ -970,7 +1169,8 @@ class Hub:
             raise HubError(409, '앞선 AI 전달이 끝난 뒤 다시 시도하세요.')
         try:
             reviews = self.reviews()
-            rows = self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None, reviews=reviews)
+            rows = self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None,
+                                    reviews=reviews, include_choice=True)
             versions = {row['asset_id']: row['updated_at'] for row in rows}
             counts_before = review_counts(reviews)
             remaining_inbox = counts_before['inbox_waiting_count'] if status in ('inbox_reviewed', 'actionable') else 0
@@ -1015,8 +1215,11 @@ class Hub:
             attachments = self.review_attachments(record)
             rows.append(dict(asset_id=key, **fields, sources=sources, markups=attachments,
                              updated_at=record.get('updated_at'), history=record.get('history', [])))
-            markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}',
-                             '', '### 리뷰 메모', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
+            markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}'))
+            if choice := choice_for(record):
+                rows[-1]['choice'] = choice
+                markdown.extend(('', '### 리뷰 선택', *(f'- {line}' for line in choice_lines(choice))))
+            markdown.extend(('', '### 리뷰 메모', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
             markdown.extend((f'- {source}' for source in sources) if sources else ('- (없음)',))
             markdown.extend(('', '### 리뷰 첨부'))
             markdown.extend((f'- [{item["ref"]} · {ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
@@ -1345,7 +1548,8 @@ class Handler(BaseHTTPRequestHandler):
                         ids = body.get('asset_ids')
                         if not isinstance(ids, list):
                             raise HubError(400, '애셋 목록 형식을 확인하세요.')
-                        items = [dict(asset_id=item, summary=body.get('summary', ''), file=body.get('file')) for item in ids]
+                        choice = {key: body[key] for key in REQUEST_CHOICE_FIELDS if key in body}
+                        items = [dict(asset_id=item, summary=body.get('summary', ''), file=body.get('file'), **choice) for item in ids]
                     self.send_json(200, hub.request_reviews(items))
                 elif path == '/api/review-inbox/dismiss':
                     self.send_json(200, hub.dismiss_review_requests(self.read_body()))
@@ -1412,6 +1616,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, hub.image_info(query.get('path'), query.get('version')))
             elif path == '/api/tree':
                 self.send_json(200, hub.tree())
+            elif path == '/api/folder-filter-index':
+                self.send_json(200, [dict(path=file['path'], folder=file['folder'], kind=file['kind'],
+                                          asset_id=file['asset_id'], stages=file['stages'])
+                                     for file in hub.browser().files.values()])
             elif path == '/api/folder':
                 mode = query.get('recursive', '0')
                 if mode not in ('0', '1'):
@@ -1458,8 +1666,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, hub.mcp_configs)
             elif path == '/api/reviews':
                 reviews = hub.reviews()
-                self.send_json(200, dict(reviews=hub.review_rows(query.get('status', 'pending'), reviews=reviews),
-                                         **review_counts(reviews)))
+                rows = hub.review_rows(query.get('status', 'pending'), reviews=reviews, include_choice=True)
+                self.send_json(200, dict(reviews=rows, **review_counts(reviews)))
             elif path == '/api/review-inbox':
                 reviews = hub.reviews()
                 self.send_json(200, dict(items=hub.review_inbox_rows(query.get('scope', 'all'), reviews=reviews),
