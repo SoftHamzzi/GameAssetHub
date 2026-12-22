@@ -1,7 +1,7 @@
-import {t as $t, text as $text, prop as $prop, attr as $attr, errorText, message, joined, bound} from './i18n.js';
+import {t as $t, text as $text, prop as $prop, attr as $attr, errorText, message, bound} from './i18n.js';
 import {attachmentChip, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
-import {requestPictures, roundBadge, sentRound} from './review-round.js';
+import {linkPicture, pictureThumb, requestPictures, reviewSaveButtons, roundBadge, sentRound, unsavedAnswer} from './review-round.js';
 import {choiceDraft, choiceFields, choiceInput, choiceText, dropChoiceRef, previousReviewNote, reviewChoice, setChoiceText} from './studio-inspector.js';
 
 const $ = id => document.getElementById(id);
@@ -12,10 +12,11 @@ export function makeInboxPanel({
   api, jsonPost, el, button, pressed, fileURL, copy,
   beforeSend, jumpToAsset, openReviewPicture, currentPicture, dock, openEditor, onReviewSaved, onDelivered,
   uploadAttachment, removeAttachment, openAttachments, dropZone,
-  getTarget, isOpen, closeDialog, onCounts, feedback,
+  getTarget, isOpen, closeDialog, onCounts, feedback, postReview, submitReview,
   showCopyPreview, hideCopyPreview, isWorking, setWorking, syncControls,
 }) {
   const cards = $('inbox-cards'), count = $('inbox-count'), retry = $('inbox-retry');
+  const scroller = cards.closest('.handoff-body');
   const send = $('inbox-send'), copyPrompt = $('inbox-copy-prompt'), mark = $('inbox-mark-sent');
   send.prepend(hubIcon('send'));
   copyPrompt.prepend(hubIcon('copy'));
@@ -31,14 +32,12 @@ export function makeInboxPanel({
 
   function updateControls() {
     const busy = isWorking();
-    const hasTarget = Boolean(getTarget());
-    send.disabled = busy || !hasTarget || !readyIds.length;
+    send.disabled = busy || !getTarget() || !readyIds.length;
     copyPrompt.disabled = busy || !readyIds.length;
     mark.hidden = !copied;
     mark.disabled = busy;
-    for (const btn of cards.querySelectorAll('button')) {
-      btn.disabled = busy || (btn.dataset.send !== undefined && !hasTarget);
-    }
+    for (const btn of cards.querySelectorAll('button:not(.review-submit)')) btn.disabled = busy;
+    for (const card of cards.children) card.paintSave();
     for (const choice of cards.querySelectorAll('.review-choice')) choice.inert = busy;
   }
 
@@ -57,6 +56,8 @@ export function makeInboxPanel({
         base: row.updated_at ?? null,
         requestedAt: row.requested_at,
         ...choiceDraft(row.choice, row.choice?.recommended, row.choice_saved),
+        // Row fields are reassigned, never mutated, so the copy keeps what was stored when editing began.
+        stored: {...row},
       };
       drafts.set(row.asset_id, draft);
     }
@@ -72,54 +73,33 @@ export function makeInboxPanel({
     return draft;
   }
 
-  async function saveInline(row, draft, andSend, status) {
-    if (isWorking()) return;
-    setWorking(true); syncControls();
-    try {
-      await beforeSend();
-      let latestCounts = null;
-      const saved = await api('/api/review', jsonPost({
-        asset_id: row.asset_id,
-        status: draft.status,
-        tags: draft.tags,
-        base_updated_at: draft.base,
-        base_requested_at: draft.requestedAt,
-        focused_file: draft.focusedFile ?? row.preview_file ?? null,
-        ...choiceFields(draft),
-      }), headers => {
-        latestCounts = {
-          unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
-          badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
-        };
-      });
-      drafts.delete(row.asset_id);
-      if (latestCounts) onCounts(latestCounts);
-      await onReviewSaved(row.asset_id, saved);
-      if (andSend) {
-        feedback($t('delivering_saved_review'), false, status);
-        const targetId = getTarget();
-        const result = await api('/api/ai/send', jsonPost({
-          status: 'actionable',
-          asset_ids: [row.asset_id],
-          unsent_only: false,
-          ...(targetId ? {target_id: targetId} : {}),
-        }));
-        onCounts(result);
-        if (result.sent_count) await onDelivered();
-        const outcome = result.sent_count
-          ? $t('sent_the_review_for_to', {p1: result.target_label, p2: row.name})
-          : $t('saved_but_no_ai_session_is_available');
-        feedback(saved.warning ? joined([outcome, message(saved.warning)], '\n') : outcome,
-          !result.sent_count || Boolean(saved.warning));
-      } else {
-        feedback(saved.warning ? message(saved.warning) : $t('saved_2', {p1: row.name, p2: statusLabels[saved.status]}), Boolean(saved.warning));
-      }
-      if (isOpen()) await loadList();
-    } catch (error) {
-      feedback(errorText(error), true, status);
-    } finally {
-      setWorking(false); syncControls();
-    }
+  function submitCard(row, draft, andSend, dirty, status) {
+    let stored = false;
+    return submitReview({
+      assetId: row.asset_id, name: row.name, andSend,
+      saveLine: () => status,
+      save: dirty ? async () => {
+        const saved = await postReview({
+          asset_id: row.asset_id,
+          status: draft.status,
+          tags: draft.tags,
+          base_updated_at: draft.base,
+          base_requested_at: draft.requestedAt,
+          focused_file: draft.focusedFile ?? row.preview_file ?? null,
+          ...choiceFields(draft),
+        });
+        stored = true;
+        drafts.delete(row.asset_id);
+        await onReviewSaved(row.asset_id, saved);
+        if (!andSend) {
+          feedback(saved.warning ? message(saved.warning) : $t('saved_2', {p1: row.name, p2: statusLabels[saved.status]}),
+            Boolean(saved.warning));
+        }
+        return saved;
+      } : null,
+      // A failed save keeps the card, its draft and its error line.
+      after: ok => (ok || stored) && isOpen() ? loadList() : null,
+    });
   }
 
   async function dismissItem(row) {
@@ -141,6 +121,7 @@ export function makeInboxPanel({
   function inboxCard(row) {
     const card = el('article', 'handoff-card inbox-card');
     card.dataset.state = row.inbox_state; card.dataset.asset = row.asset_id;
+    card.dataset.pictureScope = '';
 
     const head = el('div', 'handoff-card-head inbox-card-head');
     const ident = el('div', 'inbox-ident');
@@ -151,14 +132,10 @@ export function makeInboxPanel({
     const thumb = button('', locate, 'inbox-thumb');
     $prop(thumb, 'title', $t('open_from_its_thumbnail', {p1: row.name}));
     $attr(thumb, 'aria-label', bound(thumb, 'title'));
-    const picture = el(row.thumbnail ? 'img' : 'span', 'inbox-thumb-picture');
-    if (row.thumbnail) {
-      picture.src = fileURL(row.thumbnail);
-      picture.loading = 'lazy';
-      $prop(picture, 'alt', '');
-    }
-    thumb.append(picture, hubIcon('search'));
+    pictureThumb(el, row.thumbnail && fileURL(row.thumbnail), thumb);
     const meta = button('', locate, 'inbox-meta');
+    linkPicture(thumb, 'asset');
+    linkPicture(meta, 'asset');
     $prop(meta, 'title', $t('open_asset', {p1: row.name, p2: row.path}));
     $attr(meta, 'aria-label', bound(meta, 'title'));
     const name = el('strong', '', row.name);
@@ -178,7 +155,7 @@ export function makeInboxPanel({
     const request = row.choice ?? {};
     const draft = draftFor(row);
     const editor = el('div', 'inbox-editor');
-    const pictures = files => requestPictures({el, button, current: currentPicture, async open(path) {
+    const pictures = files => requestPictures({el, button, fileURL, current: currentPicture, async open(path) {
       const file = await openReviewPicture(row.asset_id, row.preview_file, path, dock);
       if (file?.asset_id === row.asset_id) draft.focusedFile = file.path;
     }}, files);
@@ -197,8 +174,8 @@ export function makeInboxPanel({
       const btn = button(label, () => {
         draft.status = value;
         draft.statusTouched = true;
-        draft.dirty = true;
         paintChoices();
+        changed();
       }, 'status-choice');
       btn.dataset.status = value;
       choices.append(btn);
@@ -219,9 +196,11 @@ export function makeInboxPanel({
     }
     function applyAttachments(result) {
       row.attachments = result.markups;
+      row.round_state = result.review.round_state;
       row.updated_at = draft.base = result.review.updated_at;
       onCounts(result);
       paintStrip();
+      changed();
     }
     async function removeImage(item, number) {
       if (isWorking()) return;
@@ -277,11 +256,20 @@ export function makeInboxPanel({
 
     const saveRow = el('div', 'actions inbox-save-row');
     const saveStatus = el('p', 'ai-action-result'); saveStatus.role = 'status';
-    const save = () => saveInline(row, draft, false, saveStatus);
-    const saveBtn = setIconButton(button('', save, 'primary'), 'save', $t('save_review'));
-    const saveSendBtn = setIconButton(button('', () => saveInline(row, draft, true, saveStatus), 'quiet'), 'send', $t('save_and_send_now'));
-    saveSendBtn.dataset.send = '';
-    saveRow.append(saveBtn, saveSendBtn);
+    const unsaved = () => unsavedAnswer(draft.stored, {...draft, attachments: row.attachments}, draft.stored.attachments);
+    const submits = reviewSaveButtons({el, button, unsaved,
+      answered: () => true,
+      deliverable: () => row.round_state.deliverable,
+      busy: isWorking,
+      hasTarget: () => Boolean(getTarget()),
+      submit: (andSend, dirty) => submitCard(row, draft, andSend, dirty, saveStatus),
+    });
+    card.paintSave = submits.paint;
+    function changed() {
+      draft.dirty = unsaved();
+      submits.paint();
+    }
+    saveRow.append(submits.saveButton, submits.sendButton);
     if (row.round_state.deliverable) {
       const confirm = () => markCopiedSent({[row.asset_id]: row.updated_at});
       saveRow.append(setIconButton(button('', confirm, 'quiet'), 'check', $t('mark_as_delivered')));
@@ -291,8 +279,8 @@ export function makeInboxPanel({
       closeDialog();
       await openEditor({...row, preview_file: draft.focusedFile ?? row.preview_file});
     } : null;
-    const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save,
-      requestText: view.text, remember() { draft.dirty = true; }},
+    const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save: () => submits.save(),
+      requestText: view.text, remember: () => changed()},
       request, draft);
     editor.append(choices);
     if (draft.notes) editor.append(previousReviewNote(el, draft.notes));
@@ -304,6 +292,7 @@ export function makeInboxPanel({
     return card;
   }
 
+  // Cards already shown stay while the queue reloads, so the single scroll keeps its place.
   async function loadList() {
     const request = ++listRequest;
     const current = () => request === listRequest && isOpen();
@@ -311,7 +300,6 @@ export function makeInboxPanel({
     count.dataset.error = false;
     $text(count, $t('loading_review_queue'));
     readyIds = [];
-    cards.replaceChildren();
     syncControls();
     try {
       const data = await api('/api/review-queue', {signal: AbortSignal.timeout(10000)});
@@ -321,13 +309,19 @@ export function makeInboxPanel({
       readyIds = rows.filter(row => row.round_state.deliverable).map(row => row.asset_id);
       $text(count, rows.length ? $t('unchecked_reviewed', {p1: rows.length - readyIds.length, p2: readyIds.length})
         : $t('no_reviews_or_deliveries'));
+      // Keep cards where the user saw them: an answered card must not jump below the waiting ones.
+      const shown = new Map([...cards.children].map((card, index) => [card.dataset.asset, index]));
+      rows.sort((a, b) => (shown.get(a.asset_id) ?? shown.size) - (shown.get(b.asset_id) ?? shown.size));
+      const top = scroller.scrollTop;
       cards.replaceChildren(...rows.map(inboxCard));
+      scroller.scrollTop = top;
       syncControls();
       const card = focusAsset && [...cards.children].find(node => node.dataset.asset === focusAsset);
       focusAsset = null;
       if (card) { card.scrollIntoView({block: 'nearest'}); choiceInput(card)?.focus(); }
     } catch {
       if (!current()) return;
+      cards.replaceChildren();
       count.dataset.error = true;
       $text(count, $t('review_queue_load_failed'));
       retry.hidden = false;

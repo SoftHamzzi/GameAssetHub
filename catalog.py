@@ -424,7 +424,12 @@ class RegistryInputs:
 
 
 class DiskInventory:
-    """One live walk supplies the signature and the inputs for both catalog views."""
+    """One live walk supplies the signature and the inputs for both catalog views.
+
+    The signature covers what the catalog shows: names, file sizes, modification times and
+    registry contents. Other disk activity (metadata-only changes, a file rewritten in place
+    by a tool that keeps both values) leaves it alone, so an open page has nothing to redraw.
+    """
 
     def __init__(self, paths):
         self.paths = paths
@@ -470,8 +475,7 @@ class DiskInventory:
                     else:
                         files += 1
                         add(f'f{name}\0')
-                        digest.update(f'{info.st_mtime_ns}:{info.st_size}:{info.st_ctime_ns}:'
-                                      f'{info.st_dev}:{info.st_ino}:{info.st_mode}\0'.encode('ascii'))
+                        digest.update(f'{info.st_mtime_ns}:{info.st_size}\0'.encode('ascii'))
 
         def root_info(root):
             if root.resolve() != root:

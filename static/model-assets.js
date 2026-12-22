@@ -379,7 +379,7 @@ export function analyze(T, root, clips = []) {
     if (node.isBone) joints.add(node);
     if (node.skeleton) for (const bone of node.skeleton.bones) joints.add(bone);
   });
-  let meshes = 0, slots = 0, base = 0, rendered = 0, instances = 0, missingUV = 0;
+  let meshes = 0, slots = 0, base = 0, rendered = 0, instances = 0;
   root.traverseVisible(node => {
     const geometry = node.geometry, position = geometry?.attributes.position;
     if (!position || node.isInstancedMesh && !node.count) return;
@@ -400,7 +400,6 @@ export function analyze(T, root, clips = []) {
       meshes++; slots += position.count; base += triangles;
       rendered += triangles * (node.isInstancedMesh ? node.count : 1);
       if (node.isInstancedMesh) instances += node.count;
-      if (!geometry.attributes.uv) missingUV++;
       original.set(node, node.material);
       node.castShadow = node.receiveShadow = true;
     }
@@ -455,5 +454,5 @@ export function analyze(T, root, clips = []) {
       bounds.min[axis] -= padding; bounds.max[axis] += padding;
     }
   }
-  return {bounds, materials, original, meshes, slots, base, rendered, instances, bones: jointNodes.length, jointNodes, skeletonOnly, missingUV};
+  return {bounds, materials, original, meshes, slots, base, rendered, instances, bones: jointNodes.length, jointNodes, skeletonOnly};
 }

@@ -1067,6 +1067,27 @@ assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
             renamed.unlink()
             self.assertEqual(self.get(endpoint)['files'], unchanged['files'])
 
+    def test_change_signals_stay_put_for_activity_the_page_does_not_show(self):
+        endpoint = '/api/catalog/signature'
+        path = fixture(self.root, f'{self.nested}/touched.txt', b'same')
+        self.addCleanup(path.unlink, missing_ok=True)
+        answers = {self.alpha: {'starred': True}}
+        store = fixture(self.root, STORE, answers)
+        before = self.get(endpoint)
+        stamp = path.stat().st_mtime_ns
+        # Attributes and a replaced-but-identical file are activity, not a change on screen.
+        self.addCleanup(os.chmod, path, 0o666)
+        os.chmod(path, 0o444)
+        self.assertEqual(self.get(endpoint)['signature'], before['signature'])
+        os.chmod(path, 0o666)
+        os.utime(path, ns=(stamp + 5_000_000_000, stamp))
+        self.assertEqual(self.get(endpoint)['signature'], before['signature'])
+        fixture(self.root, STORE, answers)
+        os.utime(store, ns=(0, store.stat().st_mtime_ns + 5_000_000_000))
+        self.assertEqual(self.get(endpoint)['review_revision'], before['review_revision'])
+        fixture(self.root, STORE, {self.alpha: {'starred': False, 'status': 'changes'}})
+        self.assertNotEqual(self.get(endpoint)['review_revision'], before['review_revision'])
+
 
 class OpenRecordValidation(unittest.TestCase):
     ref = f'{ALPHA}/Work/file.obj'
@@ -2207,6 +2228,31 @@ for (const literal of ['Duplicate.png', 'NotShot (2).png', 'Shot (2).png.bak', '
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the unsaved answer comparison')
+    def test_answer_is_unsaved_only_while_it_differs_from_the_stored_review(self):
+        module = (HERE / 'static/review-round.js').as_uri()
+        script = r"""
+import assert from 'node:assert/strict';
+const {unsavedAnswer} = await import(process.argv[1]);
+const shot = {path: 'Review/a.png', kind: 'photo'};
+const stored = {updated_at: 'now', status: 'changes', tags: ['b', 'a'], round_state: {state: 'unsent'},
+  choice: {picked: ['B', 'A'], other: 'low', reason: 'why', option_notes: {A: 'note'}, used_precheck: true}};
+const form = {status: 'changes', tags: ['a', 'b'], picked: ['A', 'B'], other: 'low', otherChecked: true,
+  reason: 'why', optionNotes: {A: 'note', B: ''}, attachments: [shot]};
+assert.equal(unsavedAnswer(stored, form, [shot]), false);
+for (const edit of [{status: 'hold'}, {tags: ['a']}, {picked: ['A']}, {otherChecked: false}, {other: 'high'},
+  {reason: 'why not'}, {optionNotes: {}}, {attachments: []}, {attachments: [{...shot, note: 'side'}]}]) {
+  assert.equal(unsavedAnswer(stored, {...form, ...edit}, [shot]), true, JSON.stringify(edit));
+}
+assert.equal(unsavedAnswer({...stored, updated_at: undefined}, form, [shot]), true);
+const waiting = {...stored, round_state: {state: 'waiting'}};
+assert.equal(unsavedAnswer(waiting, form, [shot]), true);
+assert.equal(unsavedAnswer({...waiting, status: 'unreviewed'}, {...form, status: 'unreviewed'}, [shot]), false);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script, module],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for texture reference checks')
     def test_fbx_basename_fallback_requires_a_unique_match_and_explains_unsaved_images(self):
         script = r"""
@@ -2232,6 +2278,52 @@ assert.doesNotMatch(String(referencedTexture([texture], 'Carpet2.png').notice), 
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script,
                                  (HERE / 'static/model-assets.js').as_uri()], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for UV layout checks')
+    def test_uv_layout_extracts_edges_counts_outside_triangles_and_groups_material_slots(self):
+        script = r"""
+import assert from 'node:assert/strict';
+const {uvLayout, uvChannels} = await import(process.argv[1]);
+const attribute = values => ({count: values.length / 2, getX: i => values[2 * i], getY: i => values[2 * i + 1]});
+const mesh = (uvs, {index, groups = [], vertices = uvs.length / 2, set = 'uv'} = {}) => ({geometry: {
+  attributes: {position: {count: vertices}, ...uvs && {[set]: attribute(uvs)}},
+  index: index ? {count: index.length, getX: i => index[i]} : null,
+  groups, drawRange: {start: 0, count: Infinity},
+}});
+const red = {visible: true}, blue = {visible: true};
+const quad = [0, 0, 1, 0, 1, 1, 0, 1], corners = [0, 1, 2, 0, 2, 3];
+
+const indexed = uvLayout([[mesh(quad, {index: corners}), red]], 0).slots[0];
+assert.equal(indexed.points.length, 8);
+assert.deepEqual([...indexed.faces], corners);
+assert.equal(indexed.edges.length / 2, 5); // the shared diagonal is drawn once
+assert.deepEqual([indexed.triangles, indexed.outside], [2, 0]);
+
+const soup = corners.flatMap(i => quad.slice(2 * i, 2 * i + 2));
+const loose = uvLayout([[mesh(soup), red]], 0).slots[0];
+assert.deepEqual([loose.points.length / 2, loose.edges.length / 2, loose.triangles], [6, 6, 2]);
+
+const bare = uvLayout([[mesh(null, {vertices: 6}), red]], 0);
+assert.deepEqual([bare.missing, bare.slots.length, bare.slots[0].triangles], [1, 1, 0]);
+assert.deepEqual(uvChannels([[mesh(null, {vertices: 3}), red]]), []);
+assert.deepEqual(uvChannels([[mesh(quad), red], [mesh(quad, {set: 'uv1'}), red]]), [0, 1]);
+
+const spill = uvLayout([[mesh([0, 0, 1, 0, 1, 1, -0.5, 1.5], {index: corners}), red]], 0);
+assert.equal(spill.slots[0].outside, 1); // only the triangle that reaches past 0..1
+assert.deepEqual(spill.bounds, [-0.5, 0, 1, 1.5]);
+
+const two = mesh(quad, {index: corners, groups: [
+  {start: 0, count: 3, materialIndex: 1}, {start: 3, count: 3, materialIndex: 0}]});
+const slots = uvLayout([[two, [red, blue]], [two, [red, blue]]], 0).slots;
+assert.deepEqual(slots.map(slot => slot.material === red ? 'red' : 'blue'), ['blue', 'red']);
+assert.deepEqual(slots.map(slot => slot.triangles), [1, 1]); // a shared geometry is not an overlap
+const named = () => ({name: 'Paint', visible: true});
+const cloned = uvLayout([[mesh(quad, {index: corners}), named()], [mesh(soup), named()]], 0).slots;
+assert.deepEqual(cloned.map(slot => slot.triangles), [4]); // loader clones of one material are one slot
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script,
+                                 (HERE / 'static/uv-layout.js').as_uri()], capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
@@ -3024,7 +3116,7 @@ class PreviewBrowser(HTTPFixture):
             expect(card.locator('.review-prose')).to_have_text('실루엣 확인 부탁')
             thumb = card.locator('.inbox-thumb')
             thumb.hover()
-            expect(thumb.locator('.inbox-thumb-picture')).to_have_css('filter', 'brightness(0.55) blur(1px)')
+            expect(thumb.locator('.picture-thumb-image')).to_have_css('filter', 'brightness(0.55) blur(1px)')
             expect(thumb.locator('svg')).to_have_css('opacity', '1')
             thumb.click()
             expect(panel).to_be_hidden()
@@ -3044,7 +3136,7 @@ class PreviewBrowser(HTTPFixture):
 
             opener.click()
             placeholder = panel.locator('[data-asset="Props/Beta"] .inbox-thumb')
-            expect(placeholder.locator('span.inbox-thumb-picture')).to_be_visible()
+            expect(placeholder.locator('span.picture-thumb-image')).to_be_visible()
             placeholder.hover()
             expect(placeholder.locator('svg')).to_have_css('opacity', '1')
             placeholder.press('Enter')
@@ -3183,6 +3275,29 @@ class PreviewBrowser(HTTPFixture):
             self.assertIn('[#2]', send.call_args.args[1])
             self.assertIn('#1 비율 좋고 #2 색감 참고!', send.call_args.args[1])
             self.assertNotIn('Beta', send.call_args.args[1])
+        self.assertEqual(self.errors, [])
+
+    def test_disk_refresh_keeps_unchanged_tiles_preview_and_selection(self):
+        from playwright.sync_api import expect
+
+        folder = f'{ART}/Props/Refresh'
+        kept_file, removed_file = (fixture(self.root, f'{folder}/Work/{name}.png', png((54, 76, 108)))
+                                   for name in ('kept', 'removed'))
+        self.addCleanup(shutil.rmtree, self.root / folder)
+        page = self.page
+        page.add_init_script("localStorage.setItem('asset-hub-auto-refresh', 'true')")
+        self.open_preview(f'{folder}/Work/kept.png')
+        tile = lambda name: page.locator(f'#grid [data-entry="{folder}/Work/{name}.png"]')
+        preview = page.locator('#stage-surface img')
+        expect(preview).to_be_visible()
+        expect(tile('kept').locator('img')).to_be_visible()
+        nodes = [locator.element_handle() for locator in (tile('kept'), tile('kept').locator('img'), preview)]
+        fixture(self.root, f'{folder}/Work/added.png', png((108, 76, 54)))
+        removed_file.unlink()
+        expect(tile('added')).to_be_visible(timeout=15000)
+        expect(tile('removed')).to_have_count(0)
+        self.assertEqual([node.evaluate('node => node.isConnected') for node in nodes], [True] * 3)
+        expect(tile('kept').locator('.tile-open')).to_have_attribute('aria-pressed', 'true')
         self.assertEqual(self.errors, [])
 
     def test_file_tile_menu_closes_with_the_same_trigger(self):
@@ -4171,7 +4286,10 @@ class AIIntegration(HTTPFixture):
         return data['pending_count'], data['unsent_count']
 
     def test_queue_separates_waiting_answers_and_latest_actual_deliveries(self):
-        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.beta, summary='확인 부탁')]))
+        picture = f'{BETA}/Renders/Front.png'
+        fixture(self.root, picture, png((20, 40, 60)))
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.beta, summary='확인 부탁', file=picture)]))
         self.save(self.alpha, notes='first answer')
         self.assertEqual([(r['asset_id'], r['inbox_state']) for r in self.get('/api/review-queue')['items']],
                          [(self.beta, 'waiting'), (self.alpha, 'reviewed')])
@@ -4183,6 +4301,9 @@ class AIIntegration(HTTPFixture):
             self.deliver(status='actionable', asset_ids=[self.beta], target_id='21')
             rows = self.get('/api/review-deliveries')['reviews']
             self.assertEqual([r['asset_id'] for r in rows], [self.beta, self.alpha])
+            # The delivered tab links picture references, so each row carries what was asked.
+            self.assertEqual([(r['request_summary'], r['request_files']) for r in rows],
+                             [('확인 부탁', [dict(path=picture, caption='')]), ('', [])])
             self.assertFalse(self.get('/api/review-queue')['items'])
             resend = dict(status='all', resend_at=rows[1]['sent_at'], asset_ids=[self.alpha], target_id='21')
             self.assertEqual(self.deliver(**resend)['sent_count'], 1)

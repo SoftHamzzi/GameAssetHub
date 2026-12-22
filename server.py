@@ -62,11 +62,11 @@ OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/i18n.js': 'i18n.js',
           '/viewer.js': 'viewer.js', '/viewer-controls.js': 'viewer-controls.js', '/model-assets.js': 'model-assets.js',
-          '/fbx-animation.js': 'fbx-animation.js',
+          '/fbx-animation.js': 'fbx-animation.js', '/uv-view.js': 'uv-view.js', '/uv-layout.js': 'uv-layout.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
           '/media-text.js': 'media-text.js', '/actions-menu.js': 'actions-menu.js', '/catalog-query.js': 'catalog-query.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
-          '/review-round.js': 'review-round.js',
+          '/review-round.js': 'review-round.js', '/dom-sync.js': 'dom-sync.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
           '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
@@ -670,6 +670,11 @@ def review_event(previous, fields, *, answer_request_on_save=True, editing_answe
     if req and answer_request_on_save:
         record['review_request'] = {**req, 'reviewed_at': record['answered_at']}
     return record
+
+
+def review_revision(reviews):
+    """Changes with review content, not with a rewrite of the same answers."""
+    return blake2b(json.dumps(reviews, sort_keys=True).encode('ascii'), digest_size=16).hexdigest()
 
 
 def review_counts(reviews):
@@ -1365,8 +1370,10 @@ class Hub:
             asset = catalog.assets.get(asset_id)
             info = round_state(record)
             resend = bool(snapshot is current and info and info['state'] in FOLDED)
+            request = answer_request(snapshot)
             rows.append(dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id,
                              status=snapshot['status'], note=snapshot.get('notes', ''), choice=choice_for(snapshot),
+                             request_summary=request.get('summary', ''), request_files=request_files(request),
                              sent_at=snapshot['sent_at'], attachments=self.review_attachments(snapshot), resend=resend))
         return sorted(rows, key=lambda row: (row['sent_at'], row['asset_id']), reverse=True)
 
@@ -2229,11 +2236,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/file-context':
                 self.send_json(200, hub.file_context(query.get('id'), query.get('path')))
             elif path == '/api/catalog/signature':
-                with hub.review_transaction():
-                    path = hub.review_path(read=True)
-                    revision = path.stat().st_mtime_ns if path.exists() else None
-                    counts = review_counts(hub.read_reviews())
-                self.send_json(200, {**hub.inventory().report, **counts, 'review_revision': str(revision)})
+                reviews = hub.reviews()
+                self.send_json(200, {**hub.inventory().report, **review_counts(reviews),
+                                     'review_revision': review_revision(reviews)})
             elif path == '/api/assets':
                 catalog = hub.catalog(fresh=True)
                 reviews = hub.reviews()

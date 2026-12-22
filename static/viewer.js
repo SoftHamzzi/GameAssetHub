@@ -91,6 +91,20 @@ export async function createViewer(fileURL) {
   let flightFast = false;
   let quality, light, background, view, unit, overlays, brightness, blur, intensity, rotation, sky;
   let checker, diagnostics = new Set();
+  // The UV view beside the model: the set it shows, which the checker on the model follows.
+  let uvPane = null, uvRequest = 0, uvChannel = 0, pick = 0, pickCost = 0, notifyUser;
+  const raycaster = new T.Raycaster(), pointer = new T.Vector2(), hitUv = new T.Vector2();
+  const uvAttribute = () => uvChannel ? `uv${uvChannel}` : 'uv';
+  function checkerTexture() {
+    const pixels = new Uint8Array(8 * 8 * 4);
+    for (let i = 0; i < 64; i++) {
+      pixels[i * 4] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = (i % 8 + Math.floor(i / 8)) % 2 ? 232 : 52;
+      pixels[i * 4 + 3] = 255;
+    }
+    const texture = new T.DataTexture(pixels, 8, 8); texture.magFilter = texture.minFilter = T.NearestFilter;
+    texture.wrapS = texture.wrapT = T.RepeatWrapping; texture.needsUpdate = true;
+    return texture;
+  }
   const wireLines = [], wireGeometries = new Map(), deformingLines = [];
   let wireBase, wireEdges, wirePoseDirty, wireTris, xRay, rig, rigPoseDirty;
   const posedPoint = new T.Vector3();
@@ -194,7 +208,9 @@ export async function createViewer(fileURL) {
   function resize() {
     if (!host?.clientWidth || !host.clientHeight) return;
     renderer.setPixelRatio(dpr()); renderer.setSize(host.clientWidth, host.clientHeight, false);
-    camera.aspect = host.clientWidth / host.clientHeight; camera.updateProjectionMatrix(); paint();
+    camera.aspect = host.clientWidth / host.clientHeight; camera.updateProjectionMatrix();
+    // A resized canvas is blank until drawn; drawing now keeps it steady while the UV panel slides.
+    render();
   }
   const observer = new ResizeObserver(resize);
   const intersection = new IntersectionObserver(entries => {
@@ -205,6 +221,7 @@ export async function createViewer(fileURL) {
   }
   document.addEventListener('visibilitychange', visibility);
   orbit.addEventListener('change', () => {
+    uvPane?.mark(null);
     controls?.bearing(camera.quaternion);
     paint();
   });
@@ -280,15 +297,8 @@ export async function createViewer(fileURL) {
       wireEdges = new T.LineBasicMaterial({color: 0xb8c4ff, transparent: true, depthWrite: false, toneMapped: false});
       tuneWire(); wirePoseDirty = true;
     }
-    if (next === 'UV Checker' && stats.missingUV < stats.meshes) {
-      const pixels = new Uint8Array(8 * 8 * 4);
-      for (let i = 0; i < 64; i++) {
-        pixels[i * 4] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = (i % 8 + Math.floor(i / 8)) % 2 ? 232 : 52;
-        pixels[i * 4 + 3] = 255;
-      }
-      checker = new T.DataTexture(pixels, 8, 8); checker.magFilter = T.NearestFilter; checker.minFilter = T.NearestFilter;
-      checker.wrapS = checker.wrapT = T.RepeatWrapping; checker.needsUpdate = true;
-    }
+    if (next === 'UV Checker') { checker = checkerTexture(); checker.channel = uvChannel; }
+    let missing = 0;
     for (const [mesh, original] of stats.original) {
       if (next === 'Lit') { mesh.material = original; continue; }
       if (next === 'Wireframe') {
@@ -296,7 +306,8 @@ export async function createViewer(fileURL) {
         addWire(mesh);
         continue;
       }
-      const uv = Boolean(mesh.geometry.attributes.uv);
+      const uv = Boolean(mesh.geometry.attributes[uvAttribute()]);
+      if (!uv) missing++;
       const replacement = material => {
         const key = `${material.id}/${uv}`;
         if (cache.has(key)) return cache.get(key);
@@ -313,10 +324,55 @@ export async function createViewer(fileURL) {
       };
       mesh.material = Array.isArray(original) ? original.map(replacement) : replacement(original);
     }
-    controls.diagnostic(next === 'UV Checker' && stats.missingUV ? $t('missing_uvs_meshes_orange', {p1: stats.missingUV}) :
+    controls.diagnostic(next === 'UV Checker' && missing ? $t('missing_uvs_meshes_orange', {p1: missing}) :
       next === 'Normals' ? $t('surface_normal_direction_relative_to_the_view') : '');
     paint();
   }
+  async function showUv(on) {
+    const request = ++uvRequest;
+    if (!on) {
+      const pane = uvPane;
+      if (pane && await pane.hide() && uvPane === pane) uvPane = null;
+      return;
+    }
+    if (uvPane) { uvPane.show(); return; }
+    // Loaded on first use: only this mode needs it.
+    const {mountUvView} = await import('./uv-view.js');
+    if (request !== uvRequest) return;
+    uvPane = mountUvView(T, host.parentElement, {
+      meshes: [...stats.original], vDown: ['.glb', '.gltf'].includes(file.preview_ext || file.ext), channel: uvChannel,
+      setChannel(channel) { uvChannel = channel; costume(view); }, checker: checkerTexture,
+    });
+    uvPane.show();
+  }
+  function closeUv() {
+    uvRequest++; clearTimeout(pick); pick = 0;
+    uvPane?.dispose(); uvPane = null; uvChannel = 0;
+  }
+  // Marks the UV position under the pointer. One cast at a time, spaced by what the last one cost.
+  function castUv() {
+    pick = 0;
+    if (!uvPane) return;
+    const started = performance.now();
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster.intersectObjects([...stats.original.keys()], false)
+      .find(({object, face}) => [object.material].flat()[face.materialIndex]?.visible);
+    const uv = hit?.object.geometry.attributes[uvAttribute()];
+    if (uv) {
+      const {a, b, c, materialIndex} = hit.face;
+      uvPane.mark(T.Triangle.getInterpolatedAttribute(uv, a, b, c, hit.barycoord, hitUv),
+        [stats.original.get(hit.object)].flat()[materialIndex]);
+    } else uvPane.mark(null);
+    pickCost = performance.now() - started;
+  }
+  function stopCast() { clearTimeout(pick); pick = 0; uvPane?.mark(null); }
+  canvas.addEventListener('pointermove', event => {
+    if (!uvPane) return;
+    if (event.buttons) { stopCast(); return; }
+    pointer.set(event.offsetX / canvas.clientWidth * 2 - 1, 1 - event.offsetY / canvas.clientHeight * 2);
+    pick ||= setTimeout(castUv, Math.max(16, pickCost * 3));
+  });
+  canvas.addEventListener('pointerleave', stopCast);
   function sampleHemispheres(pixels, width, height, type) {
     // Phong and Lambert do not sample scene.environment. Use the HDR's mean radiance above and below.
     const colors = [new T.Color(0), new T.Color(0)], weights = [0, 0];
@@ -525,7 +581,7 @@ export async function createViewer(fileURL) {
     } finally {
       scene.background = current;
       Object.values(helpers).forEach((node, i) => { node.visible = visibility[i]; });
-      resize(); render();
+      resize();
     }
     return new Promise((resolve, reject) => output.toBlob(blob => {
       output.width = output.height = 0;
@@ -540,7 +596,7 @@ export async function createViewer(fileURL) {
     frame = lastFrame = 0; playing = seeking = false;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(root); }
     mixer = clip = root = clips = null;
-    costume('Lit'); hdrTarget?.dispose(); hdrTarget = hdrHemispheres = null; scene.environment = scene.background = null;
+    closeUv(); costume('Lit'); hdrTarget?.dispose(); hdrTarget = hdrHemispheres = null; scene.environment = scene.background = null;
     if (key.shadow.map) { key.shadow.map.dispose(); key.shadow.map = null; }
     if (model.children.length) { release(model); model.clear(); renderer.renderLists.dispose(); }
     rig = null; rigPoseDirty = false;
@@ -555,7 +611,10 @@ export async function createViewer(fileURL) {
     setLight(value) { light = value; refreshLighting(); }, setBackground(value) { background = value; refreshLighting(); },
     setSky(value) { sky = value; refreshLighting(); },
     setHDR, setHDRSettings(values) { ({brightness, blur, intensity, rotation} = values); refreshLighting(); },
-    setMode(value) { view = value; costume(value); },
+    setMode(value) {
+      view = value; costume(value);
+      showUv(value === 'UV Checker').catch(() => notifyUser($t('operation_failed'), true));
+    },
     setWireTopology(value) { if (wireTris !== value) { wireTris = value; if (wireEdges) costume(view); } },
     setWireXRay(value) { xRay = value; tuneWire(); paint(); },
     setSkeleton,
@@ -566,7 +625,7 @@ export async function createViewer(fileURL) {
     endSeek() { if (seeking) { seeking = false; if (clip.loop === T.LoopRepeat || clip.time < clip.getClip().duration) playback(true); } },
     async load(container, toolbar, selected, asset, {overlay, expand, notify, bind, warning, ready}) {
       close(); loading = new AbortController(); const {signal} = loading;
-      host = container; file = selected; host.replaceChildren(canvas);
+      host = container; file = selected; notifyUser = notify; host.replaceChildren(canvas);
       quality = 'light'; light = 'studio'; background = 'theme'; view = 'Lit'; unit = 'auto'; sky = 'none';
       ({brightness, blur, intensity} = hdrDefaults);
       rotation = T.MathUtils.degToRad(hdrDefaults.rotation);

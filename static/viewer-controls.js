@@ -164,6 +164,13 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     wireMode.setAttribute('aria-pressed', 'false');
     viewer.setMode(value);
   });
+  // The UV button also toggles itself off, closing the UV view.
+  const uvButton = view.lastElementChild, selectUv = uvButton.onclick;
+  $prop(uvButton, 'title', $t('uv_layout_and_checker'));
+  uvButton.onclick = () => {
+    if (uvButton.getAttribute('aria-pressed') === 'true') view.querySelector('[data-value=Lit]').click();
+    else selectUv();
+  };
   if (canToggleSkeleton) {
     const skeleton = setIconButton(button('', () => {
       const on = skeleton.getAttribute('aria-pressed') !== 'true';

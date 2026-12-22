@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## [1.2.1] - 2026-12-23
+
+- Auto refresh no longer makes the page flicker: the hub reacts only to real changes, and a refresh (automatic or manual) updates just the files that changed while keeping the preview, scroll position, selection and anything you are typing.
+- The Send to AI dialog scrolls in one place; the send buttons stay pinned at the bottom.
+- A picture's thumbnail, caption row and **Image N** links now act as one: pointing at any of them highlights all of them and shows the magnifier on the thumbnail. The delivered tab shows the request and these links too, instead of raw picture paths.
+- **Save review** turns into a grey **Saved** until the answer changes, and the asset's review tab has **Save and send now** too.
+- Press **UV** in the 3D preview to slide in the model's UV layout beside it (above it in a narrow preview): one colour per material, the base color texture or checker behind it, a UV set picker, zoom and pan, and a marker for the point under the pointer on the model. Press **UV** again to close it.
 
 ## [1.2.0] - 2026-12-23
 

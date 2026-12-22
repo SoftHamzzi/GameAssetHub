@@ -1,7 +1,7 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
-  errorText, bound, labelNode, number, dateFormat} from './i18n.js';
+  errorText, message, joined, bound, labelNode, number, dateFormat} from './i18n.js';
 import {attachmentKinds} from './review-attachments.js';
-import {optionRecommendation} from './review-round.js';
+import {optionRecommendation, requestPictures} from './review-round.js';
 import {setIconButton} from './actions-menu.js';
 import {makeInboxPanel} from './review-inbox.js';
 
@@ -37,10 +37,10 @@ function rememberedTarget(choices, remembered) {
 export function makeAIDelivery({
   api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
   beforeSend, countsChanged, jumpToAsset, openReviewPicture, currentPicture, revealInspector, openEditor, onReviewSaved, onDelivered,
-  uploadAttachment, removeAttachment, openAttachments, dropZone,
+  uploadAttachment, removeAttachment, openAttachments, dropZone, onControls,
 }) {
   const dialog = $('pending-dialog'), select = $('ai-target');
-  const main = $('pending');
+  const main = $('pending'), scroller = dialog.querySelector('.handoff-body');
   const cards = $('pending-cards'), preview = $('pending-preview');
   const deliveryCount = $('pending-count'), deliveryRetry = $('delivery-retry');
   const refresh = setIconButton($('ai-refresh'), 'refresh', $t('refresh_ai_connections'));
@@ -52,7 +52,7 @@ export function makeAIDelivery({
 
   let mode = null;
   let settingsRequest = 0;
-  let revision = 0, deliveryRequest = 0, targetRequest = 0;
+  let revision = 0, deliveryRequest = 0, targetRequest = 0, targetsChecked = 0;
   let working = false, configs = {}, client = 'omp';
   let choices = [], remembered = null;
   try { remembered = JSON.parse(preference(targetPreference) ?? 'null'); }
@@ -61,10 +61,9 @@ export function makeAIDelivery({
   function activeQueue() { return dialog.open; }
 
   function feedback(message, error = false, near = $('pending-feedback')) {
-    if (activeQueue()) {
-      $text(near, message);
-      near.dataset.error = error;
-    } else if (message) notify(message, error);
+    $text(near, message);
+    near.dataset.error = error;
+    if (!activeQueue() && message) notify(message, error);
   }
 
   function showCopyPreview(text) {
@@ -76,15 +75,61 @@ export function makeAIDelivery({
 
   function hideCopyPreview() { preview.hidden = true; }
 
+  // The AI session a delivery goes to; none while the sessions are being checked.
+  const currentTarget = () => refresh.disabled ? '' : select.value;
+
+  function postReview(body) {
+    return api('/api/review', jsonPost(body), headers => setCounts({
+      unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
+      badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
+    }));
+  }
+
+  // One path for Save and Save and deliver, from an inbox card or the inspector form.
+  // `save` stores the form; it is null when nothing is unsaved and the stored answer only needs delivering.
+  async function submitReview({assetId, name, andSend, save, saveLine, deliveryLine = () => undefined, after}) {
+    if (working) return;
+    working = true; controls();
+    let line = saveLine, ok = false;
+    try {
+      await beforeSend();
+      const saved = save ? await save() : null;
+      if (andSend) {
+        line = deliveryLine;
+        feedback($t('delivering_saved_review'), false, line());
+        const targetId = currentTarget();
+        const result = await api('/api/ai/send', jsonPost({
+          status: 'actionable',
+          asset_ids: [assetId],
+          unsent_only: false,
+          ...(targetId ? {target_id: targetId} : {}),
+        }));
+        setCounts(result);
+        if (result.sent_count) await onDelivered();
+        const outcome = result.sent_count ? $t('sent_the_review_for_to', {p1: result.target_label, p2: name})
+          : result.mode === 'no_target' ? $t('saved_but_no_ai_session_is_available')
+          : $t('there_are_no_completed_reviews_to_send');
+        feedback(saved?.warning ? joined([outcome, message(saved.warning)], '\n') : outcome,
+          !result.sent_count || Boolean(saved?.warning), line());
+      }
+      ok = true;
+    } catch (error) {
+      feedback(errorText(error), true, line());
+    } finally {
+      try { await after?.(ok); }
+      finally { working = false; controls(); }
+    }
+  }
+
   const inbox = makeInboxPanel({
     api, jsonPost, el, button, pressed, fileURL, copy,
     beforeSend, jumpToAsset, openReviewPicture, currentPicture, dock, openEditor, onReviewSaved, onDelivered,
     uploadAttachment, removeAttachment, openAttachments, dropZone,
-    getTarget: () => refresh.disabled ? '' : select.value,
+    getTarget: currentTarget,
     isOpen: () => activeQueue() && mode === 'inbox',
     closeDialog: () => dialog.close(),
     onCounts: data => setCounts(data),
-    feedback,
+    feedback, postReview, submitReview,
     showCopyPreview,
     hideCopyPreview,
     isWorking: () => working,
@@ -109,8 +154,9 @@ export function makeAIDelivery({
   function controls() {
     main.disabled = working;
     select.disabled = working || refresh.disabled || !choices.length;
-    for (const item of cards.querySelectorAll('button')) item.disabled = select.disabled || !select.value;
+    for (const item of cards.querySelectorAll('.actions button')) item.disabled = select.disabled || !select.value;
     inbox.updateControls();
+    onControls();
   }
 
   function setMode(nextMode, load = true) {
@@ -122,6 +168,8 @@ export function makeAIDelivery({
     }
     inboxPanelEl.hidden = mode !== 'inbox';
     deliveryPanelEl.hidden = mode !== 'delivery';
+    $('inbox-actions').hidden = mode !== 'inbox';
+    scroller.scrollTop = 0;
     inbox.clearCopy();
     $text($('pending-feedback'), '');
     if (load && activeQueue()) {
@@ -204,8 +252,14 @@ export function makeAIDelivery({
     controls();
   }
 
+  // The inspector offers delivery without the dialog, so keep the session list reasonably fresh for it.
+  function ensureTargets() {
+    if (!refresh.disabled && Date.now() - targetsChecked > 15000) loadTargets();
+  }
+
   async function loadTargets() {
     const request = ++targetRequest, expected = revision;
+    targetsChecked = Date.now();
     refresh.disabled = true;
     const message = $('ai-connection-message');
     message.hidden = false;
@@ -214,10 +268,10 @@ export function makeAIDelivery({
     controls();
     try {
       const data = await api('/api/ai/status', {signal: AbortSignal.timeout(10000)});
-      if (request !== targetRequest || !activeQueue()) return;
+      if (request !== targetRequest) return;
       setCounts(data, expected); renderTargets(data);
     } catch {
-      if (request !== targetRequest || !activeQueue()) return;
+      if (request !== targetRequest) return;
       choices = [];
       select.replaceChildren($option('', $t('choose_an_ai_session')));
       $('ai-connection-dot').dataset.status = 'unreviewed';
@@ -238,15 +292,20 @@ export function makeAIDelivery({
     state.append(statusDot, labelNode($live(() => `${bound(statusDot, 'title')} · `)), time);
     const name = el('strong', '', row.path); $prop(name, 'title', row.asset_id); head.append(name, state);
     card.append(head);
-    const choice = row.choice;
+    card.dataset.pictureScope = '';
+    const choice = row.choice, files = row.request_files;
+    const view = requestPictures({el, button, fileURL, current: currentPicture,
+      open: path => openReviewPicture(row.asset_id, files[0]?.path, path, dock)}, files);
+    const request = view.request({summary: row.request_summary, question: choice?.question});
+    if (request) card.append(request);
     if (choice) {
       const answer = el('div', 'handoff-notes');
-      if (choice.question) answer.append(el('p', '', choice.question));
       const notes = choice.option_notes ?? {};
       for (const {key, label} of choice.options) {
         const selected = choice.picked.includes(key), recommended = choice.recommended.includes(key);
         const note = Object.hasOwn(notes, key) ? notes[key] : '';
-        const line = el('p', '', $live(() => `${label} (${selected ? $t('selected') : $t('not_selected')})`));
+        const line = view.text('p', '', label);
+        line.append(labelNode($live(() => ` (${selected ? $t('selected') : $t('not_selected')})`)));
         if (recommended) line.append(optionRecommendation(el));
         if (note) line.append(`: ${note}`);
         answer.append(line);
@@ -315,6 +374,7 @@ export function makeAIDelivery({
     inbox.reset();
     delete dialog.dataset.docked;
     dialog.showModal();
+    scroller.scrollTop = 0;
     setMode(initialMode, false);
     loadTargets();
     if (initialMode === 'inbox') inbox.loadList();
@@ -324,11 +384,12 @@ export function makeAIDelivery({
   function dock() {
     revealInspector();
     if (dialog.dataset.docked !== undefined) return;
-    const focus = document.activeElement;
+    const focus = document.activeElement, top = scroller.scrollTop;
     dialog.close();
     $('inspector').append(dialog);
     dialog.dataset.docked = '';
     dialog.show();
+    scroller.scrollTop = top;
     if (focus && dialog.contains(focus)) focus.focus({preventScroll: true});
   }
 
@@ -368,7 +429,7 @@ export function makeAIDelivery({
   close.onclick = () => dialog.close();
   dialog.onclose = () => {
     if (dialog.open) return;
-    deliveryRequest++; targetRequest++; inbox.cancel();
+    deliveryRequest++; inbox.cancel();
     if (location.hash === '#inbox') history.replaceState(null, '', location.pathname + location.search);
   };
   modeTabs.onclick = event => {
@@ -397,6 +458,7 @@ export function makeAIDelivery({
   };
   controls();
   return {setCounts, open, revision: () => revision, showPreview, busy: () => working || inbox.hasDraft(),
+    postReview, submitReview, ensureTargets, working: () => working, hasTarget: () => Boolean(currentTarget()),
     refreshInbox: () => activeQueue() && mode === 'inbox' && !working && !inbox.hasDraft() ? inbox.loadList() : null,
     // A sketch started from an inbox card was saved: reopen that card with the new #N in its note.
     returnSketch(assetId, ref) { inbox.queueRef(assetId, ref); open('inbox'); }};

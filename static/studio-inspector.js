@@ -99,18 +99,21 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     for (const {key, label} of options) {
       const group = el('div', 'review-option'), mark = el('label'), check = el('input');
       check.type = 'checkbox'; check.checked = draft.picked.includes(key);
-      mark.append(check, requestText('span', '', label));
+      const title = requestText('span', '', label);
+      // Control names and tooltips read like the label on screen, not like its picture-link source.
+      const name = title.textContent;
+      mark.append(check, title);
       if (recommended?.includes(key)) mark.append(optionRecommendation(el));
       group.append(mark); choices.append(group);
       if (locked) {
         if (draft.optionNotes[key]) group.append(el('p', 'locked-option-note', draft.optionNotes[key]));
         continue;
       }
-      const memo = field(key, $t('note_for', {p1: label}), $t('add_more_details_about_this_option_you'));
+      const memo = field(key, $t('note_for', {p1: name}), $t('add_more_details_about_this_option_you'));
       const text = memo.querySelector('textarea');
       const preview = el('span', 'review-note-preview'), photos = el('small', 'review-note-photos');
       const toggle = button('', () => showNote(true, true), 'review-note-link');
-      $attr(toggle, 'aria-label', $t('edit_note_for', {p1: label}));
+      $attr(toggle, 'aria-label', $t('edit_note_for', {p1: name}));
       toggle.append(preview, photos);
       function paintPreview() {
         const refs = new Set();
@@ -337,6 +340,9 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     form.onsubmit = event => { event.preventDefault(); const tag = input.value.trim(); if (tag) mutate([owner.id], {add_tag: tag}); };
     form.append(input, add); tagArea.append(pills, form);
   }
+  // A disk refresh repaints textures and sizes without rebuilding the review panel.
+  function updateFiles(data) { detail = data; paintModel(); text(); }
+
   function updateReview(data, error) {
     detail = data;
     const owner = selectedOwner();
@@ -409,5 +415,5 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     updateReview(null);
     pending.then(data => { if (!signal.aborted && data) updateReview(data); }, error => { if (!signal.aborted) updateReview(null, errorText(error)); });
   }
-  return {show, setGeometry, setImage, updateReview};
+  return {show, setGeometry, setImage, updateReview, updateFiles};
 }

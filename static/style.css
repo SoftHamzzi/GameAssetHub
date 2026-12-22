@@ -265,6 +265,37 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .axis-tip.axis-minus {width:13px;height:13px;background:var(--stage-bg);color:var(--axis)}
 .axis-tip:hover {background:var(--text)!important}
 .stage-frame>.viewer-warning {flex:none;max-height:18%;overflow:auto;font-size:10px;white-space:pre-line}
+/* UV view: data-uv goes closed -> open -> closed on the stage; the panel slides in as the 3D view gives way. */
+.stage-viewport[data-uv] {container:stage/size;overflow:hidden}
+.stage-viewport[data-uv=open]>:is(.preview,.stage-overlay) {left:50%}
+.uv-view {position:absolute;left:0;top:0;width:50%;height:100%;display:flex;flex-direction:column;background:var(--panel);border-right:1px solid var(--border);transform:translateX(-100%)}
+.stage-viewport[data-uv=open]>.uv-view {transform:none}
+@container stage (max-width:620px) {
+  .stage-viewport[data-uv=open]>:is(.preview,.stage-overlay) {left:0;top:50%}
+  .stage-viewport>.uv-view {width:100%;height:50%;border-right:0;border-bottom:1px solid var(--border);transform:translateY(-100%)}
+}
+@media(prefers-reduced-motion:no-preference) {
+  .stage-viewport[data-uv]>:is(.preview,.stage-overlay) {transition:left .22s ease-out,top .22s ease-out}
+  .stage-viewport[data-uv]>.uv-view {transition:transform .22s ease-out}
+  .uv-view>:not(.uv-head) {transition:opacity .15s ease-out}
+}
+.uv-view:not([data-ready])>:not(.uv-head) {opacity:0}
+.uv-head {display:flex;align-items:center;gap:7px;flex:none;min-height:39px;padding:5px 8px;border-bottom:1px solid var(--border)}
+.uv-head select {font-size:11px;min-width:0}
+.uv-head>.icon-button {margin-left:auto}
+.uv-sheet {position:relative;flex:1;min-height:0;overflow:hidden;background:var(--stage-bg);cursor:grab;touch-action:none;user-select:none}
+.uv-sheet:active {cursor:grabbing}
+.uv-sheet>canvas {position:absolute;inset:0;width:100%;height:100%;display:block}
+.uv-square {position:absolute;border:1px solid #fff;box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000;pointer-events:none}
+.uv-marker {position:absolute;width:11px;height:11px;transform:translate(-50%,-50%);border:2px solid #fff;border-radius:50%;background:var(--swatch);box-shadow:0 0 0 1.5px #000;pointer-events:none}
+.uv-empty {position:absolute;inset:0;margin:auto;width:fit-content;height:fit-content;max-width:90%;padding:5px 10px;border-radius:6px;background:var(--panel-elevated);color:var(--muted);text-align:center;pointer-events:none}
+.uv-note {flex:none;margin:0;padding:3px 8px;font-size:10px;color:var(--muted);border-top:1px solid var(--border)}
+.uv-legend {display:flex;flex-wrap:wrap;gap:4px;flex:none;max-height:25%;overflow:auto;padding:5px 8px;border-top:1px solid var(--border)}
+.uv-legend:empty {display:none}
+.uv-slot {display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;min-height:22px;padding:2px 7px;font-size:11px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--muted)}
+.uv-slot[aria-pressed=true] {background:var(--accent-soft);color:var(--accent-text);border-color:var(--accent)}
+.uv-slot>i {flex:none;width:10px;height:10px;border-radius:3px;background:var(--swatch)}
+.uv-slot>span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .image-surface {cursor:grab;touch-action:none}
 .image-surface:active {cursor:grabbing}
 .image-surface .inspect-sheet img {width:100%;height:100%;display:block;user-select:none}
@@ -401,8 +432,8 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .review-buttons [data-status=unreviewed] {--review-color:var(--muted)}
 .review-buttons button[aria-pressed=true] {border-color:var(--review-color);color:var(--review-color);font-weight:700;
   background:color-mix(in srgb,var(--review-color) 13%,var(--panel))}
-#save-review {width:100%;min-height:33px}
-#review-save-status[data-saved=true] {color:var(--ok)}
+.review-save-row>button {flex:1 1 auto;justify-content:center;min-height:33px}
+#review-save-status[data-saved=true]:not([data-error=true]) {color:var(--ok)}
 .review-extra {color:var(--muted)}
 .review-extra>summary,.attachment-manage>summary {cursor:pointer;padding:3px 0;font-size:12px}
 .review-extra>*+* {margin-top:5px}
@@ -428,7 +459,9 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .hub-update-dialog pre {max-height:min(45vh,26rem);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .hub-update-dialog h2 {margin:0}
 .review-round-history p {white-space:pre-wrap;overflow-wrap:anywhere;margin:.35rem 0}
-.review-choice textarea {resize:vertical;line-height:1.5}
+/* Answer fields grow with their text, so a form never scrolls inside the panel that already scrolls. */
+.review-choice textarea {resize:vertical;line-height:1.5;field-sizing:content;min-height:calc(2lh + 12px)}
+.review-choice .review-other {min-height:calc(1lh + 12px)}
 .tag-line {display:flex;gap:4px}
 .tag-input {min-width:0}
 .upload-target {display:grid;grid-template-columns:1fr auto;gap:5px}
@@ -464,7 +497,7 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 @media(prefers-reduced-motion:no-preference) {button,.button{transition:background-color .14s,border-color .14s}}
 
 .request-pictures {display:grid;gap:2px}
-.request-picture {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:8px;text-align:left;line-height:1.45;padding:4px 6px;border:0;background:transparent}
+.request-picture {display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;gap:8px;text-align:left;line-height:1.45;padding:3px 6px;border:0;background:transparent}
 .request-picture b {white-space:nowrap;color:var(--accent-text)}
 .request-picture span {white-space:normal;overflow-wrap:anywhere}
 .request-picture[aria-pressed=true],.request-picture:hover {background:var(--accent-soft);color:var(--accent-text)}
@@ -479,7 +512,7 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .attachment-drop>.actions {padding:0 6px 5px}
 .attachment-drop.is-over,.stage-frame.is-over,.studio-viewport.is-over {outline:2px solid var(--accent);outline-offset:-2px}
 .review-choice textarea.is-over {outline:2px solid var(--accent);outline-offset:-2px;border-radius:6px}
-.handoff-thumbs {display:flex;gap:8px;max-width:100%;overflow:auto;padding:5px 5px 2px}
+.handoff-thumbs {display:flex;flex-wrap:wrap;gap:8px;max-width:100%;padding:5px 5px 2px}
 .attachment-chips {display:flex;flex-wrap:wrap;gap:8px;padding:5px 4px 1px}
 .attachment-chips:empty {display:none}
 .attachment-chip {position:relative;flex:none;display:inline-flex}
@@ -512,10 +545,13 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .reference-body ul {max-height:25dvh;overflow:auto;margin:0;padding-left:20px;overflow-wrap:anywhere}
 .reference-body p {color:var(--muted)}
 .reference-body p:empty {display:none}
-.pending-dialog {width:min(595px,94vw);max-height:min(88dvh,850px)}
+.pending-dialog {width:min(595px,94vw);max-height:min(88dvh,850px);overflow:hidden}
 .pending-dialog[open] {display:flex;flex-direction:column}
-.handoff-body,.handoff-queue {display:grid;gap:9px}
-.handoff-body {overflow:auto;padding:12px 15px}
+/* Header, then the only scrolling region, then the send actions pinned below it. */
+.handoff-top {display:grid;gap:9px;padding:12px 15px 0}
+.handoff-body {flex:1 1 auto;min-height:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:9px;padding:9px 15px 12px}
+.handoff-foot {display:grid;gap:7px;padding:9px 15px 11px;border-top:1px solid var(--border)}
+.handoff-foot:not(:has(>:not([hidden],:empty))) {display:none}
 .handoff-card-head,.handoff-status {display:flex;align-items:center;gap:7px}
 .ai-connection {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:5px 8px;
   padding-bottom:8px;border-bottom:1px solid var(--border)}
@@ -525,43 +561,44 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .ai-list-status {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;color:var(--muted)}
 .ai-list-status [data-error=true],.ai-connection>p[data-error=true],.ai-action-result[data-error=true] {color:var(--danger)}
 .ai-action-result:empty {display:none}
-.handoff-cards {display:grid;gap:5px;max-height:32dvh;overflow:auto}
+.handoff-cards {display:grid;gap:5px}
 .handoff-cards:empty,#pending-feedback:empty {display:none}
 .handoff-card {display:grid;gap:5px;padding:7px 9px;border:1px solid var(--border);border-radius:7px;background:var(--bg)}
 .handoff-card-head {justify-content:space-between;overflow-wrap:anywhere}
 .handoff-status {flex:none;color:var(--muted);font-size:11px}
 .handoff-notes {white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
 .handoff-thumbs img {flex:none;width:40px;border-radius:4px}
+.picture-thumb {position:relative;display:block;flex:none;width:32px;height:32px;padding:0;overflow:hidden;border-radius:5px}
+.picture-thumb-image {display:block;width:100%;height:100%;object-fit:cover;background:var(--panel-elevated)}
+.picture-thumb .hub-icon {--icon-size:20px;position:absolute;inset:0;margin:auto;color:white;opacity:0}
+[data-lit] .picture-thumb-image {filter:brightness(.55) blur(1px)}
+[data-lit] .picture-thumb .hub-icon,.picture-thumb[data-lit] .hub-icon {opacity:1}
+[data-picture-ref][data-lit] {outline:2px solid var(--accent);outline-offset:-1px}
 .handoff-card button {min-height:22px;padding:2px 5px;font-size:10px}
-.ai-deliver-actions {padding-top:7px;border-top:1px solid var(--border)}
 .ai-deliver-actions>button:disabled {color:var(--muted);background:var(--panel);border-color:var(--border)}
 #pending-feedback[data-error=true] {color:var(--danger)}
 .pending-dialog {width:min(680px,94vw)}
 .pending-dialog[data-docked] {position:absolute;inset:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;
-  border-radius:0;box-shadow:none;z-index:2;overflow:auto}
-.pending-dialog[data-docked] .inbox-cards {max-height:none}
+  border-radius:0;box-shadow:none;z-index:2}
 .ai-mode-tabs {display:grid;grid-template-columns:1fr 1fr;width:100%}
 .ai-mode-tabs>button {display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:30px;font-weight:600}
 .ai-mode-tabs>button[aria-selected=true] {background:var(--accent-soft);color:var(--accent-text);border-color:var(--accent);font-weight:750}
 .ai-mode-tabs>button[aria-selected=false]:not(:disabled):hover {background:var(--surface);border-color:var(--border)}
 .ai-mode-tabs>button:focus-visible {outline-offset:1px}
 .ai-tab-panel {display:grid;gap:9px;min-width:0}
-.inbox-cards {max-height:52dvh;gap:8px}
+.inbox-cards {gap:8px}
 .inbox-card {gap:7px;padding:9px 11px}
 .inbox-card[data-state=reviewed] {border-color:color-mix(in srgb,var(--ok) 45%,var(--border))}
 .inbox-card-head {align-items:flex-start}
 .pending-dialog[data-docked] .inbox-card-head {display:grid;gap:5px}
 .pending-dialog[data-docked] .inbox-head-right {justify-content:space-between}
 .inbox-ident {display:flex;align-items:center;gap:8px;min-width:0;flex:1}
-button.inbox-thumb {position:relative;flex:none;width:40px;height:40px;padding:0;overflow:hidden;background:var(--panel)}
-.inbox-thumb-picture {display:block;width:100%;height:100%;object-fit:cover;background:var(--panel-elevated)}
-.inbox-thumb .hub-icon {--icon-size:20px;position:absolute;inset:0;margin:auto;color:white;opacity:0}
-.inbox-thumb:is(:hover,:focus-visible) .inbox-thumb-picture {filter:brightness(.55) blur(1px)}
-.inbox-thumb:is(:hover,:focus-visible) .hub-icon {opacity:1}
+button.inbox-thumb {width:40px;height:40px;background:var(--panel)}
+.inbox-meta[data-lit],.request-picture[data-lit] {background:var(--accent-soft);color:var(--accent-text)}
 button.inbox-meta {display:grid;gap:2px;min-width:0;text-align:left;font-size:inherit;background:transparent;border-color:transparent}
 .inbox-meta strong,.inbox-meta .inbox-path {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inbox-head-right {display:flex;align-items:center;gap:6px;flex:none}
-.handoff-body textarea {display:block;width:100%;resize:vertical;font:12px/1.4 Consolas,monospace}
+.handoff-body textarea {display:block;width:100%;resize:vertical;font:12px/1.4 Consolas,monospace;field-sizing:content}
 
 .crop-frame {position:absolute;pointer-events:none;z-index:1;border:1px solid #fff;background:#6d9fff39;box-shadow:0 0 0 1px #101319}
 

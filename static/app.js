@@ -10,8 +10,9 @@ import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
-import {lockRound, optionRecommendation, requestPictures, roundBadge, roundLabel, roundPresentation, sentRound} from './review-round.js';
+import {lockRound, optionRecommendation, requestPictures, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unsavedAnswer} from './review-round.js';
 import {makeUpdates} from './updates.js';
+import {setText} from './dom-sync.js';
 
 const $ = id => document.getElementById(id);
 await initLanguage(preference);
@@ -26,8 +27,12 @@ const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mti
 const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
 const drafts = new Map(), modelDetails = new Map();
 const roundEdits = new Map();
+// Attachments as they were at the last save, for assets whose attachments changed since.
+const attachmentsAtSave = new Map();
+// The answer form the inspector shows: its draft and how to repaint it.
+let reviewForm = null;
 let assets = [], assetById = new Map(), collection;
-let selectedId = null, detail = null, selectedFile = null, detailSeq = 0, detailRead;
+let selectedId = null, detail = null, selectedFile = null, selectedFolder = null, detailSeq = 0, detailRead;
 let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
 let batchWriting = new Set(), toastTimer, currentRead;
 let engine, markupPrefix;
@@ -148,7 +153,7 @@ const studio = makeImageStudio({
     const next = {...file, ...result, size, name: result.path.split('/').at(-1),
       ext: mode === 'new_version' ? '.png' : file.ext};
     if (mode === 'overwrite') compare.refresh(next);
-    await readCatalog(false);
+    await readCatalog();
     if (selectedId === assetId) {
       const owner = assets.find(asset => asset.thumbnail === next.path)?.id ?? assetId;
       await jumpToAsset(owner, next.path, false);
@@ -342,7 +347,7 @@ async function openReviewPicture(id, fallback, path, dock) {
     if (selectedId !== id || file.asset_id !== id) {
       await jumpToAsset(file.asset_id, path);
     } else if (currentPicture() !== path) {
-      selectedFile = file;
+      selectedFile = file; selectedFolder = null;
       paintReviewPictures();
       currentRead = stage.show(file, null, browser.current(), Promise.resolve(detail));
       await currentRead;
@@ -366,7 +371,7 @@ $('review-return').onclick = async () => {
 };
 
 function inspectorPictures(data) {
-  return files => requestPictures({el, button, current: currentPicture,
+  return files => requestPictures({el, button, fileURL, current: currentPicture,
     open: path => openReviewPicture(data.id, files?.[0]?.path, path)}, files);
 }
 
@@ -420,21 +425,23 @@ function renderFilters() {
     ['stage-filters', stageNames, filters.stages, value => { if (!filters.stages.delete(value)) filters.stages.add(value); }],
     ['review-filters', statuses, filters.reviews, value => { filters.reviews = filters.reviews.has(value) ? new Set() : new Set([value]); }],
   ]) {
-    const group = $(id), focus = group.contains(document.activeElement) ? document.activeElement.dataset.value : null;
-    group.replaceChildren(...Object.entries(entries).filter(([value]) => value !== 'engine' || engine).map(([value, name]) => {
+    const group = $(id), offered = Object.entries(entries).filter(([value]) => value !== 'engine' || engine);
+    if (group.children.length !== offered.length) group.replaceChildren(...offered.map(([value, name]) => {
       const choice = button(name, () => { change(value); renderFilters(); browser.paint(); });
-      choice.dataset.value = value; pressed(choice, current instanceof Set ? current.has(value) : current === value); return choice;
+      choice.dataset.value = value; return choice;
     }));
-    if (focus !== null) group.querySelector(`[data-value="${CSS.escape(focus)}"]`)?.focus();
+    for (const choice of group.children) {
+      pressed(choice, current instanceof Set ? current.has(choice.dataset.value) : current === choice.dataset.value);
+    }
   }
   pressed($('star-filter'), filters.starred);
-  $text($('filter-button'), narrowed() && !collection ? $t('filters') : $t('filters_2'));
+  setText($('filter-button'), narrowed() && !collection ? $t('filters') : $t('filters_2'));
 }
 function syncSelection() {
   const files = browser.checked(), ids = batchIds(), bar = $('batch-bar');
   bar.hidden = !files.length;
   $('batch-compare').hidden = !isComparePair(files);
-  $text($('batch-count'), $t('files_assets', {p1: files.length, p2: ids.length}));
+  setText($('batch-count'), $t('files_assets', {p1: files.length, p2: ids.length}));
   for (const id of ['batch-status', 'batch-tag', 'batch-add-tag', 'batch-remove-tag', 'batch-star', 'batch-unstar', 'batch-copy']) $(id).disabled = !ids.length;
   $('select-filtered').disabled = !browser.visible().length;
   updateDelivery();
@@ -443,9 +450,13 @@ function parseRecents() {
   try { const rows = JSON.parse(preference('asset-hub-recents')); return Array.isArray(rows) ? rows : []; }
   catch { return []; }
 }
-let recents = parseRecents();
+let recents = parseRecents(), railKey;
 function renderRail() {
   const favorite = assets.filter(asset => asset.starred);
+  const key = JSON.stringify([favorite.map(asset => [asset.id, asset.name]),
+    recents.map(item => [item.asset_id, item.path, item.name])]);
+  if (key === railKey) return;
+  railKey = key;
   $('favorites-list').replaceChildren(...favorite.map(asset => button(asset.name, () => jumpToAsset(asset.id), 'quiet')));
   if (!favorite.length) $('favorites-list').append(el('p', 'section-info', $t('no_favorites')));
   $('recent-list').replaceChildren(...recents.map(item => button(item.name, () => jumpToAsset(item.asset_id, item.path), 'quiet')));
@@ -466,7 +477,7 @@ function modelContext(file, local, signal) {
 async function selectEntry(file, folder, local) {
   const seq = ++detailSeq;
   pictureRead?.abort(); pictureRead = null;
-  selectedFile = file; detail = null;
+  selectedFile = file; selectedFolder = folder; detail = null;
   paintReviewPictures();
   selectedId = folder ? folder.asset_id : file?.asset_id ?? local.asset_id;
   let pending = Promise.resolve(null);
@@ -499,6 +510,73 @@ async function selectEntry(file, folder, local) {
   await detailRead;
   if (seq === detailSeq) detailRead = null;
 }
+const fileStamp = file => file && `${file.path}\0${file.version}\0${file.size}`;
+const folderStamp = folder => folder && JSON.stringify([folder.file_count, folder.folder_count, folder.sidecar]);
+// What the inspector draws from an asset, as the part around the review and the part from its
+// files. Other fields and files can change without a repaint.
+function inspectorStamps(data) {
+  const textured = ['model', 'blend'].includes(selectedFile?.kind);
+  const drawn = data.files.filter(file => file.dimensions || ['text', 'manifest'].includes(file.kind) || textured && file.kind === 'image');
+  return [[data.review, data.stages, data.writable, data.category, data.warnings, data.links],
+    [data.assembly, drawn.map(file => [file.path, file.dimensions])]].map(part => JSON.stringify(part));
+}
+// Rebuild inspector content without losing the reader's place.
+async function repaintInspector(paint = inspector.updateReview) {
+  const views = [$('inspector-info'), $('inspector-review')].map(root => ({root, top: root.scrollTop,
+    open: [...root.querySelectorAll('details')].map(node => node.open)}));
+  const active = document.activeElement, root = views.find(view => view.root.contains(active))?.root;
+  // A rebuilt control is the same one if it reads the same; rows added above it must not shift focus.
+  const alike = node => [...root.querySelectorAll(node.tagName)].filter(other => other.className === node.className &&
+    other.textContent === node.textContent && other.getAttribute('aria-label') === node.getAttribute('aria-label'));
+  const place = root && alike(active).indexOf(active);
+  const typed = $('inspector-info').querySelector('.tag-input')?.value;
+  await paint(detail);
+  const input = $('inspector-info').querySelector('.tag-input');
+  if (typed && input) input.value = typed;
+  for (const {root: panel, top, open} of views) {
+    panel.querySelectorAll('details').forEach((node, index) => { node.open = open[index] ?? node.open; });
+    panel.scrollTop = top;
+  }
+  if (root && !active.isConnected) alike(active)[place]?.focus({preventScroll: true});
+}
+// Apply a catalog refresh to what the preview and inspector already show. The preview reloads
+// only when its own file changed, the inspector only when what it draws did.
+async function refreshSelection() {
+  if (protectsInspector() || detailRead) return;
+  const seq = detailSeq, id = selectedId;
+  const folder = selectedFolder && browser.folder(selectedFolder.path);
+  if (selectedFolder && !folder) return;
+  let file = folder ? folder.hero : selectedFile && browser.file(selectedFile.path);
+  // A review picture can be on show from outside the current listing.
+  if (!folder && selectedFile) file ??= await api('/api/review-picture?' + new URLSearchParams({path: selectedFile.path})).catch(() => null);
+  const data = assetById.has(id) ? await api('/api/asset?' + new URLSearchParams({id})).catch(() => null) : null;
+  if (seq !== detailSeq || !folder && selectedFile && !file) return;
+  // A folder shows its newest file, so its preview follows that file too.
+  const reload = fileStamp(file) !== fileStamp(selectedFile);
+  const described = reload || folderStamp(folder) !== folderStamp(selectedFolder);
+  selectedFile = file; selectedFolder = folder;
+  if (data) modelDetails.set(id, Promise.resolve(data));
+  const drawn = data && detail ? inspectorStamps(detail) : [];
+  const [review, files] = data ? inspectorStamps(data).map((stamp, part) => stamp !== drawn[part]) : [];
+  // Keep the object: the mounted review form saves against it.
+  if (data) detail = detail ? Object.assign(detail, data) : data;
+  const location = browser.current();
+  if (reload) {
+    paintReviewPictures();
+    currentRead = stage.show(file, folder, location, Promise.resolve(detail)).catch(error => {
+      if (seq === detailSeq) notify(errorText(error), true);
+    });
+  }
+  // The file's own size and date changed: redraw the whole inspector around the reader.
+  if (described) await repaintInspector(data => {
+    const ready = Promise.resolve(data);
+    inspector.show(file, folder, location, ready);
+    return ready;
+  });
+  else if (review) await repaintInspector();
+  else if (files) await repaintInspector(inspector.updateFiles);
+  if (review || files) for (const image of images()) compare.refresh(image);
+}
 const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
   owner: id => assetById.get(id), matches: fileMatches, narrowed, onSelect: selectEntry, onChange: syncSelection,
   onParent(path) {
@@ -526,7 +604,8 @@ const batchTools = makeBatchTools({
 let unsentReviews = 0;
 const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
   beforeSend: () => reviewWrite,
-  onDelivered: refreshReviewStates,
+  onDelivered() { attachmentsAtSave.clear(); return refreshReviewStates(); },
+  onControls: () => reviewForm?.paint(),
   countsChanged(count) {
     unsentReviews = count;
     const stamp = $('review-save-status');
@@ -542,7 +621,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     else notify($t('set_the_angle_sketch_with_the_pencil'));
   },
   async onReviewSaved(id, saved) {
-    drafts.delete(id); roundEdits.delete(id);
+    drafts.delete(id); roundEdits.delete(id); attachmentsAtSave.delete(id);
     applyReview(id, saved);
     if (detail?.id === id) { detail.review = saved; inspector.updateReview(detail); }
     await browser.refresh({choose: false});
@@ -558,10 +637,10 @@ async function refreshReviewStates() {
   const id = detail?.id, seq = detailSeq;
   if (id && !drafts.has(id) && !reviewWrite) {
     const review = await api(`/api/review?${new URLSearchParams({id})}`);
-    if (seq === detailSeq && detail?.id === id && !drafts.has(id)) {
+    if (seq === detailSeq && detail?.id === id && !drafts.has(id) && JSON.stringify(review) !== JSON.stringify(detail.review)) {
       detail.review = review;
       applyReview(id, review);
-      inspector.updateReview(detail);
+      repaintInspector();
     }
   }
   await browser.refresh({choose: false});
@@ -570,9 +649,11 @@ async function refreshReviewStates() {
 function protectsInspector() {
   return activeModal() || drafts.has(selectedId) || reviewWrite;
 }
-async function readCatalog(reopen = false) {
+async function readCatalog(manual = false) {
   const ticket = ++catalogSeq;
-  catalogReading = $('refresh').disabled = $('disk-change').disabled = true;
+  catalogReading = true;
+  // A background pass leaves the buttons alone: dimming them each time reads as flicker.
+  if (manual) $('refresh').disabled = $('disk-change').disabled = true;
   try {
     if (reviewWrite) await reviewWrite;
     if (ticket !== catalogSeq) return;
@@ -585,18 +666,22 @@ async function readCatalog(reopen = false) {
     signature = data.signature; modelDetails.clear();
     $('disk-change').hidden = true;
     $prop(document, 'title', data.title || 'GameAssetHub');
-    $text($('hub-title'), document.title);
+    setText($('hub-title'), document.title);
     $prop($('hub-title'), 'title', document.title);
     markupPrefix = data.markup_prefix;
     engine = data.engine;
     renderFilters();
-    const banner = $('catalog-banner'); $text(banner, joined(data.warnings.map(message), ' · ')); banner.hidden = !data.warnings.length;
+    const banner = $('catalog-banner'); setText(banner, joined(data.warnings.map(message), ' · ')); banner.hidden = !data.warnings.length;
     browser.setTree(tree);
     renderRail();
     const location = browser.current();
-    if (!location) await browser.openInitial();
-    else await browser.refresh({preserve: true, choose: reopen && !protectsInspector()});
-    if (!location) applyDeepLink();
+    if (!location) {
+      await browser.openInitial();
+      applyDeepLink();
+    } else {
+      await browser.refresh({preserve: true, choose: !protectsInspector()});
+      await refreshSelection();
+    }
   } catch (error) {
     if (ticket !== catalogSeq) return;
     if (!assets.length) $('grid').replaceChildren(el('div', 'empty', $t('could_not_open_library', {p1: errorText(error)})));
@@ -620,9 +705,12 @@ async function pollDisk() {
       reviewDiskRevision = result.review_revision;
     }
     const changed = result.signature !== signature;
-    if (changed && $('disk-change').hidden) $text($('announcement'), $('disk-change').textContent);
-    $('disk-change').hidden = !changed;
-    if (changed && $('auto-refresh').checked && !protectsInspector() && !uploadActive) await readCatalog(true);
+    const apply = changed && $('auto-refresh').checked && !protectsInspector() && !uploadActive;
+    // The notice is for a change that waits for the user; an automatic refresh never flashes it.
+    const notice = changed && !apply;
+    if (notice && $('disk-change').hidden) $text($('announcement'), $('disk-change').textContent);
+    $('disk-change').hidden = !notice;
+    if (apply) await readCatalog();
   } catch { /* The next visible poll retries; keep any pending disk notice. */ }
   finally { polling = false; }
 }
@@ -656,20 +744,24 @@ function writeReview(work) {
 async function changeAttachments(id, work, redraw = true) {
   if (reviewWrite || catalogReading) throw new $MessageError($t('wait_for_the_current_load_or_save'));
   return queueReviewWrite(async () => {
+    if (detail?.id === id && !attachmentsAtSave.has(id)) attachmentsAtSave.set(id, detail.review.markups ?? []);
     const result = await work();
     const statusChanged = assetById.get(id)?.status !== result.review.status;
     aiDelivery.setCounts(result); applyReview(id, result.review);
     const draft = drafts.get(id);
-    if (draft && draft.base_updated_at === result.previous_updated_at) draft.base_updated_at = result.review.updated_at;
+    // A form without edits has no stored draft but saves from the same base.
+    for (const form of [draft, reviewForm?.id === id ? reviewForm.draft : null]) {
+      if (form && form.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
+    }
     const promoteDraft = result.attachment && draft?.status === 'unreviewed';
     if (promoteDraft) draft.status = 'changes';
     if (detail?.id === id) {
       detail.review = result.review;
       if (statusChanged || promoteDraft) inspector.updateReview(detail);
       else {
-        const list = $('review-markups'), stamp = $('review-save-status');
+        const list = $('review-markups');
         if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
-        if (stamp && !draft) { stamp.dataset.saved = 'true'; $text(stamp, savedReviewMessage()); }
+        if (reviewForm?.id === id) reviewForm.refresh();
       }
     }
     if (statusChanged) await browser.refresh({choose: false});
@@ -765,6 +857,7 @@ function reviewSection(data) {
   const box = el('section', 'review-editor'), extras = el('div', 'review-extras');
   if (past) extras.append(past);
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
+  box.dataset.pictureScope = extras.dataset.pictureScope = '';
   const {locked, banner} = roundPresentation(info, info && roundEdits.get(data.id) === info.sent_at);
   if (banner) box.append(roundBadge(el, banner));
   const form = el('div', 'round-form');
@@ -792,17 +885,31 @@ function reviewSection(data) {
   const draft = (!locked && drafts.get(data.id)) || {status: shown.status ?? 'unreviewed', notes: shown.notes ?? '',
     tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
     request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
+  const unsaved = () => {
+    const pending = draft.pendingTag.trim();
+    const tags = pending && !draft.tags.includes(pending) ? [...draft.tags, pending] : draft.tags;
+    return unsavedAnswer(data.review, {...draft, tags, attachments: data.review.markups},
+      attachmentsAtSave.get(data.id) ?? data.review.markups);
+  };
+  function paintStamp() {
+    const stored = Boolean(draft.base_updated_at);
+    const dirty = drafts.has(data.id) || stored && unsaved();
+    stamp.dataset.saved = String(!dirty && stored); stamp.dataset.error = false;
+    $text(stamp, dirty ? $t('unsaved_changes') : stored ? savedReviewMessage() : $t('not_saved_yet'));
+  }
+  // Only a form that differs from the stored answer is a draft: reverting an edit drops it.
   function remember() {
-    drafts.set(data.id, draft); stamp.dataset.saved = 'false'; $text(stamp, $t('unsaved_changes'));
+    if (unsaved()) drafts.set(data.id, draft);
+    else drafts.delete(data.id);
+    paintStamp(); submits?.paint();
   }
   const list = el('div', 'review-buttons');
   list.role = 'group'; $attr(list, 'aria-label', $t('review_status'));
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
-  const stamp = el('p', 'section-info');
+  const stamp = el('p', 'section-info ai-action-result');
   stamp.id = 'review-save-status'; stamp.role = 'status';
-  stamp.dataset.saved = String(!drafts.has(data.id) && Boolean(draft.base_updated_at));
-  $text(stamp, drafts.has(data.id) ? $t('unsaved_changes') :
-    draft.base_updated_at ? savedReviewMessage() : $t('not_saved_yet'));
+  let submits;
+  paintStamp();
   const statusButtons = reviewOrder.map(key => {
     const node = button('', () => { draft.status = key; renderStatus(); remember(); });
     const indicator = dot(key); indicator.setAttribute('aria-hidden', 'true');
@@ -852,36 +959,42 @@ function reviewSection(data) {
   }
   tagInput.onkeydown = event => { if (event.key === 'Enter' && !event.ctrlKey && !event.isComposing) { event.preventDefault(); addTag(); } };
   renderTags(); tagLine.append(tagInput, setIconButton(button('', addTag), 'add', $t('add_review_tag')));
-  const save = actionButton($t('save_review'), 'save-review', {save: () => {
-    if (reviewBusy() || !addTag()) return;
-    save.disabled = true;
+  function persist(andSend) {
     const focused = data.files.find(file => file.path === selectedFile?.path);
     const sent = {status: draft.status, tags: [...draft.tags], base_updated_at: draft.base_updated_at,
       base_requested_at: draft.request.requested_at ?? null, focused_file: focused?.path ?? null, ...choiceFields(draft)};
-    return writeReview(async () => {
-      try {
-        const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}), headers => aiDelivery.setCounts({
-          unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
-          badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
-        }));
-        const currentChoice = choiceFields(draft);
-        const changedInFlight = draft.status !== sent.status ||
-          draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim()) ||
-          currentChoice.picked !== sent.picked || currentChoice.other !== sent.other || currentChoice.reason !== sent.reason ||
-          currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked ||
-          currentChoice.used_precheck !== sent.used_precheck;
-        draft.base_updated_at = saved.updated_at; data.review = saved;
-        if (!changedInFlight) {
-          drafts.delete(data.id); roundEdits.delete(data.id); stamp.dataset.saved = 'true'; $text(stamp, savedReviewMessage());
-        }
-        applyReview(data.id, saved);
-        if (!changedInFlight && data === detail) inspector.updateReview(data);
-        await browser.refresh({choose: false}); renderRail();
-        notify(message(saved.warning) || $t('review_saved'), Boolean(saved.warning));
-      } finally { save.disabled = false; }
+    return queueReviewWrite(async () => {
+      const saved = await aiDelivery.postReview({asset_id: data.id, ...sent});
+      const currentChoice = choiceFields(draft);
+      const changedInFlight = draft.status !== sent.status ||
+        draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim()) ||
+        currentChoice.picked !== sent.picked || currentChoice.other !== sent.other || currentChoice.reason !== sent.reason ||
+        currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked ||
+        currentChoice.used_precheck !== sent.used_precheck;
+      draft.base_updated_at = saved.updated_at; data.review = saved;
+      attachmentsAtSave.delete(data.id);
+      if (!changedInFlight) { drafts.delete(data.id); roundEdits.delete(data.id); paintStamp(); }
+      applyReview(data.id, saved);
+      if (!changedInFlight && data === detail) inspector.updateReview(data);
+      await browser.refresh({choose: false}); renderRail();
+      if (!andSend) notify(message(saved.warning) || $t('review_saved'), Boolean(saved.warning));
+      return saved;
     });
-  }}, 'primary');
-  save.id = 'save-review';
+  }
+  submits = reviewSaveButtons({el, button, labelled: true, keys: 'Ctrl+Enter', unsaved,
+    answered: () => draft.status !== 'unreviewed',
+    deliverable: () => Boolean(data.review.round_state?.deliverable),
+    busy: () => aiDelivery.working(),
+    hasTarget: () => aiDelivery.hasTarget(),
+    submit(andSend, dirty) {
+      if (reviewBusy() || dirty && !addTag()) return;
+      const status = () => $('review-save-status') ?? undefined;
+      aiDelivery.submitReview({assetId: data.id, name: assetById.get(data.id).name, andSend,
+        save: dirty ? () => persist(andSend) : null, saveLine: status, deliveryLine: status});
+    },
+  });
+  bind(submits.saveButton, 'save-review', {save: submits.save});
+  submits.saveButton.id = 'save-review';
   const markups = el('div', 'review-markups'); markups.id = 'review-markups';
   attachments.render(markups, locked ? {...data, review: shown} : data, strip);
   const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', $t('copy_this_assets_revision_instructions'));
@@ -896,7 +1009,7 @@ function reviewSection(data) {
     return false;
   }
   const attach = attachments.zone(data.id, () => startSketch(draft.activeField, null));
-  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: locked ? el : view.text,
+  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: view.text,
     sketch(key, caret) { if (!startSketch(key, caret)) notify($t('select_a_photo_or_model_to_sketch'), true); },
     remember() {
       if (draft.status === 'unreviewed' && (draft.reason.trim() || draft.otherChecked ||
@@ -908,7 +1021,13 @@ function reviewSection(data) {
   form.append(list);
   if (draft.notes) form.append(previousReviewNote(el, draft.notes));
   form.append(strip, answer, markups);
-  if (!locked) form.append(save, stamp, reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff));
+  if (!locked) {
+    const actions = el('div', 'actions review-save-row');
+    actions.append(submits.saveButton, submits.sendButton);
+    form.append(actions, stamp, reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff));
+    reviewForm = {id: data.id, draft, paint: submits.paint, refresh() { paintStamp(); submits.paint(); }};
+    aiDelivery.ensureTargets();
+  } else reviewForm = null;
   return {editor: box, extras};
 }
 function dropZone(node, receive) {
@@ -948,7 +1067,7 @@ async function ingest(input, target) {
         done++; if (result.renamed) renamed++;
       } catch (error) { failures.push(`${file.name}: ${errorText(error)}`); }
     }
-    if (done) await readCatalog(true);
+    if (done) await readCatalog();
     notify($t('imported', {p1: done, p2: renamed ? $t('renamed_to_avoid_conflicts', {p1: renamed}) : '', p3: failures.length ? ` · ${failures.join(' / ')}` : ''}), Boolean(failures.length));
   } finally { uploadActive = false; }
 }

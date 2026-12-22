@@ -286,41 +286,43 @@
   </dialog>
   <dialog id="pending-dialog" class="pending-dialog" aria-labelledby="pending-title">
     <header class="compare-head"><h2 id="pending-title" data-msg="ai_review_and_delivery"></h2><button id="pending-close" class="quiet" autofocus></button></header>
-    <div class="handoff-body">
-      <div id="pending-queue" class="handoff-queue">
-        <div class="ai-connection">
-          <label for="ai-target"><i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i> <span data-msg="ai_connections"></span></label>
-          <select id="ai-target" data-msg-aria-label="ai_delivery_target" disabled></select>
-          <button id="ai-refresh" class="quiet"></button>
-          <p id="ai-connection-message" role="status" hidden></p>
-        </div>
-        <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" data-msg-aria-label="ai_task_views">
-          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="true" data-msg="review_queue"></button>
-          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="false" tabindex="-1" data-msg="delivery_box"></button>
-        </div>
-        <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
-          <div class="ai-list-status">
-            <p id="inbox-count" role="status"></p>
-            <button type="button" id="inbox-retry" class="quiet" hidden data-msg="try_again"></button>
-          </div>
-          <div id="inbox-cards" class="handoff-cards inbox-cards"></div>
-          <div class="actions ai-deliver-actions">
-            <button id="inbox-send" class="primary icon-label" disabled data-msg="send_to_ai"></button>
-            <button id="inbox-copy-prompt" class="icon-label" disabled data-msg="copy_results"></button>
-            <button id="inbox-mark-sent" class="quiet icon-label" hidden data-msg="mark_as_delivered_2"></button>
-          </div>
-        </section>
-        <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery" hidden>
-          <div class="ai-list-status">
-            <p id="pending-count" role="status"></p>
-            <button type="button" id="delivery-retry" class="quiet" hidden data-msg="try_again"></button>
-          </div>
-          <div id="pending-cards" class="handoff-cards"></div>
-        </section>
-        <p id="pending-feedback" class="section-info" role="status"></p>
+    <div class="handoff-top">
+      <div class="ai-connection">
+        <label for="ai-target"><i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i> <span data-msg="ai_connections"></span></label>
+        <select id="ai-target" data-msg-aria-label="ai_delivery_target" disabled></select>
+        <button id="ai-refresh" class="quiet"></button>
+        <p id="ai-connection-message" role="status" hidden></p>
       </div>
+      <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" data-msg-aria-label="ai_task_views">
+        <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="true" data-msg="review_queue"></button>
+        <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="false" tabindex="-1" data-msg="delivery_box"></button>
+      </div>
+    </div>
+    <div class="handoff-body">
+      <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
+        <div class="ai-list-status">
+          <p id="inbox-count" role="status"></p>
+          <button type="button" id="inbox-retry" class="quiet" hidden data-msg="try_again"></button>
+        </div>
+        <div id="inbox-cards" class="handoff-cards inbox-cards"></div>
+      </section>
+      <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery" hidden>
+        <div class="ai-list-status">
+          <p id="pending-count" role="status"></p>
+          <button type="button" id="delivery-retry" class="quiet" hidden data-msg="try_again"></button>
+        </div>
+        <div id="pending-cards" class="handoff-cards"></div>
+      </section>
       <textarea id="pending-preview" rows="6" readonly data-msg-aria-label="revision_instructions_to_copy_into_chat" hidden></textarea>
     </div>
+    <footer class="handoff-foot">
+      <div id="inbox-actions" class="actions ai-deliver-actions">
+        <button id="inbox-send" class="primary icon-label" disabled data-msg="send_to_ai"></button>
+        <button id="inbox-copy-prompt" class="icon-label" disabled data-msg="copy_results"></button>
+        <button id="inbox-mark-sent" class="quiet icon-label" hidden data-msg="mark_as_delivered_2"></button>
+      </div>
+      <p id="pending-feedback" class="section-info" role="status"></p>
+    </footer>
   </dialog>
   <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title" data-msg="shortcuts_2"></h2><button class="quiet square" data-msg-aria-label="close_shortcuts">×</button></header><dl></dl></dialog>
   <dialog id="quick-palette" class="batch-tools-dialog" aria-labelledby="quick-title">

@@ -1,5 +1,5 @@
 import {t as $t, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
-import {hubIcon} from './actions-menu.js';
+import {hubIcon, setIconButton} from './actions-menu.js';
 
 const dateFormat = $dateFormat({dateStyle: 'medium', timeStyle: 'short'});
 const compactTime = $dateFormat({month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
@@ -48,7 +48,76 @@ export function optionRecommendation(el) {
   return icon;
 }
 
-export function requestPictures({el, button, open, current}, files = []) {
+// What a save would persist. Option order, tag order and the text of an unchecked "other" do not count.
+function answerKey({status = 'unreviewed', tags = [], picked = [], other = '', otherChecked = false,
+  reason = '', optionNotes = {}, attachments = []}) {
+  return JSON.stringify([status, [...tags].sort(), [...picked].sort(), otherChecked, otherChecked ? other : '', reason,
+    Object.entries(optionNotes).filter(([, note]) => note).sort(),
+    attachments.map(({path, kind, note = ''}) => [path, kind, note])]);
+}
+
+// Whether a review form differs from the stored review. `attachments` are those stored at the last save.
+export function unsavedAnswer(record, form, attachments = []) {
+  const {updated_at, status, tags, choice, round_state} = record;
+  // An answer still has to close a waiting request, even when the stored values already match.
+  if (!updated_at || round_state?.state === 'waiting' && form.status !== 'unreviewed') return true;
+  return answerKey(form) !== answerKey({status, tags, picked: choice?.picked, other: choice?.other,
+    otherChecked: Boolean(choice?.other || choice?.other_checked), reason: choice?.reason,
+    optionNotes: choice?.option_notes, attachments});
+}
+
+// Save and save-and-deliver of one review form, shared by the inbox card and the inspector.
+export function reviewSaveButtons({el, button, labelled = false, keys, unsaved, answered, deliverable, busy, hasTarget, submit}) {
+  function face(node, icon, label, shortcut) {
+    if (!labelled) return setIconButton(node, icon, label);
+    node.replaceChildren(hubIcon(icon), el('span', '', label));
+    $prop(node, 'title', shortcut ? $live(() => `${label} (${shortcut})`) : label);
+  }
+  const save = () => { if (!busy() && unsaved()) submit(false, true); };
+  const kind = labelled ? 'review-submit icon-label' : 'review-submit';
+  const saveButton = button('', save, kind);
+  const sendButton = button('', () => submit(true, unsaved()), `${kind} quiet`);
+  face(sendButton, 'send', $t('save_and_send_now'));
+  function paint() {
+    const dirty = unsaved(), working = busy();
+    if (saveButton.dataset.unsaved !== String(dirty)) {
+      saveButton.dataset.unsaved = dirty;
+      face(saveButton, dirty ? 'save' : 'saved', dirty ? $t('save_review') : $t('review_is_saved'), dirty ? keys : '');
+      saveButton.classList.toggle('primary', dirty);
+    }
+    saveButton.disabled = working || !dirty;
+    sendButton.disabled = working || !hasTarget() || !(dirty ? answered() : deliverable());
+  }
+  paint();
+  return {saveButton, sendButton, save, paint};
+}
+
+// Every representation of one picture in a review lights up while any of them is hovered or focused.
+function lightPicture(node) {
+  const scope = node.closest('[data-picture-scope]');
+  if (!scope) return;
+  const peers = [...scope.querySelectorAll('[data-picture-ref]')]
+    .filter(peer => peer.dataset.pictureRef === node.dataset.pictureRef);
+  const lit = peers.some(peer => peer.matches(':hover, :focus-visible'));
+  for (const peer of peers) peer.toggleAttribute('data-lit', lit);
+}
+
+export function linkPicture(node, picture) {
+  node.dataset.pictureRef = picture;
+  const light = () => lightPicture(node);
+  for (const type of ['pointerenter', 'pointerleave', 'focus', 'blur']) node.addEventListener(type, light);
+}
+
+// Fills `host` with a thumbnail that shows the magnifier while its picture is lit.
+export function pictureThumb(el, src, host = el('span')) {
+  host.classList.add('picture-thumb');
+  const image = el(src ? 'img' : 'span', 'picture-thumb-image');
+  if (src) { image.src = src; image.loading = 'lazy'; $prop(image, 'alt', ''); }
+  host.append(image, hubIcon('search'));
+  return host;
+}
+
+export function requestPictures({el, button, open, current, fileURL}, files = []) {
   const references = pictureReferences(files);
   const byPath = new Map(files.map(({path}, index) => [path, $t('image', {p1: index + 1})]));
   function text(tag, className, value, linkedOnly = false) {
@@ -75,6 +144,7 @@ export function requestPictures({el, button, open, current}, files = []) {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); open(part.path);
       };
+      linkPicture(link, part.path);
       parent.append(link);
     }
     return node;
@@ -88,7 +158,10 @@ export function requestPictures({el, button, open, current}, files = []) {
       control.dataset.reviewPicture = path;
       control.setAttribute('aria-pressed', String(current() === path));
       $prop(control, 'title', path);
-      control.append(el('b', '', $t('image', {p1: index + 1})), el('span', '', caption || basename(path)));
+      // Models and other files have no picture to show; the empty tile still carries the magnifier.
+      control.append(pictureThumb(el, /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(path) ? fileURL(path) : null),
+        el('b', '', $t('image', {p1: index + 1})), el('span', '', caption || basename(path)));
+      linkPicture(control, path);
       node.append(control);
     }
     return node;
