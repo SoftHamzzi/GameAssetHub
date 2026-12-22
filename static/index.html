@@ -25,9 +25,8 @@
         <button id="inspector-toggle" class="chrome-icon" title="정보 패널 전환" aria-label="정보 패널 전환" aria-pressed="true">◫</button>
         <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" title="설정" aria-label="설정">⚙</button>
       </div>
-      <div class="ai-split" role="group" aria-label="AI 검토 · 전달">
-        <button id="pending" class="primary" title="AI 검토 대기 확인 또는 리뷰 바로 전달">AI 전달</button>
-        <button id="pending-open" class="primary" aria-label="AI 검토 대기 · 전달함 열기" aria-haspopup="dialog" title="AI 검토 대기 · 전달함 열기">▾</button>
+      <div class="ai-delivery">
+        <button id="pending" class="primary" aria-controls="pending-dialog" aria-haspopup="dialog" aria-label="AI 전달: 검토 · 전달함 열기" title="AI 전달: 검토 · 전달함 열기">AI 전달</button>
         <span id="pending-badge" aria-hidden="true" hidden></span>
       </div>
       <div class="popup" id="settings-menu" popover aria-label="설정">

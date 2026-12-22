@@ -1314,7 +1314,7 @@ class PreviewBrowser(HTTPFixture):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
 
-    def test_review_promotes_feedback_and_delivers_from_split_button(self):
+    def test_review_opens_delivery_dialog_before_sending(self):
         from playwright.sync_api import expect
 
         path = f'{ART}/Props/Delivery/Review.png'
@@ -1347,9 +1347,15 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'\[mcp_servers\.game-asset-hub\]'))
             self.page.locator('#hub-settings').click()
             self.page.locator('#pending').click()
+            expect(self.page.locator('#pending-dialog')).to_be_visible()
+            expect(self.page.locator('#pending-cards')).to_contain_text('빛 방향 변경')
+            expect(self.page.locator('#pending-badge')).to_have_text('1')
+            send.assert_not_called()
+
+            self.page.locator('#pending-send').click()
             expect(self.page.locator('#toast')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
             expect(self.page.locator('#pending-badge')).to_be_hidden()
-            expect(self.page.locator('#pending-dialog')).to_be_hidden()
+            self.page.locator('#pending-close').click()
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], '21')
             self.assertIn('빛 방향 변경', send.call_args.args[1])
@@ -1429,7 +1435,7 @@ class PreviewBrowser(HTTPFixture):
             panel = self.page.locator('#pending-dialog')
             target = self.page.locator('#ai-target')
             card = panel.locator('[data-asset="Props/Alpha"]')
-            opener = self.page.locator('#pending-open')
+            opener = self.page.locator('#pending')
             opener.click()
             expect(target).to_have_value('21')
             expect(target.locator('[value="21"]')).to_contain_text('(추천)')

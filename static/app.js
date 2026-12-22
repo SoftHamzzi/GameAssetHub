@@ -946,7 +946,6 @@ for (const [icon, selectors] of Object.entries({
   refresh: '#refresh, #disk-change, #ai-refresh',
   star: '#star-filter, #batch-star',
   panel: '#inspector-toggle',
-  chevron: '#pending-open',
   search: '#quick-open',
   help: '#help-shortcuts',
   upload: '#inbox',

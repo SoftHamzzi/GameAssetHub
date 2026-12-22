@@ -43,7 +43,7 @@ export function makeAIDelivery({
   const settings = $('settings-menu'), settingsJson = $('settings-json'), jsonText = $('settings-json-text');
   const jsonCopy = $('settings-json-copy'), markdownText = $('settings-markdown'), settingsFeedback = $('settings-feedback');
 
-  let mode = null, scope = 'pending', count = 0, inboxCount = 0, inboxWaiting = 0, inboxReviewed = 0, badgeCount = 0;
+  let mode = null, scope = 'pending', count = 0, inboxCount = 0;
   let settingsRequest = 0;
   let revision = 0, queueRequest = 0, targetRequest = 0;
   let rows = [], copied = null, working = false, configs = {}, client = 'omp';
@@ -91,9 +91,7 @@ export function makeAIDelivery({
     revision++;
     count = Number(data.unsent_count) || 0;
     inboxCount = Number(data.inbox_count) || 0;
-    inboxWaiting = Number(data.inbox_waiting_count) || 0;
-    inboxReviewed = Number(data.inbox_reviewed_count) || 0;
-    badgeCount = data.badge_count !== undefined
+    const badgeCount = data.badge_count !== undefined
       ? Number(data.badge_count) || 0
       : Math.max(count, inboxCount);
 
@@ -109,13 +107,7 @@ export function makeAIDelivery({
     deliveryTabBadge.hidden = !count;
     deliveryTabBadge.textContent = count;
 
-    const summary = inboxWaiting
-      ? `AI 전달, 검토 대기 ${inboxWaiting}건 확인`
-      : badgeCount ? `AI 전달, 전달 대기 ${badgeCount}건` : 'AI 전달';
-    main.setAttribute('aria-label', summary);
-    main.title = inboxWaiting
-      ? `AI가 요청한 검토 대기 ${inboxWaiting}건 열기`
-      : badgeCount ? `AI에 ${badgeCount}건 바로 전달` : 'AI 검토 대기 · 전달함 열기';
+    main.setAttribute('aria-label', badgeCount ? `${main.title} (대기 ${badgeCount}건)` : main.title);
 
     $('pending-count').textContent = `전달 대기 ${count}건 · 수정요청·보류 ${data.pending_count}건`;
     inbox.updateCounts(data);
@@ -322,15 +314,12 @@ export function makeAIDelivery({
     field.focus(); field.select();
   }
 
-  async function runSend(options, direct = false) {
+  async function runSend(options) {
     if (working) return;
     working = true; controls();
-    let openFallback = false, failure;
     try {
       await beforeSend();
-      const targetId = direct
-        ? remembered && rememberedTarget((await api('/api/ai/status')).targets, remembered)?.id
-        : select.value;
+      const targetId = select.value;
       const result = await api('/api/ai/send', jsonPost({...options, ...(targetId ? {target_id: targetId} : {})}));
       setCounts(result);
       if (result.sent_count) {
@@ -340,18 +329,11 @@ export function makeAIDelivery({
           if (mode === 'inbox') await inbox.loadList();
           else await loadQueue();
         }
-      } else if (direct) openFallback = true;
-      else feedback('새로 전달할 리뷰가 없어요.');
+      } else feedback('새로 전달할 리뷰가 없어요.');
     } catch (error) {
-      if (direct) { openFallback = true; failure = error.message; }
-      else {
-        feedback(error.message, true);
-        if (activeQueue()) await loadTargets();
-      }
-    } finally {
-      working = false; controls();
-      if (openFallback) { open(inboxCount > 0 ? 'inbox' : 'delivery'); if (failure) feedback(failure, true); }
-    }
+      feedback(error.message, true);
+      if (activeQueue()) await loadTargets();
+    } finally { working = false; controls(); }
   }
 
   async function markSent(versions) {
@@ -366,12 +348,7 @@ export function makeAIDelivery({
     finally { working = false; controls(); }
   }
 
-  main.onclick = () => {
-    if (inboxWaiting > 0) return open('inbox');
-    if (inboxReviewed > 0 || count > 0) return runSend({status: 'actionable', unsent_only: true}, true);
-    return open('delivery');
-  };
-  $('pending-open').onclick = () => open();
+  main.onclick = () => open();
   $('pending-close').onclick = () => dialog.close();
   dialog.onclose = () => {
     if (dialog.open) return;

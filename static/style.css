@@ -73,12 +73,10 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .breadcrumb button[aria-current] {font-weight:650;color:var(--text)}
 .loaded-count {white-space:nowrap;color:var(--muted);font-size:11px}
 #disk-change {color:var(--hold)}
-.chrome-actions,.ai-split {display:flex;align-items:center;flex:none}
+.chrome-actions,.ai-delivery {display:flex;align-items:center;flex:none}
 .chrome-actions {gap:2px;padding-inline:6px;border-inline:1px solid var(--border)}
-.ai-split {position:relative;margin-left:3px}
-.ai-split>button {min-height:28px;border-color:transparent}
-.ai-split>#pending {padding-inline:11px;border-radius:7px 0 0 7px}
-.ai-split>#pending-open {padding-inline:6px;border-radius:0 7px 7px 0;border-left-color:#0003}
+.ai-delivery {position:relative;margin-left:3px}
+#pending {min-height:28px;border-color:transparent;padding-inline:11px;border-radius:7px}
 #pending-badge {position:absolute;top:-5px;right:-5px;pointer-events:none;display:grid;place-items:center;min-width:15px;
   height:15px;padding-inline:3px;border-radius:999px;background:#ef4444;color:#fff;font-size:9px;font-weight:800;
   line-height:1;box-shadow:0 0 0 1px var(--panel);font-variant-numeric:tabular-nums}
