@@ -1,0 +1,14 @@
+name: Question
+description: Ask about setup or how to use the hub.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: Korean, Japanese, and Chinese reports are welcome.
+  - type: textarea
+    id: question
+    attributes:
+      label: What would you like to know?
+      description: Include your hub version and what you tried if relevant. Do not share secrets or private assets.
+    validations:
+      required: true
