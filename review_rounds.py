@@ -67,6 +67,28 @@ def round_state(record):
                 editable=state not in FOLDED, deliverable=state in DELIVERABLE)
 
 
+def request_files(request):
+    """Read old single-file rounds without rewriting the review store."""
+    if 'files' in request:
+        return request['files']
+    return [{'path': path, 'caption': ''}] if (path := request.get('file')) else []
+
+
+def request_focus(request):
+    files = request_files(request)
+    return files[0]['path'] if files else None
+
+
+def public_request(request):
+    return {**request, 'files': request_files(request), 'file': request_focus(request)}
+
+
+def public_sent(snapshot):
+    if snapshot and 'review_request' in snapshot:
+        return {**snapshot, 'review_request': public_request(snapshot['review_request'])}
+    return snapshot
+
+
 def sent_snapshot(record, stamp, answered=None):
     snapshot = {key: record[key] for key in ('status', 'notes', 'choice', 'markups', 'review_request') if key in record}
     snapshot['answered_at'] = answer_time(record) if answered is None else answered
@@ -99,6 +121,10 @@ def public_review(record):
     result = {**record, 'round_state': round_state(record)}
     if history := record.get('history'):
         result['history'] = [public_review(entry) if entry.get('kind') == 'round' else entry for entry in history]
-    if 'sent_copy' not in result and (snapshot := last_sent(record)):
-        result['sent_copy'] = snapshot
+    if 'review_request' in record:
+        result['review_request'] = public_request(record['review_request'])
+    if snapshot := last_sent(record):
+        result['sent_copy'] = public_sent(snapshot)
+    if deliveries := record.get('previous_deliveries'):
+        result['previous_deliveries'] = [public_sent(snapshot) for snapshot in deliveries]
     return result

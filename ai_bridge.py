@@ -234,10 +234,14 @@ def choice_lines(choice):
     notes = choice.get('option_notes', {})
     for option in choice['options']:
         key = option['key']
-        picked = '선택' if key in choice['picked'] else '미선택'
-        recommended = ', 추천' if key in choice['recommended'] else ''
+        selected = key in choice['picked']
+        verdict = '선택' if selected else '미선택'
+        if key in choice['recommended']:
+            verdict = '선택 (추천 그대로)' if selected and choice.get('used_precheck') else f'({verdict}, 추천)'
+        else:
+            verdict = f'({verdict})'
         note = memo(notes.get(key, ''))
-        yield f'{key} {memo(option["label"])} ({picked}{recommended})' + (f': {note}' if note else '')
+        yield f'{key} {memo(option["label"])} {verdict}' + (f': {note}' if note else '')
     if choice.get('other') or choice.get('other_checked'):
         details = memo(choice['other'])
         yield '기타 (선택)' + (f': {details}' if details else '')

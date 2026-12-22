@@ -1,6 +1,76 @@
 const dateFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
 const reviewLabels = {approved: '승인', changes: '수정요청', hold: '보류'};
 
+const basename = path => path.split('/').at(-1);
+const escapePattern = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export function pictureReferences(files = []) {
+  const byName = new Map();
+  for (const {path} of files) {
+    const name = basename(path);
+    byName.set(name, byName.has(name) ? null : path);
+  }
+  const bare = [...byName].filter(([, path]) => path).map(([name]) => name)
+    .sort((a, b) => b.length - a.length).map(escapePattern);
+  const explicit = String.raw`\[\[image:([^\]\r\n]*)\]\]`;
+  // Korean particles may follow an extension without a space: "Front.png를".
+  const names = bare.length ? String.raw`|(?<![\p{L}\p{N}_.\-/\\])(?:${bare.join('|')})(?![\w\-/\\]|\.[\p{L}\p{N}_])` : '';
+  const pattern = new RegExp(explicit + names, 'gu');
+  return function* references(text) {
+    let cursor = 0;
+    for (const match of text.matchAll(pattern)) {
+      const path = match[1] ?? byName.get(match[0]);
+      if (!path || /[:\\[\]\x00-\x1f\x7f]/.test(path) ||
+          path.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      if (match.index > cursor) yield {text: text.slice(cursor, match.index)};
+      yield {text: basename(path), path};
+      cursor = match.index + match[0].length;
+    }
+    if (cursor < text.length) yield {text: text.slice(cursor)};
+  };
+}
+
+export function requestPictures({el, button, open, current}, files = []) {
+  const references = pictureReferences(files);
+  function text(tag, className, value, linkedOnly = false) {
+    const parts = [...references(value)];
+    if (linkedOnly && !parts.some(part => part.path)) return null;
+    const node = el(tag, className);
+    for (const part of parts) {
+      if (!part.path) { node.append(part.text); continue; }
+      const link = el('a', 'review-picture-link', part.text);
+      link.title = part.path;
+      link.href = '/?' + new URLSearchParams({folder: part.path.split('/').slice(0, -1).join('/'), file: part.path});
+      link.onclick = event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault(); open(part.path);
+      };
+      node.append(link);
+    }
+    return node;
+  }
+  function strip() {
+    if (!files.length) return null;
+    const node = el('div', 'request-pictures');
+    node.setAttribute('role', 'group'); node.setAttribute('aria-label', '검토 그림');
+    for (const [index, {path, caption}] of files.entries()) {
+      const control = button('', () => open(path), 'request-picture');
+      control.dataset.reviewPicture = path;
+      control.setAttribute('aria-pressed', String(current() === path));
+      control.title = path;
+      control.append(el('b', '', `그림 ${index + 1}`), el('span', '', caption || basename(path)));
+      node.append(control);
+    }
+    return node;
+  }
+  return {text, strip,
+    // Keep sent answer controls inert; only request links remain navigable.
+    lockedLinks({question, options}) {
+      return [question && text('p', 'round-question', question, true),
+        ...(options ?? []).map(({key, label}) => text('p', '', `${key}  ${label}`, true))].filter(Boolean);
+    }};
+}
+
 function time(el, stamp, prefix) {
   const date = new Date(stamp);
   if (!stamp || !Number.isFinite(date.getTime())) return null;
@@ -45,7 +115,7 @@ export function lockRound(el, form, edit) {
   return region;
 }
 
-export function sentRound({el, fileURL}, snapshot) {
+export function sentRound({el, fileURL, pictures}, snapshot) {
   if (!snapshot) return null;
   const details = el('details', 'sent-round');
   const header = el('summary');
@@ -54,10 +124,13 @@ export function sentRound({el, fileURL}, snapshot) {
   const choice = snapshot.choice ?? {}, request = snapshot.review_request ?? {};
   const status = reviewLabels[snapshot.status];
   if (status) details.append(el('strong', '', status));
-  if (request.question) details.append(el('p', 'round-question', request.question));
+  const view = pictures(request.files);
+  const strip = view.strip();
+  if (strip) details.append(strip);
+  if (request.question) details.append(view.text('p', 'round-question', request.question));
   const choices = el('ul', 'sent-options');
   for (const option of request.options ?? []) {
-    const entry = el('li', '', `${(choice.picked ?? []).includes(option.key) ? '☑' : '☐'} ${option.key}  ${option.label}`);
+    const entry = view.text('li', '', `${(choice.picked ?? []).includes(option.key) ? '☑' : '☐'} ${option.key}  ${option.label}`);
     if (choice.option_notes?.[option.key]) entry.append(el('p', '', choice.option_notes[option.key]));
     choices.append(entry);
   }

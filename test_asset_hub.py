@@ -1491,6 +1491,26 @@ class StaticIntegrity(HTTPFixture):
                 for ref in re.findall(r"""['"]\./([\w-]+\.js)['"]""", script.decode('utf-8')):
                     self.request('/' + ref)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for testing picture references')
+    def test_picture_reference_tokens_leave_untrusted_and_ambiguous_text_literal(self):
+        module = b64encode((HERE / 'static/review-round.js').read_bytes()).decode('ascii')
+        script = r"""
+import assert from 'node:assert/strict';
+const {pictureReferences} = await import(process.argv[1]);
+const refs = pictureReferences(['Work/Shot (2).png', 'Work/Duplicate.png', 'Review/Duplicate.png'].map(path => ({path})));
+const text = v => ({text: v}), link = (name, path) => ({text: name, path});
+assert.deepEqual([...refs('<b>Shot (2).png</b> · [[image:Old/앞쪽.png]]')],
+  [text('<b>'), link('Shot (2).png', 'Work/Shot (2).png'), text('</b> · '), link('앞쪽.png', 'Old/앞쪽.png')]);
+assert.deepEqual([...refs('Shot (2).png를 확인')], [link('Shot (2).png', 'Work/Shot (2).png'), text('를 확인')]);
+for (const literal of ['Duplicate.png', 'NotShot (2).png', 'Shot (2).png.bak', 'Work/Shot (2).png',
+  '[[image:../Shot (2).png]]', '[[image:https://example.com/Shot (2).png]]', '[[image:/Shot (2).png]]']) {
+  assert.deepEqual([...refs(literal)], [text(literal)]);
+}
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script, 'data:text/javascript;base64,' + module],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
     def test_all_static_js_syntax(self):
         for path in (HERE / 'static').glob('*.js'):
@@ -1530,6 +1550,148 @@ class PreviewBrowser(HTTPFixture):
     def open_preview(self, path):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
+
+    def test_side_tabs_remain_reachable_at_panel_edges_and_remember_folds(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((70, 120, 200)))
+        self.open_preview(path)
+        catalog = self.page.get_by_role('main')
+        expand = catalog.get_by_role('button', name='크게 보기', exact=True)
+        expect(expand).to_be_visible()
+        for width in (1440, 600):
+            self.page.set_viewport_size({'width': width, 'height': 900})
+            for label, region, left, close_arrow, open_arrow in (
+                    ('폴더', '폴더와 모음', True, '←', '→'), ('상세', '애셋 상세', False, '→', '←')):
+                with self.subTest(width=width, panel=label):
+                    panel = self.page.get_by_role('complementary', name=region)
+                    close = self.page.get_by_role('button', name=f'{label} 패널 접기')
+                    opened, handle, center = panel.bounding_box(), close.bounding_box(), catalog.bounding_box()
+                    self.assertGreater(handle['height'], handle['width'])
+                    self.assertGreaterEqual(handle['y'], opened['y'])
+                    self.assertLess(handle['y'], opened['y'] + opened['height'] / 4)
+                    if left:
+                        self.assertGreaterEqual(handle['x'], opened['x'] + opened['width'])
+                        self.assertLess(handle['x'], center['x'] + center['width'])
+                    else:
+                        self.assertGreaterEqual(handle['x'], center['x'])
+                        self.assertLessEqual(handle['x'] + handle['width'], opened['x'])
+                    self.assertGreaterEqual(handle['y'], expand.bounding_box()['y'] + expand.bounding_box()['height'])
+                    expect(close).to_have_attribute('aria-expanded', 'true')
+                    expect(close).to_contain_text(close_arrow)
+                    close.press('Enter')
+                    show = self.page.get_by_role('button', name=f'{label} 패널 펼치기')
+                    expect(show).to_be_focused()
+                    expect(panel).to_be_hidden()
+                    expect(show).to_have_attribute('aria-expanded', 'false')
+                    expect(show).to_contain_text(open_arrow)
+                    closed = show.bounding_box()
+                    self.assertEqual(closed['x'] if left else closed['x'] + closed['width'], 0 if left else width)
+                    self.assertEqual(closed['y'], handle['y'])
+                    self.assertLess(closed['y'], center['y'] + center['height'] / 4)
+                    self.page.reload()
+                    expect(panel).to_be_hidden()
+                    show.click()
+                    expect(panel).to_be_visible()
+            expand.click(trial=True)
+            left_panel = self.page.get_by_role('complementary', name='폴더와 모음')
+            for name in ('전체', '최근 수정'):
+                left_panel.get_by_role('button', name=name, exact=True).click(trial=True)
+            catalog.get_by_role('button', name='↑ 파일 목록만').click()
+            catalog.get_by_role('button', name='목록', exact=True).click(trial=True)
+            catalog.get_by_role('button', name='↓ 둘 다 보기').click()
+        self.assertEqual(self.errors, [])
+
+    def test_review_pane_fits_after_dragging_wide_and_reopening_narrow(self):
+        from playwright.sync_api import expect
+
+        stem = 'HallwayCornerAndCeilingJointComparison'
+        picture = f'{ALPHA}/Renders/{stem * 3}.png'
+        fixture(self.root, picture, png((70, 120, 200)))
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id='Props/Alpha', file=picture, summary=f'먼저 {stem * 5}을 확인해 주세요.',
+            question=f'{stem * 5}에서 어느 쪽이 좋나요?',
+            options=[dict(key='A', label=f'{stem * 5} 그대로'), dict(key='B', label='수정')])]))
+        self.open_preview(picture)
+        left = self.page.get_by_role('complementary', name='폴더와 모음')
+        right = self.page.get_by_role('complementary', name='애셋 상세')
+        pane = self.page.locator('#inspector-review')
+
+        def check_review_fits():
+            expect(left).to_be_visible()
+            expect(right).to_be_visible()
+            expect(pane.get_by_role('button', name='리뷰 저장', exact=True)).to_be_visible()
+            expect(pane.get_by_role('button', name='미검토 미검토', exact=True)).to_be_in_viewport()
+            self.assertTrue(right.evaluate('(panel) => panel.getBoundingClientRect().right <= innerWidth'))
+            self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertTrue(pane.evaluate('(panel) => panel.scrollWidth <= panel.clientWidth'))
+            return right.bounding_box()['width']
+
+        self.page.get_by_role('button', name='리뷰', exact=False).and_(self.page.locator('#review-tab')).click()
+        initial_width = check_review_fits()
+        handle = self.page.get_by_role('separator', name='상세 패널 너비')
+        box = handle.bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + 120
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(40, y, steps=4)
+        self.page.mouse.up()
+        wide_width = check_review_fits()
+        self.assertGreater(wide_width, initial_width)
+        self.page.set_viewport_size({'width': 600, 'height': 900})
+        narrow_width = check_review_fits()
+        self.assertLess(narrow_width, wide_width)
+        self.page.reload()
+        self.page.locator('#review-tab').click()
+        self.assertEqual(check_review_fits(), narrow_width)
+        self.page.set_viewport_size({'width': 1440, 'height': 900})
+        self.assertEqual(check_review_fits(), wide_width)
+        self.assertEqual(self.errors, [])
+
+    def test_picture_links_and_inbox_keep_unsaved_form_text(self):
+        from playwright.sync_api import expect
+
+        paths = [f'{ALPHA}/Renders/{name}.png' for name in ('Front', 'Side', 'Back')]
+        outside = f'{BETA}/Renders/Past.png'
+        for index, path in enumerate([*paths, outside]):
+            fixture(self.root, path, png((80 * index, 128, 240)))
+        self.get('/api/assets')
+        request = dict(asset_id='Props/Alpha', summary=f'<b>Side.png</b> [[image:{outside}]]',
+                       files=[dict(path=path, caption=f'각도 {index}') for index, path in enumerate(paths, 1)],
+                       question='Front.png 확인?', options=[dict(key='A', label='Back.png 유지'),
+                                                           dict(key='B', label='수정')])
+        self.request('/api/review-inbox', 'POST', dict(items=[request]))
+        self.open_preview(paths[0])
+        self.page.locator('#review-tab').click()
+        form = self.page.locator('#review-panel')
+        reason = form.locator('textarea[data-choice-field=""]')
+        reason.fill('아직 안 보낸 답')
+        summary = form.locator('.inbox-request-note')
+        expect(summary).to_contain_text('<b>Side.png</b>')
+        expect(summary.locator('b')).to_have_count(0)
+        form.locator('legend a').click()
+        form.get_by_role('link', name='Back.png').click()
+        expect(self.page.locator('#stage-surface img')).to_have_attribute('alt', 'Back.png')
+        expect(form.get_by_role('button', name='그림 3 각도 3')).to_have_attribute('aria-pressed', 'true')
+        expect(form.get_by_role('checkbox', name='A Back.png 유지')).not_to_be_checked()
+        summary.get_by_role('link', name='Past.png').click()
+        preview = self.page.locator('#stage-surface img')
+        expect(preview).to_have_attribute('alt', 'Past.png')
+        self.page.locator('#review-return').click()
+        expect(preview).to_have_attribute('alt', 'Back.png')
+        expect(reason).to_have_value('아직 안 보낸 답')
+
+        self.page.locator('#pending').click()
+        card = self.page.locator('.inbox-card[data-asset="Props/Alpha"]')
+        inbox_reason = card.locator('textarea[data-choice-field=""]')
+        inbox_reason.fill('대기함에서 작성 중')
+        card.get_by_role('button', name='그림 2 각도 2').click()
+        expect(preview).to_have_attribute('alt', 'Side.png')
+        expect(card.get_by_role('button', name='그림 2 각도 2')).to_have_attribute('aria-pressed', 'true')
+        expect(inbox_reason).to_have_value('대기함에서 작성 중')
+        self.assertEqual(self.errors, [])
 
     def test_delivered_round_keeps_answer_form_visible_but_inert(self):
         from playwright.sync_api import expect
@@ -1664,6 +1826,39 @@ class PreviewBrowser(HTTPFixture):
         expect(self.page.locator('#pending-feedback')).to_contain_text('저장 완료')
         answer['other'] = '중간 높이'
         self.assertEqual(self.get('/api/review', id=asset_id)['choice'], answer)
+
+    def test_approval_saves_untouched_and_explicitly_unchecked_recommendations(self):
+        from playwright.sync_api import expect
+
+        options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
+        for name in ('Prechecked', 'Unchecked'):
+            fixture(self.root, f'{ART}/Props/{name}/Review.png', png((80, 90, 100)))
+        self.get('/api/assets', refresh=1)
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id=f'Props/{name}', file=f'{ART}/Props/{name}/Review.png', options=options, recommended=['ga'])
+            for name in ('Prechecked', 'Unchecked')]))
+
+        self.open_preview(f'{ART}/Props/Prechecked/Review.png')
+        self.page.locator('#review-tab').click()
+        inspector = self.page.locator('#review-panel')
+        expect(inspector.get_by_role('checkbox', name=re.compile('^ga '))).to_be_checked()
+        inspector.locator('button[data-status="approved"]').click()
+        inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#review-save-status')).to_contain_text('저장됨')
+        accepted = self.get('/api/review', id='Props/Prechecked')['choice']
+        self.assertEqual((accepted['picked'], accepted['used_precheck']), (['ga'], True))
+
+        self.page.locator('#pending').click()
+        card = self.page.locator('.inbox-card', has_text='Unchecked')
+        recommended = card.get_by_role('checkbox', name=re.compile('^ga '))
+        expect(recommended).to_be_checked()
+        recommended.uncheck()
+        card.locator('button[data-status="approved"]').click()
+        card.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#pending-feedback')).to_contain_text('저장 완료')
+        empty = self.get('/api/review', id='Props/Unchecked')['choice']
+        self.assertEqual(empty['picked'], [])
+        self.assertFalse(empty.get('used_precheck', False))
 
     def test_kind_and_search_filters_keep_only_matching_folder_ancestors(self):
         from playwright.sync_api import expect
@@ -1917,6 +2112,8 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#pending-badge')).to_have_text('2')
             self.page.locator('#inbox-send').click()
             expect(self.page.locator('#pending-badge')).to_have_text('1')
+            expect(alpha_card.locator('.round-badge')).to_have_attribute('data-round-state', 'sent')
+            self.page.locator('#inbox-filters button[data-scope="waiting"]').click()
             expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(1)
             expect(self.page.locator('#inbox-cards')).to_contain_text('Beta')
             send.assert_called_once()
@@ -2723,6 +2920,44 @@ class AIIntegration(HTTPFixture):
         self.assertNotIn('choice', rows[0])
         self.assertFalse(self.taste_log.exists())
 
+    def test_mcp_review_files_share_single_form_and_keep_order_and_captions_per_round(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        paths = [f'{ALPHA}/Renders/{name}.png' for name in ('Front', 'Side', 'Back')]
+        for path in paths:
+            fixture(self.root, path, png((20, 40, 60)))
+        self.get('/api/assets')
+        single, multiple, detail = mcp_exchange(command, [
+            mcp_call(1, 'request_asset_review', asset_id_or_path=self.alpha, file=paths[0]),
+            mcp_call(2, 'request_asset_review', items=[dict(asset_id_or_path=self.alpha, files=[
+                dict(path=path, caption=f'검토 각도 {index}') for index, path in enumerate(reversed(paths), 1)])]),
+            mcp_call(3, 'get_asset_review', asset_id_or_path=self.alpha),
+        ])
+        old_files = [dict(path=paths[0], caption='')]
+        new_files = [dict(path=path, caption=f'검토 각도 {index}') for index, path in enumerate(reversed(paths), 1)]
+        self.assertEqual(mcp_result(single)['queued'][0]['files'], old_files)
+        self.assertEqual(mcp_result(multiple)['queued'][0]['files'], new_files)
+        review = mcp_result(detail)['review']
+        self.assertEqual(review['review_request']['files'], new_files)
+        rounds = [row for row in review['history'] if 'review_request' in row]
+        self.assertEqual([row['review_request']['files'] for row in rounds], [old_files])
+        inbox, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual((inbox['preview_file'], inbox['request_files']), (paths[2], new_files))
+
+    def test_review_files_refuse_paths_outside_asset_and_multiline_captions_without_queuing(self):
+        image = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, image, png((20, 40, 60)))
+        invalid = [
+            (403, dict(files=[dict(path='../outside.png', caption='확인')])),
+            (400, dict(files=[dict(path=f'{BETA}/Renders/Beta.png', caption='확인')])),
+            (400, dict(files=[dict(path=image, caption='확인\n각도')])),
+            (400, dict(file=image, files=[dict(path=image, caption='확인')])),
+        ]
+        for status, fields in invalid:
+            with self.subTest(fields=fields):
+                self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, **fields)]), expected=status)
+        self.assertEqual(self.get('/api/review-inbox', scope='waiting')['items'], [])
+
     def test_structured_review_round_trip_and_single_append(self):
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
         command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
@@ -2876,7 +3111,61 @@ class AIIntegration(HTTPFixture):
         empty = self.save(self.beta, 'approved', picked=[], other='', reason='')
         self.assertEqual(empty['choice']['picked'], [])
         self.assertTrue(self.get('/api/review-inbox', scope='reviewed')['items'][0]['choice_saved'])
-        self.assertFalse(self.taste_log.exists())
+        entry, = map(json.loads, self.taste_log.read_text(encoding='utf-8').splitlines())
+        self.assertEqual(entry['picked'], [])
+
+    def test_status_only_approval_stores_and_delivers_untouched_precheck(self):
+        options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id=asset_id, options=options, recommended=['ga']) for asset_id in (self.alpha, self.beta)
+        ]))
+        single = self.save(self.alpha, 'approved')
+        batch, _ = self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.beta], status='approved'))
+        for saved in (single, batch['reviews'][self.beta]):
+            self.assertEqual(saved['choice']['picked'], ['ga'])
+            self.assertIs(saved['choice']['used_precheck'], True)
+        payload = self.deliver(status='inbox_reviewed', dry_run=True)
+        self.assertEqual(payload['prompt'].count('ga 추천안 선택 (추천 그대로)'), 2)
+        self.assertEqual(payload['prompt'].count('gb 다른 안 (미선택)'), 2)
+        self.deliver(mark_sent=True, review_versions=payload['review_versions'])
+        for asset_id in (self.alpha, self.beta):
+            choice = self.get('/api/review', id=asset_id)['sent_copy']['choice']
+            self.assertEqual(choice['picked'], ['ga'])
+            self.assertIs(choice['used_precheck'], True)
+        log = [json.loads(line) for line in self.taste_log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(entry['picked'], entry['recommended'], entry['used_precheck']) for entry in log],
+                         [(['ga'], ['ga'], True)] * 2)
+
+    def test_unchecked_precheck_stays_empty_in_answer_taste_and_delivery(self):
+        options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id=self.alpha, options=options, recommended=['ga'])
+        ]))
+        saved = self.save(self.alpha, 'approved', picked=[], used_precheck=False)
+        self.assertEqual(saved['choice']['picked'], [])
+        self.assertFalse(saved['choice'].get('used_precheck', False))
+        saved = self.save(self.alpha, 'approved', notes='메모만 변경', base_updated_at=saved['updated_at'])
+        self.assertEqual(saved['choice']['picked'], [])
+        payload = self.deliver(status='inbox_reviewed', dry_run=True)
+        self.assertIn('ga 추천안 (미선택, 추천)', payload['prompt'])
+        self.assertIn('gb 다른 안 (미선택)', payload['prompt'])
+        self.assertNotIn('추천 그대로', payload['prompt'])
+        self.deliver(mark_sent=True, review_versions=payload['review_versions'])
+        self.assertEqual(self.get('/api/review', id=self.alpha)['sent_copy']['choice']['picked'], [])
+        log = [json.loads(line) for line in self.taste_log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(entry['picked'], entry.get('used_precheck', False)) for entry in log], [([], False)] * 2)
+
+    def test_explicit_pick_matching_recommendation_is_not_a_precheck(self):
+        options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id=self.alpha, options=options, recommended=['ga'])
+        ]))
+        saved = self.save(self.alpha, 'approved', picked=['ga'], used_precheck=False)
+        self.assertEqual(saved['choice']['picked'], ['ga'])
+        self.assertFalse(saved['choice'].get('used_precheck', False))
+        prompt = self.deliver(status='inbox_reviewed', dry_run=True)['prompt']
+        self.assertIn('ga 추천안 (선택, 추천)', prompt)
+        self.assertNotIn('추천 그대로', prompt)
 
     def test_reason_without_request_and_requeue_does_not_reuse_answers(self):
         self.save(self.alpha, 'approved', reason='레이어가 읽혀요.')

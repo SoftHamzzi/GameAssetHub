@@ -21,9 +21,8 @@
       <button id="disk-change" class="chrome-icon" title="디스크 변경 감지 · 새로고침" aria-label="디스크 변경 감지 · 새로고침" hidden>●</button>
       <div class="chrome-actions" role="group" aria-label="작업 공간 도구">
         <button id="refresh" class="chrome-icon" title="새로고침" aria-label="새로고침">↻</button>
-        <button id="layout-mode" class="chrome-icon" title="그리드 전용" aria-label="그리드 전용 보기" aria-pressed="false">▦</button>
+        <button id="review-return" class="primary" hidden>↩ 리뷰로 돌아가기</button>
         <button id="star-filter" class="chrome-icon" title="즐겨찾기만 보기" aria-label="즐겨찾기만 보기" aria-pressed="false">♡</button>
-        <button id="inspector-toggle" class="chrome-icon" title="정보 패널 전환" aria-label="정보 패널 전환" aria-pressed="true">◫</button>
         <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" title="설정" aria-label="설정">⚙</button>
       </div>
       <div class="ai-delivery">
@@ -85,7 +84,7 @@
     </div>
   </header>
   <div class="workspace" id="workspace">
-    <aside class="library" aria-label="폴더와 모음">
+    <aside id="library-panel" class="library" aria-label="폴더와 모음">
       <header class="rail-head"><span>폴더</span><div class="segmented" role="group" aria-label="빠른 보기"><button id="all-files" aria-pressed="false" title="모든 라이브러리 파일 보기">전체</button><button id="recent-files" aria-pressed="false" title="최근 수정한 파일 보기">최근 수정</button></div></header>
       <nav id="categories" class="category-tree" aria-label="폴더 트리"></nav>
       <section class="rail-dock">
@@ -102,14 +101,23 @@
         <small id="organization-warning" role="status"></small>
       </section>
     </aside>
-    <div id="left-split" class="resizer" role="separator" aria-label="폴더 패널 너비" aria-orientation="vertical" tabindex="0"></div>
+    <div class="panel-divider left-divider">
+      <div id="left-split" class="resizer" role="separator" aria-label="폴더 패널 너비" aria-controls="library-panel" aria-orientation="vertical" tabindex="0"></div>
+      <button id="left-tab" class="edge-tab side-tab" type="button" aria-controls="library-panel" aria-expanded="true"><span aria-hidden="true">←</span><span class="side-tab-label">폴더</span></button>
+    </div>
     <main class="center" id="catalog">
       <div id="stage-home" class="stage-home"><section id="stage-frame" class="stage-frame" aria-label="실시간 미리보기">
         <div id="stage-viewport" class="stage-viewport"><div id="stage-surface" class="preview"><p class="preview-message">폴더나 파일을 선택하세요.</p></div><div id="stage-overlay" class="stage-overlay"></div></div>
         <div id="stage-tools" class="stage-tools"></div><p id="stage-warning" class="viewer-warning banner" role="status" hidden></p>
       </section></div>
-      <div id="stage-split" class="resizer horizontal" role="separator" aria-label="미리보기 높이" aria-orientation="horizontal" tabindex="0"></div>
-      <section class="browser" aria-label="파일 브라우저">
+      <div class="panel-divider center-divider">
+        <div id="stage-split" class="resizer horizontal" role="separator" aria-label="미리보기 높이" aria-controls="stage-home" aria-orientation="horizontal" tabindex="0"></div>
+        <div class="edge-tab middle-tab" role="group" aria-label="미리보기와 파일 목록 배치">
+          <button id="center-up" type="button" aria-controls="stage-home file-browser">↑ 파일 목록만</button>
+          <button id="center-down" type="button" aria-controls="stage-home file-browser">↓ 미리보기만</button>
+        </div>
+      </div>
+      <section id="file-browser" class="browser" aria-label="파일 브라우저">
         <header class="browser-bar">
           <output id="file-count"></output><div class="nav-buttons" aria-label="폴더 이동"><button data-nav="back" title="뒤로" aria-label="뒤로">←</button><button data-nav="forward" title="앞으로" aria-label="앞으로">→</button><button data-nav="up" title="상위 폴더" aria-label="상위 폴더">↑</button></div>
           <button id="folder-pill" class="crumb-pill" title="상위 폴더">전체</button><div class="chrome-spacer"></div>
@@ -128,7 +136,10 @@
         <div id="grid" class="file-grid" data-view="grid" aria-label="파일 및 폴더"><p class="empty">보관함을 읽고 있습니다…</p></div>
       </section>
     </main>
-    <div id="resizer" class="resizer" role="separator" aria-label="상세 패널 너비" aria-orientation="vertical" tabindex="0"></div>
+    <div class="panel-divider right-divider">
+      <div id="resizer" class="resizer" role="separator" aria-label="상세 패널 너비" aria-controls="inspector" aria-orientation="vertical" tabindex="0"></div>
+      <button id="right-tab" class="edge-tab side-tab" type="button" aria-controls="inspector" aria-expanded="true"><span aria-hidden="true">→</span><span class="side-tab-label">상세</span></button>
+    </div>
     <aside id="inspector" class="inspector" aria-label="애셋 상세">
       <div class="inspector-tabs" role="group" aria-label="정보와 리뷰"><button id="info-tab" aria-pressed="true">정보</button><button id="review-tab" aria-pressed="false">리뷰 <i id="review-dot" class="status-dot" hidden></i></button><button id="inspector-open-folder" hidden>폴더 열기</button></div>
       <div id="inspector-info" class="inspector-pane"></div><div id="inspector-review" class="inspector-pane" hidden></div>

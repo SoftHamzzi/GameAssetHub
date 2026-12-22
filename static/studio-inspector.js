@@ -16,12 +16,13 @@ document.addEventListener('click', event => {
 
 export function choiceDraft(choice, recommended, saved) {
   return {picked: saved ? choice?.picked ?? [] : recommended ?? [], other: choice?.other ?? '', reason: choice?.reason ?? '',
-    otherChecked: Boolean(choice?.other || choice?.other_checked), optionNotes: choice?.option_notes ?? {}, activeField: '', openNote: null};
+    otherChecked: Boolean(choice?.other || choice?.other_checked), optionNotes: choice?.option_notes ?? {},
+    usedPrecheck: saved ? choice?.used_precheck === true : Boolean(recommended?.length), activeField: '', openNote: null};
 }
 
 export function choiceFields(draft) {
   return {picked: draft.picked, other: draft.otherChecked ? draft.other : '', reason: draft.reason,
-    option_notes: draft.optionNotes, other_checked: draft.otherChecked};
+    option_notes: draft.optionNotes, other_checked: draft.otherChecked, used_precheck: draft.usedPrecheck};
 }
 
 export function choiceInput(host, key = host?.querySelector('.review-choice')?.dataset.activeField ?? '') {
@@ -47,7 +48,7 @@ export function dropChoiceRef(host, number) {
   }
 }
 
-export function reviewChoice({el, button, dropZone, upload, sketch, remember, save}, {question, options, recommended}, draft, {locked = false} = {}) {
+export function reviewChoice({el, button, dropZone, upload, sketch, remember, save, requestText = el}, {question, options, recommended}, draft, {locked = false} = {}) {
   const box = el('div', 'review-choice'), picker = el('input');
   box.dataset.activeField = draft.activeField;
   picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp';
@@ -91,12 +92,12 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
 
   if (options?.length) {
     const choices = el('fieldset', 'review-choice-options');
-    choices.append(el('legend', '', question || '선택지'));
+    choices.append(requestText('legend', '', question || '선택지'));
     for (const {key, label} of options) {
       const group = el('div', 'review-option'), mark = el('label'), check = el('input');
       const title = `${key}  ${label}`;
       check.type = 'checkbox'; check.checked = draft.picked.includes(key);
-      mark.append(check, el('span', '', title));
+      mark.append(check, requestText('span', '', title));
       if (recommended?.includes(key)) mark.append(el('small', 'choice-recommended', '추천'));
       group.append(mark); choices.append(group);
       if (locked) {
@@ -148,6 +149,7 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
         if (check.checked) selected.add(key);
         else selected.delete(key);
         draft.picked = options.map(option => option.key).filter(option => selected.has(option));
+        draft.usedPrecheck = false;
         remember();
       };
       showNote(draft.openNote === key);
@@ -162,6 +164,7 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     other.oninput = () => { draft.other = other.value; remember(); };
     check.onchange = () => {
       draft.otherChecked = check.checked; other.hidden = !check.checked;
+      draft.usedPrecheck = false;
       if (check.checked) other.focus();
       remember();
     };
@@ -169,7 +172,7 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     group.append(mark, other); choices.append(group);
     box.append(choices);
   } else if (question) {
-    box.append(el('p', 'inbox-request-note', question));
+    box.append(requestText('p', 'inbox-request-note', question));
   }
   const reason = '이유 (한 줄이면 충분해요)';
   box.append(el('span', 'review-label', reason),

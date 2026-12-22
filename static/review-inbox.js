@@ -1,6 +1,6 @@
 import {attachmentChip, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
-import {lockRound, roundBadge, roundPresentation, sentRound} from './review-round.js';
+import {lockRound, requestPictures, roundBadge, roundPresentation, sentRound} from './review-round.js';
 import {choiceDraft, choiceFields, choiceInput, choiceText, dropChoiceRef, previousReviewNote, reviewChoice, setChoiceText} from './studio-inspector.js';
 
 const $ = id => document.getElementById(id);
@@ -9,7 +9,7 @@ const statusLabels = {unreviewed: '미검토', approved: '승인', changes: '수
 
 export function makeInboxPanel({
   api, jsonPost, el, button, pressed, fileURL, copy,
-  beforeSend, jumpToAsset, openEditor, onReviewSaved, onDelivered,
+  beforeSend, jumpToAsset, openReviewPicture, currentPicture, dock, openEditor, onReviewSaved, onDelivered,
   uploadAttachment, removeAttachment, openAttachments, dropZone,
   getTarget, isOpen, closeDialog, onCounts, feedback,
   showCopyPreview, hideCopyPreview, isWorking, setWorking, syncControls,
@@ -89,7 +89,7 @@ export function makeInboxPanel({
         tags: draft.tags,
         base_updated_at: draft.base,
         base_requested_at: draft.requestedAt,
-        focused_file: row.preview_file ?? null,
+        focused_file: draft.focusedFile ?? row.preview_file ?? null,
         ...choiceFields(draft),
       }), headers => {
         latestCounts = {
@@ -190,7 +190,14 @@ export function makeInboxPanel({
       ...choiceDraft(snapshot?.choice ?? row.choice, request.recommended, true)} : draftFor(row);
     const editor = el('div', 'inbox-editor');
     const summary = snapshot ? request.summary : row.request_summary;
-    if (summary) editor.append(el('p', 'inbox-request-note', `AI 요청: ${summary}`));
+    const pictures = files => requestPictures({el, button, current: currentPicture, async open(path) {
+      const file = await openReviewPicture(row.asset_id, row.preview_file, path, dock);
+      if (!locked && file?.asset_id === row.asset_id) draft.focusedFile = file.path;
+    }}, files);
+    const view = pictures(snapshot ? request.files : row.request_files), strip = view.strip();
+    if (strip) card.append(strip);
+    if (summary) card.append(view.text('p', 'inbox-request-note', `AI 요청: ${summary}`));
+    if (locked) card.append(...view.lockedLinks(request));
     const choices = el('div', 'review-buttons inbox-choices');
     choices.setAttribute('role', 'group');
     choices.setAttribute('aria-label', `${row.name} 검토 결과`);
@@ -288,9 +295,10 @@ export function makeInboxPanel({
     const sketch = row.preview_file && ['image', 'model', 'blend'].includes(row.preview_kind) ? async (key, caret) => {
       draft.carry = true; draft.sketch = {key, caret};
       closeDialog();
-      await openEditor(row);
+      await openEditor({...row, preview_file: draft.focusedFile ?? row.preview_file});
     } : null;
-    const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save, remember() { draft.dirty = true; }},
+    const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save,
+      requestText: locked ? el : view.text, remember() { draft.dirty = true; }},
       request, draft, {locked});
     editor.append(choices);
     if (draft.notes) editor.append(previousReviewNote(el, draft.notes));
@@ -302,7 +310,7 @@ export function makeInboxPanel({
         card.replaceWith(reopened); syncControls(); choiceInput(reopened)?.focus();
       }, 'quiet round-edit')));
     } else {
-      const delivered = sentRound({el, fileURL}, row.sent_copy);
+      const delivered = sentRound({el, fileURL, pictures}, row.sent_copy);
       if (delivered) card.append(delivered);
       editor.append(saveRow);
       card.append(editor);

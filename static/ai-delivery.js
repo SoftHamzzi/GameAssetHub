@@ -32,7 +32,7 @@ function rememberedTarget(choices, remembered) {
 
 export function makeAIDelivery({
   api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
-  beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved, onDelivered,
+  beforeSend, countsChanged, jumpToAsset, openReviewPicture, currentPicture, revealInspector, openEditor, onReviewSaved, onDelivered,
   uploadAttachment, removeAttachment, openAttachments, dropZone,
 }) {
   const dialog = $('pending-dialog'), select = $('ai-target'), filters = $('pending-filters');
@@ -72,7 +72,7 @@ export function makeAIDelivery({
 
   const inbox = makeInboxPanel({
     api, jsonPost, el, button, pressed, fileURL, copy,
-    beforeSend, jumpToAsset, openEditor, onReviewSaved, onDelivered,
+    beforeSend, jumpToAsset, openReviewPicture, currentPicture, dock, openEditor, onReviewSaved, onDelivered,
     uploadAttachment, removeAttachment, openAttachments, dropZone,
     getTarget: () => select.value,
     isOpen: () => activeQueue() && mode === 'inbox',
@@ -313,11 +313,23 @@ export function makeAIDelivery({
     $('pending-feedback').textContent = '';
     inbox.reset('all');
     clearCopy();
+    delete dialog.dataset.docked;
     dialog.showModal();
     setMode(initialMode, false);
     loadTargets();
     if (initialMode === 'inbox') inbox.loadList();
     else loadQueue();
+  }
+
+  function dock() {
+    revealInspector();
+    if (dialog.dataset.docked !== undefined) return;
+    const focus = document.activeElement;
+    dialog.close();
+    $('inspector').append(dialog);
+    dialog.dataset.docked = '';
+    dialog.show();
+    if (focus && dialog.contains(focus)) focus.focus({preventScroll: true});
   }
 
   function showPreview({markdown, machine}) {

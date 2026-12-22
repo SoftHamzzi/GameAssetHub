@@ -7,7 +7,7 @@ import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
-import {lockRound, roundBadge, roundPresentation, sentRound} from './review-round.js';
+import {lockRound, requestPictures, roundBadge, roundPresentation, sentRound} from './review-round.js';
 import {makeUpdates} from './updates.js';
 
 const $ = id => document.getElementById(id);
@@ -176,8 +176,6 @@ function closeTop(modal) {
   else modal.close();
 }
 const actionRegistry = makeActions([
-  {id: 'close', label: '메뉴 / 모달 / 정보 패널 닫기', key: 'Esc', aria: 'Escape', match: 'Escape',
-    when: () => !$('inspector').hidden, run: () => setInspector(false)},
   {id: 'find', label: '검색으로 이동', key: '/', run: () => $('search').focus()},
   {id: 'palette', label: '동작 찾기', key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
     run: () => batchTools.openPalette()},
@@ -223,7 +221,7 @@ const actionRegistry = makeActions([
     if (selectedFile?.path !== file.path) await jumpToAsset(id, file.path);
     await currentRead;
     if (selectedFile?.path !== file.path || !modelActive()) return;
-    if (workspace.dataset.layout === 'grid') stage.grow();
+    if ($('stage-home').hidden) setCenter('split');
     const capture = document.querySelector('[data-capture]');
     if (capture) { capture.open = true; capture.querySelector('summary').focus(); }
   }},
@@ -277,14 +275,67 @@ function clearFilters() {
   }
 }
 async function jumpToAsset(id, path, reset = true) {
-  const asset = assetById.get(id), place = path ? path.slice(0, path.lastIndexOf('/')) : asset?.folder;
-  if (!place) { notify('파일이나 애셋이 보관함에 없습니다. 새로고침하세요.', true); return; }
+  const asset = assetById.get(id);
+  if (!path && !asset?.folder) { notify('파일이나 애셋이 보관함에 없습니다. 새로고침하세요.', true); return; }
   if (reset && (narrowed() || $('search').value)) setFilter({...defaultFilter, sort: browser.sort()});
   if (reset && collection && !filters.members.has(id)) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
   if ($('search-scope').value === 'all') $('search-scope').value = 'current';
   if (!path && asset && !asset.writable) path = asset.thumbnail ?? (await api('/api/asset?' + new URLSearchParams({id}))).files[0].path;
-  return browser.navigate(path ? path.slice(0, path.lastIndexOf('/')) : place, {preferred: path});
+  const place = path ? path.slice(0, Math.max(0, path.lastIndexOf('/'))) : asset.folder;
+  return browser.navigate(place, {preferred: path});
 }
+let pictureRead, reviewOrigin;
+const currentPicture = () => selectedFile?.path;
+function paintReviewPictures() {
+  for (const control of document.querySelectorAll('[data-review-picture]')) {
+    pressed(control, control.dataset.reviewPicture === currentPicture());
+  }
+}
+
+async function openReviewPicture(id, fallback, path, dock) {
+  pictureRead?.abort();
+  const {signal} = pictureRead = new AbortController();
+  try {
+    const file = await api('/api/review-picture?' + new URLSearchParams({path}), {signal});
+    if (signal.aborted) return;
+    pictureRead = null;
+    dock?.();
+    if ($('stage-home').hidden) setCenter('split');
+    if (file.asset_id !== id && reviewOrigin?.id !== id) {
+      reviewOrigin = {id, path: selectedId === id ? currentPicture() ?? fallback : fallback, inbox: Boolean(dock)};
+      $('review-return').hidden = false;
+    }
+    if (selectedId !== id || file.asset_id !== id) {
+      await jumpToAsset(file.asset_id, path);
+    } else if (currentPicture() !== path) {
+      selectedFile = file;
+      paintReviewPictures();
+      currentRead = stage.show(file, null, browser.current(), Promise.resolve(detail));
+      await currentRead;
+    }
+    return file;
+  } catch (error) {
+    if (!signal.aborted) notify(error.message, true);
+  }
+}
+$('review-return').onclick = async () => {
+  const origin = reviewOrigin;
+  if (!origin) return;
+  reviewOrigin = null;
+  $('review-return').hidden = true;
+  await jumpToAsset(origin.id, origin.path);
+  setSide('right', true);
+  if (!origin.inbox || !$('pending-dialog').open) {
+    $('review-tab').click();
+    $('review-tab').focus();
+  } else $('pending-close').focus();
+};
+
+function inspectorPictures(data) {
+  return files => requestPictures({el, button, current: currentPicture,
+    open: path => openReviewPicture(data.id, files?.[0]?.path, path)}, files);
+}
+
 function updateDelivery() {
   for (const [kind, id] of Object.entries(delivery)) $(id).disabled = !deliveryAvailable(kind);
   batchTools.membership();
@@ -382,7 +433,9 @@ function modelContext(file, local, signal) {
 }
 async function selectEntry(file, folder, local) {
   const seq = ++detailSeq;
+  pictureRead?.abort(); pictureRead = null;
   selectedFile = file; detail = null;
+  paintReviewPictures();
   selectedId = folder ? folder.asset_id : file?.asset_id ?? local.asset_id;
   let pending = Promise.resolve(null);
   if (assetById.has(selectedId)) {
@@ -448,6 +501,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     if (stamp?.dataset.saved === 'true') stamp.textContent = savedReviewMessage();
   },
   jumpToAsset: (id, path) => jumpToAsset(id, path),
+  openReviewPicture, currentPicture, revealInspector: () => setSide('right', true),
   async openEditor(row) {
     await jumpToAsset(row.asset_id, row.preview_file);
     inspectorSketch = null;
@@ -633,7 +687,7 @@ function reviewExtra(title, ...content) {
   return extra;
 }
 
-function pastReviewRounds(history) {
+function pastReviewRounds(history, pictures) {
   const rounds = (history ?? []).filter(entry => entry.kind === 'round');
   if (!rounds.length) return null;
   const past = reviewExtra(`이전 검토 · ${rounds.length}건`);
@@ -644,16 +698,19 @@ function pastReviewRounds(history) {
     const day = new Date(stamp).toLocaleString('ko-KR');
     const round = reviewExtra(entry.round_state ? `판 ${entry.round_state.round} · ${entry.round_state.label}` : `${statuses[entry.status]} · ${day}`);
     if (entry.round_state) round.append(roundBadge(el, entry.round_state));
-    const delivered = sentRound({el, fileURL}, entry.sent_copy);
+    const view = pictures(request?.files), strip = view.strip();
+    if (strip) round.append(strip);
+    const delivered = sentRound({el, fileURL, pictures}, entry.sent_copy);
     if (delivered) round.append(delivered);
-    if (request?.summary) round.append(el('p', '', `AI 요청: ${request.summary}`));
-    if (request?.question) round.append(el('p', '', request.question));
-    if (request?.file) round.append(el('p', 'section-info', `검토 파일: ${request.file}`));
+    if (request?.summary) round.append(view.text('p', '', `AI 요청: ${request.summary}`));
+    if (request?.question) round.append(view.text('p', '', request.question));
     const notes = choice?.option_notes ?? {};
     for (const {key, label} of request?.options ?? []) {
       const note = Object.hasOwn(notes, key) ? notes[key] : '';
       const selected = choice?.picked?.includes(key), recommended = request.recommended?.includes(key);
-      round.append(el('p', '', `${key} ${label} (${selected ? '선택' : '미선택'}${recommended ? ', 추천' : ''})${note ? `: ${note}` : ''}`));
+      const option = view.text('p', '', `${key} ${label} (${selected ? '선택' : '미선택'}${recommended ? ', 추천' : ''})`);
+      if (note) option.append(`: ${note}`);
+      round.append(option);
     }
     if (choice?.other || choice?.other_checked) round.append(el('p', '', `기타${choice.other ? `: ${choice.other}` : ' (선택)'}`));
     if (choice?.reason) round.append(el('p', '', `이유: ${choice.reason}`));
@@ -676,28 +733,32 @@ function pastReviewRounds(history) {
 }
 
 function reviewSection(data) {
-  const info = data.review.round_state;
-  const past = pastReviewRounds(data.review.history);
+  const info = data.review.round_state, pictures = inspectorPictures(data);
+  const past = pastReviewRounds(data.review.history, pictures);
   const box = el('section', 'review-editor');
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
   const {locked, banner} = roundPresentation(info, info && roundEdits.get(data.id) === info.sent_at);
   if (banner) box.append(roundBadge(el, banner));
   const form = el('div', 'round-form');
+  const shown = locked ? data.review.sent_copy ?? data.review : data.review;
+  const req = shown.review_request;
+  const answered = Boolean(info?.answered_at);
+  const request = req && (info || req.requested_at && req.requested_at === shown.choice_requested_at) ? req : {};
+  const view = pictures(request.files), requestStrip = view.strip();
+  if (requestStrip) box.append(requestStrip);
+  if (request.summary) box.append(view.text('p', 'inbox-request-note', `AI 요청: ${request.summary}`));
   if (locked) {
+    box.append(...view.lockedLinks(request));
     box.append(lockRound(el, form, button('답변 고치기', () => {
       roundEdits.set(data.id, info.sent_at);
       inspector.updateReview(data);
       choiceInput($('review-panel'))?.focus();
     }, 'quiet round-edit')));
   } else {
-    const delivered = sentRound({el, fileURL}, data.review.sent_copy);
+    const delivered = sentRound({el, fileURL, pictures}, data.review.sent_copy);
     if (delivered) box.append(delivered);
     box.append(form);
   }
-  const shown = locked ? data.review.sent_copy ?? data.review : data.review;
-  const req = shown.review_request;
-  const answered = Boolean(info?.answered_at);
-  const request = req && (info || req.requested_at && req.requested_at === shown.choice_requested_at) ? req : {};
   const draft = (!locked && drafts.get(data.id)) || {status: shown.status ?? 'unreviewed', notes: shown.notes ?? '',
     tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
     request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
@@ -781,7 +842,8 @@ function reviewSection(data) {
         const changedInFlight = draft.status !== sent.status ||
           draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim()) ||
           currentChoice.picked !== sent.picked || currentChoice.other !== sent.other || currentChoice.reason !== sent.reason ||
-          currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked;
+          currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked ||
+          currentChoice.used_precheck !== sent.used_precheck;
         draft.base_updated_at = saved.updated_at; data.review = saved;
         if (!changedInFlight) {
           drafts.delete(data.id); roundEdits.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
@@ -808,7 +870,7 @@ function reviewSection(data) {
     return false;
   }
   const attach = attachments.zone(data.id, () => startSketch(draft.activeField, null));
-  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice,
+  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: locked ? el : view.text,
     sketch(key, caret) { if (!startSketch(key, caret)) notify('스케치할 사진이나 모델을 먼저 선택하세요.', true); },
     remember() {
       if (draft.status === 'unreviewed' && (draft.reason.trim() || draft.otherChecked ||
@@ -818,7 +880,6 @@ function reviewSection(data) {
       remember();
     }}, draft.request, draft, {locked});
   form.append(list);
-  if (draft.request.summary) form.append(el('p', 'inbox-request-note', `AI 요청: ${draft.request.summary}`));
   if (draft.notes) form.append(previousReviewNote(el, draft.notes));
   form.append(strip, answer, markups);
   if (!locked) form.append(save, stamp, reviewExtra('태그와 리뷰 도구', tags, tagLine, attach, handoff));
@@ -978,44 +1039,73 @@ function theme(value) {
 $('theme-select').append(...Object.entries(themes).map(([id, name]) => opt(id, name)));
 $('theme-select').onchange = event => theme(event.target.value);
 theme(preference('asset-hub-theme'));
-function setInspector(show) {
-  $('inspector').hidden = $('resizer').hidden = !show;
-  workspace.classList.toggle('no-inspector', !show); pressed($('inspector-toggle'), show);
-  preference('asset-hub-inspector', show);
+const sides = {left: ['library-panel', 'left-split'], right: ['inspector', 'resizer']};
+function setSide(side, show) {
+  const [panel, handle] = sides[side], tab = $(`${side}-tab`);
+  const [arrow, label] = tab.children;
+  $(panel).hidden = $(handle).hidden = !show;
+  workspace.dataset[side] = show ? 'open' : 'closed';
+  arrow.textContent = (side === 'left') === show ? '←' : '→';
+  tab.title = `${label.textContent} 패널 ${show ? '접기' : '펼치기'}`;
+  tab.setAttribute('aria-label', tab.title); tab.setAttribute('aria-expanded', String(show));
+  preference(`asset-hub-panel-${side}`, show);
 }
-$('inspector-toggle').onclick = () => setInspector($('inspector').hidden);
-setInspector(preference('asset-hub-inspector') !== 'false');
+for (const side of Object.keys(sides)) {
+  $(`${side}-tab`).onclick = () => setSide(side, workspace.dataset[side] === 'closed');
+  setSide(side, preference(`asset-hub-panel-${side}`) !== 'false');
+}
 
-function setLayout(mode) {
-  workspace.dataset.layout = mode;
-  const toggle = $('layout-mode');
-  const grid = mode === 'grid';
-  pressed(toggle, grid);
-  setIconButton(toggle, grid ? 'split' : 'grid', grid ? '스튜디오 분할 보기' : '그리드 전용 보기');
-  preference('asset-hub-layout', mode);
-  if (mode === 'grid') stage.viewer()?.turntable(false);
+function setCenter(state) {
+  const filesOnly = state === 'files', previewOnly = state === 'preview';
+  workspace.dataset.center = state;
+  $('stage-home').hidden = filesOnly; $('file-browser').hidden = previewOnly;
+  $('stage-split').hidden = filesOnly || previewOnly;
+  $('center-up').hidden = filesOnly; $('center-down').hidden = previewOnly;
+  $('center-up').textContent = previewOnly ? '↑ 둘 다 보기' : '↑ 파일 목록만';
+  $('center-down').textContent = filesOnly ? '↓ 둘 다 보기' : '↓ 미리보기만';
+  if (filesOnly) { stage.viewer()?.turntable(false); stage.video()?.pause(); }
+  preference('asset-hub-panel-center', state);
 }
-$('layout-mode').onclick = () => setLayout(workspace.dataset.layout === 'studio' ? 'grid' : 'studio');
-setLayout(preference('asset-hub-layout') === 'grid' ? 'grid' : 'studio');
+for (const [dir, state] of [['up', 'files'], ['down', 'preview']]) {
+  $(`center-${dir}`).onclick = () => {
+    const split = workspace.dataset.center === 'split';
+    setCenter(split ? state : 'split');
+    $(`center-${split ? dir === 'up' ? 'down' : 'up' : dir}`).focus();
+  };
+}
+const centerPreference = preference('asset-hub-panel-center');
+setCenter(['files', 'preview'].includes(centerPreference) ? centerPreference : 'split');
 function splitter(id, prop, fallback, min, max, position, axis, reverse = false) {
   const node = $(id);
-  let value = Number(preference(`asset-hub-split-${id}`)) || fallback;
+  let preferred = Number(preference(`asset-hub-split-${id}`)) || fallback;
+  let value;
   function set(next, save = true) {
-    value = Math.round(Math.max(min, Math.min(max(), next)));
+    const ceiling = max(), floor = Math.min(min, ceiling);
+    value = Math.max(floor, Math.min(ceiling, Math.round(next)));
     workspace.style.setProperty(prop, `${value}${axis === 'y' ? '%' : 'px'}`);
-    node.setAttribute('aria-valuenow', value); node.setAttribute('aria-valuemin', min); node.setAttribute('aria-valuemax', max());
-    if (save) preference(`asset-hub-split-${id}`, value);
+    node.setAttribute('aria-valuenow', value); node.setAttribute('aria-valuemin', floor); node.setAttribute('aria-valuemax', ceiling);
+    if (save) { preferred = value; preference(`asset-hub-split-${id}`, preferred); }
   }
-  node.onpointerdown = event => { if (event.button === 0) node.setPointerCapture(event.pointerId); };
-  node.onpointermove = event => { if (node.hasPointerCapture(event.pointerId)) set(position(event)); };
+  let offset;
+  node.onpointerdown = event => {
+    if (event.button !== 0) return;
+    offset = position(event) - value;
+    node.setPointerCapture(event.pointerId);
+  };
+  node.onpointermove = event => { if (node.hasPointerCapture(event.pointerId)) set(position(event) - offset); };
   node.onkeydown = event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const key = (axis === 'y' ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight']).indexOf(event.key);
     if (key !== -1) { event.preventDefault(); set(value + (key ? 1 : -1) * (reverse ? -1 : 1) * (axis === 'y' ? 4 : 16)); }
   };
-  set(value, false); window.addEventListener('resize', () => set(value, false));
+  set(preferred, false); window.addEventListener('resize', () => set(preferred, false));
 }
-splitter('left-split', '--left', 250, 148, () => Math.min(430, innerWidth * .3), event => event.clientX, 'x');
-splitter('resizer', '--right', 340, 258, () => Math.min(620, innerWidth * .42), event => innerWidth - event.clientX, 'x', true);
+function sideLimit(side, limit) {
+  const layout = getComputedStyle(workspace);
+  return Math.min(limit, Math.floor(workspace.clientWidth * Number(layout.getPropertyValue(`--${side}-share`))));
+}
+splitter('left-split', '--left', 250, 120, () => sideLimit('left', 430), event => event.clientX, 'x');
+splitter('resizer', '--right', 340, 182, () => sideLimit('right', 620), event => innerWidth - event.clientX, 'x', true);
 splitter('stage-split', '--stage', 63, 32, () => 79, event => {
   const rect = $('catalog').getBoundingClientRect(); return 100 * (event.clientY - rect.top) / rect.height;
 }, 'y');
@@ -1046,7 +1136,6 @@ for (const [icon, selectors] of Object.entries({
   settings: '#hub-settings',
   refresh: '#refresh, #disk-change, #ai-refresh',
   star: '#star-filter, #batch-star',
-  panel: '#inspector-toggle',
   search: '#quick-open',
   help: '#help-shortcuts',
   upload: '#inbox',

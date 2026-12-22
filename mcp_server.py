@@ -12,7 +12,8 @@ from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, 
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
 from hub_update import version
 from review_rounds import public_review
-from server import Hub, OPTION_KEY, REQUEST_CHOICE_FIELDS, STATUSES, choice_for, review_counts, review_fields
+from server import (Hub, MAX_CAPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
+                    STATUSES, choice_for, review_counts, review_fields)
 
 VERSIONS = ('2025-03-26', '2024-11-05')
 REVIEW_STATUSES = list(STATUSES)
@@ -40,7 +41,12 @@ ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-r
 REQUEST_FIELDS = {
     'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
     'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
-             'description': 'Optional preferred project-relative file path to focus first.'},
+             'description': 'Single-file form of files, with no caption. Use only one of file and files.'},
+    'files': dict(type='array', maxItems=MAX_REQUEST_FILES,
+                  description='Ordered files within this asset (project-relative paths); the first is the preferred preview.',
+                  items=dict(type='object', required=['path', 'caption'], additionalProperties=False,
+                             properties=dict(path=string(minLength=1, maxLength=4096),
+                                             caption=string(maxLength=MAX_CAPTION, description='One-line caption.')))),
     'question': string(maxLength=2000, description='Optional question for the reviewer.'),
     'options': dict(type='array', minItems=2, maxItems=8,
                     items=dict(type='object', required=['key', 'label'], additionalProperties=False,
@@ -68,7 +74,10 @@ TOOLS = [
         'state': string(enum=['received', 'handled']),
         'note': string(minLength=1, maxLength=500, description='One line in Korean: what you are doing, or what you did.'),
     }, ('asset_id_or_path', 'round', 'answer_version', 'state', 'note')),
-    tool('request_asset_review', 'Queue a fresh round in the AI review inbox; this automatically closes any previous round for that asset.', {
+    tool('request_asset_review', 'Queue a fresh round in the AI review inbox, closing the previous round for that asset. '
+         'In summary, question, and option labels, use [[image:PROJECT/RELATIVE/FILE.png]] to link to a picture '
+         'in this asset, another asset, or an earlier round. Use the exact catalog path with forward slashes. '
+         'An unambiguous bare filename from files also links to its preview.', {
         'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
                              'description': 'Single asset ID or path to queue.'},
         **REQUEST_FIELDS,
@@ -166,9 +175,9 @@ class Tools:
         record = self.hub.acknowledge_review(asset_id, round, answer_version, state, note)
         return dict(asset_id=asset_id, round_state=record['round_state'])
 
-    def request_asset_review(self, asset_id_or_path=None, summary='', file=None, items=None, **choice):
+    def request_asset_review(self, asset_id_or_path=None, summary='', items=None, **fields):
         if items is None and asset_id_or_path is not None:
-            items = [dict(asset_id_or_path=asset_id_or_path, summary=summary, file=file, **choice)]
+            items = [dict(asset_id_or_path=asset_id_or_path, summary=summary, **fields)]
         if not isinstance(items, list) or not items:
             raise HubError(400, 'Provide asset_id_or_path or a nonempty list of items.')
         catalog = self.catalog()
@@ -177,19 +186,12 @@ class Tools:
             if not isinstance(entry, dict) or not isinstance(entry.get('asset_id_or_path'), str):
                 raise HubError(400, 'Each item must be an object with asset_id_or_path.')
             aid = self.asset_id(catalog, entry['asset_id_or_path'])
-            file_ref, resolved_file = entry.get('file'), None
-            if file_ref is not None:
-                if not isinstance(file_ref, str):
-                    raise HubError(400, 'File must be a path string.')
-                norm_file = self.relative_ref(file_ref)
-                resolved_file = next((f['path'] for f in catalog.assets[aid].files if os.path.normcase(f['path']) == norm_file), None)
-                if resolved_file is None:
-                    raise HubError(400, f'File is not inside {aid}: {file_ref}')
-            normalized.append(dict(asset_id=aid, summary=entry.get('summary', ''), file=resolved_file,
-                                   **{key: entry[key] for key in REQUEST_CHOICE_FIELDS if key in entry}))
+            normalized.append(dict(asset_id=aid, summary=entry.get('summary', ''),
+                                   **{key: entry[key] for key in (*REQUEST_FILE_FIELDS, *REQUEST_CHOICE_FIELDS) if key in entry}))
         # The stdio MCP process inherits the originating Tern pane from its client.
         pane = os.environ.get('TERN_PANE', '')
-        result = self.hub.request_reviews(normalized, requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
+        result = self.hub.request_reviews(normalized, resolve_ref=self.relative_ref,
+                                          requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
         return {**result, 'inbox_hash': '#inbox'}
 
     def review(self, record):

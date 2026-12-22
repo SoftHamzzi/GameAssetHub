@@ -86,7 +86,7 @@ Run `python server.py` without `--dir`. It looks for `hub_config.json` in the wo
 
 ## Features
 
-- **Browse and organize:** Physical folder tree, split studio or grid-only layout, grid/list views, recent files with parent badges, search and filters, stars, nine themes, bulk review, virtual collections, saved filters, and disk-change notifications. Collections do not move files.
+- **Browse and organize:** Physical folder tree, grid/list views, recent files with parent badges, search and filters, stars, nine themes, bulk review, virtual collections, saved filters, and disk-change notifications. Collections do not move files. The vertical **폴더** (Folders) and **상세** (Details) tabs sit just outside the panels near the top. Each arrow shows which way the panel will move when you press it. The middle tab has **↑ 파일 목록만** (files only) and **↓ 미리보기만** (preview only); **둘 다 보기** restores both. The hub remembers which panels are open. Drag a divider or focus it and press the matching arrow keys to resize.
 - **Inspect and compare:** WebGL previews for GLB, glTF, FBX, and OBJ with geometry, bounds, textures, materials, animation clips, turntable, lighting, and local HDR. Animation-only FBX, GLB, and glTF show the skeleton and auto-play the first clip. On a skinned mesh, **뼈대** shows joints through the mesh. Wireframe mode distinguishes visible outlines and quad-style edges from every triangle; X-Ray reveals hidden edges. Uncompressed/gzip `.blend` files can show embedded thumbnails without opening Blender. Install Blender for interactive `.blend` conversion; use `BLENDER_EXE` to point at an executable if discovery fails. Three.js loads from `esm.sh` on first 3D use; 3D viewing requires an internet connection and WebGL 2. The Python server itself needs no packages.
 - **Review media:** Click Compare in the image toolbar to hold the current image as A, open another image, then click Compare again to view them side by side or with a slider. The hub also offers pixel/channel inspection, zoom and tiling, audio A/B and waveform, video playback and frame capture, and bounded, read-only text/Markdown previews. Media playback depends on browser codec support. On Windows, use the folder icon to the right of the inspector tabs to find the original file.
 - **Draw and attach:** Click **✎ 스케치** to draw on the full image. In Image Studio, select **✂ 영역 따기** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Each attachment appears as a numbered preview above the review note and is cited in the text as `#1`, `#2`. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
@@ -107,7 +107,7 @@ No Tern connection is required for manual copy or MCP. Tern discovery uses the w
 
 An AI can ask you to look at its work instead of waiting for you to find it. It calls the MCP tool `request_asset_review` (or `POST /api/review-inbox`) with the asset and a short note, and the asset shows up under **AI 전달 → 검토 대기** with the red badge.
 
-- Each card shows the AI's note and lets you choose **승인** (Approve), **수정요청** (Changes requested), or **보류** (Hold), write the review, and save without leaving the dialog. Click the thumbnail, asset name, or path to open the asset in the catalog.
+- Each card shows the AI's note and lets you choose **승인** (Approve), **수정요청** (Changes requested), or **보류** (Hold), write the review, and save without leaving the form. Click the thumbnail, asset name, or path to open the asset in the catalog. Click a **그림** number or picture link to change the center preview while you keep writing. The inbox moves beside the preview the first time you open a picture; the form stays open with your draft. Use **리뷰로 돌아가기** after following a link to another asset.
 - Both editors show the AI's request. The AI's suggested picks start checked and marked **추천** (Recommended); after saving, your picks take precedence. Open **+ 메모 수정** on a lettered option, even when it is unchecked. **기타** (Other) has one text field and no separate note. Enter or Escape closes an option note to a short preview; Shift+Enter adds a line. **리뷰 저장** saves the whole review. **이유** (Reason) is available even without options. Previous review memos stay visible and read-only.
 - Use the paperclip, paste, or drop to put numbered photo references in an option note or the reason. The pencil opens the image or 3D view for a sketch and puts its `#N` back in the same field.
 - **검토한 N건 AI 전달** sends only the cards you have reviewed and tells the AI how many requests are still unreviewed. **저장 후 바로 전송** saves and sends one card. **×** on a card removes the request without reviewing it.
@@ -139,6 +139,24 @@ The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `upda
 
 `request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Supply them on the single-asset call or separately in each `items` entry.
 
+Use `files` to add up to 32 ordered `{path, caption}` entries from the reviewed asset. Use the exact project-relative path and a one-line caption (up to 240 characters, or `""`). The inbox opens the first listed file when you open the asset from the card. `file` still works as the single-entry form without a caption; don't send both. Each round keeps its own list.
+
+In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/FILE.png]]` for a preview link to an existing catalog file, even in another asset or an earlier round. Use `/` between folders. A bare filename links when it uniquely matches one of the request's `files` entries. Links point to the file at that path, not a frozen copy of its pixels. These links are separate from the reviewer's `#1` attachment references.
+
+```json
+{
+  "asset_id_or_path": "Environment/HotelKit",
+  "files": [
+    {"path": "SourceArt/Environment/HotelKit/Review/Tee.png", "caption": "옆길에서 본 모습"},
+    {"path": "SourceArt/Environment/HotelKit/Review/Joints.png", "caption": "큰길 이음새"},
+    {"path": "SourceArt/Environment/HotelKit/Review/Lamp.png", "caption": "아래에서 본 등 자리"}
+  ],
+  "summary": "Joints.png를 먼저 봐 주세요. [[image:SourceArt/Environment/Lobby/Review/Arch.png]]와도 비교해 주세요.",
+  "question": "Lamp.png의 등 위치가 자연스러운가요?",
+  "options": [{"key": "A", "label": "Tee.png 그대로"}, {"key": "B", "label": "등을 가운데로 옮기기"}]
+}
+```
+
 The inspector, inbox, and asset badge show the same round number and state: waiting, saved but unsent, sent, received, handled, or corrected and ready to resend. Sending preserves a read-only copy. Use **답변 고치기** to reopen the editor; edits do not change what was already sent. A new request closes the previous round and keeps it in history.
 
 The delivery prompt identifies each asset, its `round`, and its `answer_version`. Call `acknowledge_review` with those values (`asset_id_or_path`, `round`, `answer_version`), `state: "received"` and a one-line Korean progress `note`. When you finish, call it again with `state: "handled"` and a one-line result. Use the new answer version after a correction is sent; a stale acknowledgement cannot change the current round.
@@ -147,7 +165,7 @@ When a request or review has choice data, `list_pending_reviews` returns `choice
 
 A new request for the same asset starts a new round and stays in the inbox until that round is saved. It does not reuse the old status, answer, or images when delivering to the AI. Past rounds remain available in the inspector's **이전 검토** and in `get_asset_review` under `review.history` (`kind: "round"`).
 
-Saving a changed approval, change request, or hold with a pick or text answer appends a UTF-8 JSON line to `taste_log.jsonl` in the hub state directory. The optional `option_images` maps option-note keys to project-relative attachment paths; images referenced in the reason or Other text follow the focused file in `images`. An unchanged save does not append. `get_hub_status` reports `config.taste_log`.
+Saving a changed approval, change request, or hold with a pick, an explicit empty selection, or a text answer appends a UTF-8 JSON line to `taste_log.jsonl` in the hub state directory. Recommendations left pre-checked are saved in `picked` with `used_precheck: true` and sent as **선택 (추천 그대로)**. A deliberate selection does not carry that marker, even if it matches the recommendation. Clearing all selections saves `picked: []` and sends each option as unselected. The optional `option_images` maps option-note keys to project-relative attachment paths; images referenced in the reason or Other text follow the focused file in `images`. An unchanged save does not append. `get_hub_status` reports `config.taste_log`.
 
 ## Keyboard shortcuts
 
