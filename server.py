@@ -18,8 +18,9 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
@@ -29,6 +30,7 @@ from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, INGEST, MODELS, VIDEO_
                      LEGACY_LIBRARIES, Catalog, FolderBrowser, HubError, Paths, catalog_signature, directory_tree, is_text, read_json,
                      relative_parts, visible_ref)
 from hub_config import cli_overrides, mcp_snippets
+from hub_update import UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, supervise, version, write_object
 from image_headers import PNG_COLORS, image_header
 from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, answer_time, answered_after_request, attachment_snapshots,
                            last_sent, public_review, round_state, sent_snapshot)
@@ -56,7 +58,7 @@ STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
           '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
-          '/review-inbox.js': 'review-inbox.js'}
+          '/review-inbox.js': 'review-inbox.js', '/updates.js': 'updates.js'}
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg',
          '.flac': 'audio/flac', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
          '.obj': 'text/plain', '.mtl': 'text/plain', '.fbx': 'application/octet-stream', '.tga': 'image/x-tga',
@@ -1615,6 +1617,45 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         try:
             self.check_client()
+            updater = getattr(self.server, 'updater', None)
+            path = urlsplit(self.path).path
+            if path.startswith('/api/update'):
+                if self.command in ('GET', 'HEAD') and path == '/api/update':
+                    status = updater.status() if updater else dict(version=version(), auto=False, eligible=False,
+                        error=getattr(self.server, 'update_disabled', ''), update=None)
+                    self.send_json(200, status)
+                    return
+                if updater and self.command == 'POST':
+                    body = self.read_body()
+                    if path == '/api/update/heartbeat':
+                        self.send_json(200, updater.heartbeat(body))
+                        return
+                    if path == '/api/update/auto':
+                        self.send_json(200, updater.automatic(body.get('auto')))
+                        return
+                    if path == '/api/update/install':
+                        self.send_json(202, updater.request())
+                        return
+                raise HubError(404, '주소를 찾을 수 없습니다.')
+            if updater and self.command in ('POST', 'DELETE'):
+                with updater.writing():
+                    self.route()
+            else:
+                self.route()
+        except HubError as exc:
+            self.send_json(exc.status, {'error': str(exc)})
+        except UpdateError as exc:
+            self.send_json(409, {'error': str(exc)})
+        except (ConnectionError, TimeoutError):
+            return
+        except ValueError:
+            self.send_json(400, {'error': '요청 값 또는 데이터 형식이 올바르지 않습니다.'})
+        except OSError as exc:
+            self.log_error('Local file operation failed: %s', exc)
+            self.send_json(500, {'error': '프로그램 설정을 읽거나 쓸 수 없습니다.'})
+
+    def route(self):
+        try:
             request = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(request.query, max_num_fields=16).items()}
             path = request.path
@@ -1819,9 +1860,10 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_DELETE = dispatch
 
 
-def create_server(repo, port=8765, config=None, *, config_path=None, state_override=None, title_override=None):
+def create_server(repo, port=8765, config=None, *, config_path=None, state_override=None, title_override=None,
+                  exact_port=False):
     hub = Hub(Paths(repo, config), config_path, state_override=state_override, title_override=title_override)
-    stop = min(port + 32, 65536) if port else 1
+    stop = min(port + (1 if exact_port else 32), 65536) if port else 1
     for candidate in range(port, stop):
         try:
             server = ThreadingHTTPServer(('127.0.0.1', candidate), Handler)
@@ -1867,22 +1909,56 @@ def main():
         if not repo.is_dir():
             raise ValueError(f'Asset directory does not exist: {repo}')
         config = cli_overrides(config, args.state_dir, args.title)
-        server = create_server(repo, args.port, config, config_path=config_path.resolve() if config_path else None,
-                               state_override=args.state_dir, title_override=args.title)
+        config_path = config_path.resolve() if config_path else None
+        ipc = os.environ.get('ASSETHUB_SUPERVISED')
+        if ipc is None:
+            paths = Paths(repo, config)
+            protected = [paths.state_dir, paths.legacy_review_dir, *(root for root in paths.read_roots if root != HOME)]
+            launch = ['--port', str(args.port), '--dir' if args.dir is not None else '--repo-root', str(paths.repo)]
+            if config_path is not None:
+                protected.append(config_path)
+                launch += ['--config', str(config_path)]
+            if args.state_dir is not None:
+                launch += ['--state-dir', str(paths.state_dir)]
+            if args.title is not None:
+                launch += ['--title', args.title]
+            if hasattr(signal, 'SIGBREAK'):
+                signal.signal(signal.SIGBREAK, signal.default_int_handler)
+            return supervise(launch, paths.state_dir, protected, not args.no_browser)
+        server = create_server(repo, args.port, config, config_path=config_path, state_override=args.state_dir,
+                               title_override=args.title, exact_port=os.environ.get('ASSETHUB_FIXED_PORT') == '1')
     except (HubError, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'GameAssetHub: {exc}\n')
+    restart = False
     with server:
-        url = f'http://127.0.0.1:{server.server_port}'
-        print(f'{server.hub.paths.title}: {url}', flush=True)
         if hasattr(signal, 'SIGBREAK'):
             signal.signal(signal.SIGBREAK, signal.default_int_handler)
-        if not args.no_browser:
-            webbrowser.open(url)
+        handoff = Path(ipc)
+
+        def queue_restart(release):
+            nonlocal restart
+            write_object(handoff / 'install.json', release)
+            restart = True
+            server.shutdown()
+
+        state = UpdateState(server.hub.paths.state_dir)
+        if os.environ.get('ASSETHUB_UPDATES_DISABLED') == '1':
+            server.update_disabled = state.data.get('error') or '이전 버전으로 실행 중입니다. 설치 상태를 확인해 주세요.'
+        else:
+            server.updater = UpdateWorker(state, queue_restart)
+            Thread(target=server.updater.run, daemon=True).start()
+        write_object(handoff / 'ready.json', dict(port=server.server_port, version=state.current, title=server.hub.paths.title))
+
+        def watch_supervisor():
+            os.read(sys.stdin.fileno(), 1)
+            server.shutdown()
+
+        Thread(target=watch_supervisor, daemon=True).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
-    return 0
+    return UPDATE_EXIT if restart else 0
 
 
 if __name__ == '__main__':
