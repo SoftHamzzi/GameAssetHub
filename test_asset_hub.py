@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from threading import Thread
 import unittest
 from unittest.mock import call, patch
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 import wave
 from zipfile import ZipFile
@@ -32,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
 from catalog import Catalog, HubError, Paths, read_json  # noqa: E402
+import hub_update as update  # noqa: E402
 from server import MAX_IMAGE, MAX_TEXT, REVIEW_FILE, TASTE_LOG, create_server, valid_png  # noqa: E402
 from thumbnails import MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
@@ -55,6 +57,218 @@ def fixture(root, path, data=b'asset'):
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(json.dumps(data, ensure_ascii=False).encode() if isinstance(data, dict) else data)
     return file
+
+
+class HubUpdates(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = self.root / 'install'
+        fixture(self.home, 'VERSION', b'1.2.9\n')
+        fixture(self.home, update.RELEASE_MARKER, b'zip\n')
+        self.state = self.root / 'state'
+        self.offer = {'tag': 'v1.2.10', 'notes': '업데이트 창'}
+        self.release = {'tag_name': self.offer['tag'], 'body': self.offer['notes'], 'draft': False,
+                        'prerelease': False, 'assets': [
+                            {'name': name, 'browser_download_url': update.asset_url(self.offer['tag'], name)}
+                            for name in (update.ARCHIVE, update.CHECKSUM)]}
+
+    def test_stable_release_cache_backoff_and_offline_retry(self):
+        calls = []
+        responses = iter([
+            (json.dumps(self.release).encode(), {'ETag': 'W/"9"'}),
+            HTTPError(update.LATEST, 304, '', {}, None),
+            HTTPError(update.LATEST, 403, '', {'Retry-After': '1800', 'X-RateLimit-Reset': '100000'}, None),
+            OSError('offline'),
+            HTTPError(update.LATEST, 404, '', {}, None),
+        ])
+
+        def reader(url, limit, *, etag):
+            calls.append((url, etag))
+            result = next(responses)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        now = 100
+        state = update.UpdateState(self.state, self.home, reader, lambda: now)
+        state.check()
+        self.assertEqual(state.offer(), self.offer)
+        state = update.UpdateState(self.state, self.home, reader, lambda: now)
+        state.check()
+        self.assertEqual(calls, [(update.LATEST, None)])
+        now = 100 + update.CHECK_INTERVAL
+        state.check()
+        self.assertEqual(calls[-1], (update.LATEST, 'W/"9"'))
+        self.assertEqual(state.offer(), self.offer)
+        now += update.CHECK_INTERVAL
+        state.check()
+        now = 99999
+        state.check()
+        self.assertEqual(len(calls), 3)
+        now = 100000
+        state.check()
+        self.assertEqual(state.offer(), self.offer)
+        now += update.RETRY_INTERVAL
+        state.check()
+        self.assertIsNone(state.offer())
+        for bad in ({'draft': True}, {'prerelease': True}, {'tag_name': 'v1.2.10-beta'},
+                    {'assets': []}, {'assets': [self.release['assets'][0],
+                    {'name': update.CHECKSUM, 'browser_download_url': 'https://other.invalid/asset'}]}):
+            self.assertIsNone(update.parse_release({**self.release, **bad}))
+        self.assertFalse(update.newer(self.offer, '1.2.11'))
+
+    def make_zip(self, path, extra=None):
+        with ZipFile(path, 'w') as archive:
+            for file in update.CORE:
+                archive.writestr(file, b'1.2.10\n' if file == 'VERSION' else b'program')
+            archive.writestr(update.RELEASE_MARKER, 'zip\n')
+            if extra is not None:
+                archive.writestr(extra, b'invalid')
+        with path.open('rb') as handle:
+            return file_digest(handle, 'sha256').hexdigest().encode()
+
+    def test_verified_zip_replaces_only_program_files_and_rolls_back_on_failure(self):
+        archive = self.root / update.ARCHIVE
+        checksum = self.make_zip(archive)
+        for index, invalid in enumerate(('../escape.py', 'hub_config.json', 'static/APP.js:stream', 'version',
+                                         'static/CON.js')):
+            candidate = self.root / f'invalid-{index}.zip'
+            with self.assertRaises(update.UpdateError):
+                update.verify_archive(candidate, self.make_zip(candidate, invalid), self.offer, self.root / 'unused')
+        with self.assertRaisesRegex(update.UpdateError, 'SHA-256'):
+            update.verify_archive(archive, b'0' * 64, self.offer, self.root / 'unused')
+        staged = self.root / 'stage'
+        names = update.verify_archive(archive, checksum, self.offer, staged)
+        config = fixture(self.home, 'hub_config.json', b'local setting')
+        review = fixture(self.home, '.assethub/reviews.json', b'review')
+        program = fixture(self.home, 'server.py', b'prior program')
+        with self.assertRaisesRegex(RuntimeError, 'startup failed'):
+            with update.zip_install(self.home, staged, names, self.root / 'backup', [config, review.parent]):
+                self.assertEqual(program.read_bytes(), b'program')
+                raise RuntimeError('startup failed')
+        self.assertEqual(program.read_bytes(), b'prior program')
+        self.assertEqual(update.version(self.home), '1.2.9')
+        self.assertFalse((self.home / 'mcp_server.py').exists())
+        with update.zip_install(self.home, staged, names, self.root / 'backup', [config, review.parent]):
+            self.assertEqual(update.version(self.home), '1.2.10')
+        self.assertEqual((config.read_bytes(), review.read_bytes()), (b'local setting', b'review'))
+
+    def test_restart_waits_for_all_open_editors_and_in_flight_writes(self):
+        now = 0
+        state = update.UpdateState(self.state, self.home)
+        state.save(release=self.offer)
+        calls = []
+        worker = update.UpdateWorker(state, calls.append, clock=lambda: now)
+        self.assertFalse(worker.automatic(False)['auto'])
+        self.assertFalse(update.UpdateState(self.state, self.home).data['auto'])
+        editor, other = {'tab': 'a' * 36}, {'tab': 'b' * 36}
+        worker.heartbeat(dict(**editor, dirty=True))
+        worker.heartbeat(dict(**other, dirty=False))
+        ack = worker.request()['prepare']
+        now = 4
+        worker.heartbeat(dict(**other, dirty=False, ack=ack))
+        worker.step()
+        self.assertFalse(calls)
+        worker.heartbeat(dict(**editor, dirty=False, ack=ack))
+        with worker.writing():
+            worker.step()
+            self.assertFalse(calls)
+        worker.step()
+        self.assertEqual(calls, [self.offer])
+        with self.assertRaises(update.UpdateError):
+            with worker.writing():
+                self.fail('a review write cannot start during replacement')
+
+    def test_open_installations_exclude_replacement_from_another_supervisor(self):
+        script = ('import sys; from pathlib import Path; from hub_update import install_lease; '
+                  'exec("with install_lease(Path(sys.argv[1])):\\n print(1, flush=True)\\n sys.stdin.read()")')
+        proc = subprocess.Popen([sys.executable, '-B', '-c', script, str(self.home)], cwd=HERE,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with proc:
+            try:
+                ready = Queue()
+                Thread(target=lambda: ready.put(proc.stdout.readline()), daemon=True).start()
+                self.assertEqual(ready.get(timeout=5).strip(), b'1')
+                with update.install_lease(self.home) as replacing:
+                    with self.assertRaisesRegex(update.UpdateError, '다른 허브'):
+                        with replacing():
+                            self.fail('another supervisor is using the program files')
+                    proc.stdin.close()
+                    self.assertEqual(proc.wait(4), 0)
+                    with replacing():
+                        self.assertTrue((self.home / 'VERSION').is_file())
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(4)
+
+    def test_git_fast_forward_and_refusals_in_temp_repositories(self):
+        if shutil.which('git') is None:
+            self.skipTest('Git fixture requires git')
+        remote = self.root / 'remote'
+        remote.mkdir()
+
+        def git(path, *args):
+            return update.git(path, *args).stdout.strip()
+
+        def commit(path, number):
+            fixture(path, 'VERSION', (number + '\n').encode())
+            git(path, 'add', 'VERSION')
+            git(path, '-c', 'user.name=Hub test', '-c', 'user.email=hub@example.invalid', 'commit', '-qm', number)
+            return git(path, 'rev-parse', 'HEAD')
+
+        git(remote, 'init', '-q', '-b', 'main')
+        base = commit(remote, '1.2.9')
+        clone, diverged = self.root / 'clone', self.root / 'diverged'
+        git(self.root, 'clone', '-q', str(remote), str(clone))
+        git(self.root, 'clone', '-q', str(remote), str(diverged))
+        diverged_head = commit(diverged, '1.2.8')
+        target = commit(remote, '1.2.10')
+        git(remote, '-c', 'user.name=Hub test', '-c', 'user.email=hub@example.invalid', 'tag', '-a', 'v1.2.10', '-m', 'release')
+        with self.assertRaisesRegex(update.UpdateError, '공식'):
+            update.install_source(clone)
+        workspace = self.root / 'workspace'
+        workspace.mkdir()
+        with patch.object(update, 'official_remote', side_effect=lambda url: Path(url).resolve() == remote):
+            self.assertEqual(update.install_source(clone), ('git', 'origin'))
+            changed = fixture(clone, 'local.md')
+            with self.assertRaisesRegex(update.UpdateError, '로컬 변경'):
+                update.install_source(clone)
+            changed.unlink()
+            original = (clone / 'VERSION').read_bytes()
+            with self.assertRaisesRegex(update.UpdateError, '로컬 변경'):
+                fixture(clone, 'VERSION', b'edited\n')
+                update.install_source(clone)
+            fixture(clone, 'VERSION', original)
+            git(clone, 'update-ref', '--no-deref', 'HEAD', base)
+            with self.assertRaisesRegex(update.UpdateError, '브랜치'):
+                update.install_source(clone)
+            git(clone, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+            embedded = clone / 'vendor'
+            embedded.mkdir()
+            with self.assertRaisesRegex(update.UpdateError, '다른 저장소'):
+                update.install_source(embedded)
+            with patch.object(update.subprocess, 'run', side_effect=FileNotFoundError):
+                with self.assertRaisesRegex(update.UpdateError, 'Git을 설치'):
+                    update.install_source(clone)
+            validated = []
+            def validate(candidate):
+                validated.append(update.version(candidate))
+            with self.assertRaisesRegex(update.UpdateError, '기록이 다릅니다'):
+                update.git_fast_forward(diverged, 'v1.2.10', 'origin', workspace, [], validate)
+            self.assertEqual(git(diverged, 'rev-parse', 'HEAD'), diverged_head)
+            state = update.UpdateState(workspace / 'state', home=clone)
+            release = dict(tag='v1.2.10')
+            state.cache_git(release)
+            self.assertEqual(state.cached_git(release, 'origin'), target)
+            self.assertIsNone(state.cached_git(release, 'other'))
+            remote.rename(workspace / 'unavailable')
+            prior = update.git_fast_forward(clone, 'v1.2.10', 'origin', workspace, [], validate, state.cached_git(release, 'origin'))
+            self.assertEqual(validated, ['1.2.10'])
+            self.assertEqual(git(clone, 'rev-parse', 'HEAD'), target)
+            self.assertEqual(git(clone, 'rev-list', '--parents', '-n1', 'HEAD'), f'{target} {base}')
+            self.assertEqual(update.version(prior), '1.2.9')
+            self.assertEqual(update.version(clone), '1.2.10')
 
 
 class HTTPFixture(unittest.TestCase):
@@ -422,7 +636,7 @@ class ImageSaveAPI(HTTPFixture):
         self.assertNotEqual(record['updated_at'], review['updated_at'])
         self.assertEqual((record['status'], record['notes'], record['markups']), ('changes', '기존 메모', [first, second]))
         store = self.root / STORE
-        self.assertEqual(json.loads(store.read_bytes())[asset_id], record)
+        self.assertEqual(json.loads(store.read_bytes())[asset_id], {key: value for key, value in record.items() if key != 'round_state'})
         self.assertEqual(self.get('/api/asset', id=asset_id)['review'], record)
         self.assertEqual(self.get('/api/reviews/pending')[asset_id], record)
         before = store.read_bytes()
@@ -542,7 +756,8 @@ class ImageSaveAPI(HTTPFixture):
         self.assertEqual(row['markups'], [{**entry, 'ref': f'#{idx}', 'absolute_path': str(self.root / entry['path'])}
                                           for idx, entry in enumerate((item, reference), 1)])
         self.assertEqual(payload['markdown'], '\n'.join((
-            '# 에셋 매니저 수정 요청', '', f'## {asset_id}', '- 상태: 수정요청', '',
+            '# 에셋 매니저 수정 요청', '', f'## {asset_id}', '- 상태: 수정요청',
+            '- 판 1', f'- 답변 버전: {row["round_state"]["answered_at"]}', '',
             '### 리뷰 메모', '모서리 정리\n톤 맞추기', '', '### 주요 원본 파일',
             f'- {self.root / source}', '', '### 리뷰 첨부', f'- [#1 · 그림 마크업] {legacy_file}',
             f'- [#2 · 레퍼런스] {self.root / reference["path"]} — 측면 참고', '')))
@@ -748,7 +963,9 @@ assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
                          [{'path': markup, 'kind': 'image_markup', 'created_at': None}])
         self.assertEqual(len(result['reviews'][self.alpha]['history']), 2)
         self.assertEqual(len(result['reviews'][self.beta]['history']), 1)
-        self.assertEqual(json.loads(self.store.read_bytes()), result['reviews'])
+        self.assertEqual(json.loads(self.store.read_bytes()), {
+            asset: {key: value for key, value in review.items() if key != 'round_state'}
+            for asset, review in result['reviews'].items()})
         selected = self.request('/api/reviews/export', 'POST', {'asset_ids': [self.alpha, self.gamma]})[0]
         self.assertEqual(selected[self.alpha], result['reviews'][self.alpha])
         self.assertEqual(selected[self.gamma], dict(status='unreviewed', notes='', tags=[], starred=False))
@@ -1314,6 +1531,54 @@ class PreviewBrowser(HTTPFixture):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
 
+    def test_delivered_round_keeps_answer_form_visible_but_inert(self):
+        from playwright.sync_api import expect
+
+        path = f'{ART}/Props/LockedRound/Review.png'
+        image = png((80, 90, 100))
+        fixture(self.root, path, image)
+        asset_id = 'Props/LockedRound'
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id=asset_id, file=path, summary='모서리 확인', question='어느 쪽이 좋나요?',
+            options=[dict(key='A', label='둥근 모서리'), dict(key='B', label='각진 모서리')])]))
+        upload = '/api/save-markup?' + urlencode(dict(asset_id=asset_id, kind='image_markup'))
+        attachment, _ = self.request(upload, 'POST', image, {'Content-Type': 'image/png'}, expected=201)
+        self.request('/api/review', 'POST', dict(asset_id=asset_id, status='approved', picked=['A'],
+                     reason='사진 #1을 참고하세요.', option_notes={'A': '입구 오른쪽'}, notes='예전 메모',
+                     base_updated_at=attachment['review']['updated_at']))
+        delivery, _ = self.request('/api/ai/send', 'POST', dict(status='inbox_reviewed', dry_run=True))
+        self.request('/api/ai/send', 'POST', dict(mark_sent=True, review_versions=delivery['review_versions']))
+        self.open_preview(path)
+        self.page.locator('#review-tab').click()
+        inspector = self.page.locator('#review-panel')
+        self.page.locator('#pending').click()
+        self.page.locator('#ai-mode-tabs [data-mode=inbox]').click()
+        inbox = self.page.locator('.inbox-card', has_text='LockedRound')
+
+        def verify_locked(host, state):
+            expect(host.locator(f'.round-badge[data-round-state="{state}"]')).to_have_css('filter', 'none')
+            form = host.locator('.round-locked[inert]')
+            expect(form).to_have_css('filter', 'grayscale(1)')
+            expect(form.get_by_text('입구 오른쪽', exact=True)).to_be_visible()
+            expect(form.get_by_text('예전 메모', exact=True)).to_be_visible()
+            expect(form.locator('input[type=checkbox]').first).to_be_checked()
+            reason = form.locator('textarea[data-choice-field=""]')
+            expect(reason).to_have_value('사진 #1을 참고하세요.')
+            self.assertFalse(reason.evaluate('(input) => { input.focus(); return input === document.activeElement; }'))
+            expect(form.locator(f'img[src*="{Path(attachment["attachment"]["path"]).name}"]').first).to_be_visible()
+            expect(host.get_by_role('button', name='리뷰 저장', exact=True)).to_have_count(0)
+
+        verify_locked(inbox, 'sent')
+        self.page.locator('#pending-close').click()
+        verify_locked(inspector, 'sent')
+        expect(self.page.locator('.file-tile .round-badge.round-locked').first).to_be_visible()
+        inspector.get_by_role('button', name='답변 고치기').click()
+        expect(inspector.locator('.round-badge[data-round-state=corrected]')).to_be_visible()
+        expect(inspector.locator('.round-locked[inert]')).to_have_count(0)
+        expect(inspector.locator('textarea[data-choice-field=""]')).to_be_focused()
+        self.assertEqual(self.get('/api/review', id=asset_id)['round_state']['state'], 'sent')
+
     def test_review_choices_and_recommendations_agree_in_both_editors(self):
         from playwright.sync_api import expect
 
@@ -1790,7 +2055,8 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual([folder['path'] for folder in self.fetch(connection, '/api/folder?path=.')['folders']], ['Props'])
             self.assertEqual(self.fetch(connection, '/api/ue-sync')['content_paths_present'], False)
             result = self.fetch(connection, '/api/review', dict(asset_id='Props/Bench', status='approved'))
-            self.assertEqual(read_json(root / '.assethub' / REVIEW_FILE)['Props/Bench'], result)
+            self.assertEqual(read_json(root / '.assethub' / REVIEW_FILE)['Props/Bench'],
+                             {key: value for key, value in result.items() if key != 'round_state'})
         self.assertFalse((root / 'hub_config.json').exists())
 
     def test_config_sets_title_state_and_optional_ue_links(self):
@@ -1936,7 +2202,7 @@ class MCPServer(unittest.TestCase):
                 self.assertEqual(responses['ping']['result'], {})
                 tools = {tool['name']: tool['inputSchema'] for tool in responses[2]['result']['tools']}
                 self.assertEqual(set(tools), {'list_pending_reviews', 'get_asset_review', 'list_assets',
-                                              'get_hub_status', 'update_review_status', 'request_asset_review'})
+                                              'get_hub_status', 'update_review_status', 'request_asset_review', 'acknowledge_review'})
                 self.assertEqual(tools['update_review_status']['required'], ['asset_id_or_path', 'status'])
                 row, = mcp_result(responses[3])['reviews']
                 self.assertEqual((row['asset_id'], row['path'], row['status'], row['note'], row['tags'], row['sent_at']),
@@ -2291,13 +2557,151 @@ class AIIntegration(HTTPFixture):
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='2차 재확인')]))
         self.assertEqual(self.get('/api/review-inbox', scope='waiting')['inbox_waiting_count'], 2)
         self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', notes='좋아요 통과',
-                                                 base_updated_at=saved_alpha['updated_at']))
+                                                 base_updated_at=saved_alpha['updated_at']), expected=409)
+        self.save(self.alpha, 'approved', notes='2차 확인 완료')
         reviewed = self.get('/api/review-inbox', scope='reviewed')
         self.assertEqual([row['asset_id'] for row in reviewed['items']], [self.alpha])
 
         # Dismissing Beta removes it from the inbox.
         dismissed, _ = self.request('/api/review-inbox/dismiss', 'POST', dict(asset_ids=[self.beta]))
         self.assertEqual((dismissed['dismissed'], dismissed['inbox_count'], dismissed['inbox_waiting_count']), (1, 1, 0))
+
+    def test_requeue_starts_a_fresh_round_and_handoff_never_reuses_the_previous_answer(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+        first = [dict(key='A', label='원형'), dict(key='B', label='각형')]
+        second = [dict(key='C', label='큰 모서리'), dict(key='D', label='작은 모서리')]
+        old_file = f'{ALPHA}/Alpha.obj'
+        new_file = f'{ALPHA}/Renders/SecondRound.png'
+        fixture(self.root, new_file, png((3, 5, 7)))
+        self.get('/api/assets', refresh=1)
+        queued, = mcp_exchange(command, [mcp_call(1, 'request_asset_review', asset_id_or_path=self.alpha,
+                         file=old_file, question='첫 질문', options=first, recommended=['A'])])
+        base = mcp_result(queued)['queued'][0]['requested_at']
+        upload = '/api/save-markup?' + urlencode(dict(asset_id=self.alpha, kind='image_markup'))
+        image, _ = self.request(upload, 'POST', png((1, 2, 3)), {'Content-Type': 'image/png'}, expected=201)
+        old = self.save(self.alpha, 'changes', base_requested_at=base, base_updated_at=image['review']['updated_at'],
+                        notes='첫 메모', picked=['B'], other='첫 기타', reason='첫 이유 #1',
+                        option_notes={'B': '첫 선택 메모 #1'})
+        sent = self.deliver(status='actionable', dry_run=True)
+        self.assertIn('첫 질문', sent['prompt'])
+        history_log = self.taste_log.read_text(encoding='utf-8')
+
+        queued, = mcp_exchange(command, [mcp_call(2, 'request_asset_review', asset_id_or_path=self.alpha,
+                         file=new_file, question='둘째 질문', options=second, recommended=['D'])])
+        base = mcp_result(queued)['queued'][0]['requested_at']
+        waiting, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual((waiting['preview_file'], waiting['status'], waiting['attachments']), (new_file, 'unreviewed', []))
+        self.assertEqual(waiting['choice'], dict(question='둘째 질문', options=second, picked=[], other='',
+                                                reason='', recommended=['D']))
+        self.assertFalse(waiting['choice_saved'])
+        self.assertEqual(self.get('/api/review-inbox', scope='reviewed')['items'], [])
+        self.assertEqual(self.deliver(mark_sent=True, review_versions=sent['review_versions'])['sent_count'], 0)
+        self.assertEqual(self.get('/api/reviews/handoff', id=self.alpha)['markdown'], '')
+        mcp_exchange(command, [mcp_call(6, 'update_review_status', asset_id_or_path=self.alpha, status='changes')])
+        self.assertEqual(self.get('/api/review-inbox', scope='waiting')['inbox_waiting_count'], 1)
+        fresh, _ = self.request(upload, 'POST', png((6, 7, 8)), {'Content-Type': 'image/png'}, expected=201)
+        batch, _ = self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.alpha], starred=True))
+        self.assertEqual(batch['inbox_waiting_count'], 1)
+        for scope in ('inbox_reviewed', 'actionable', 'pending', 'all'):
+            self.assertEqual(self.deliver(status=scope, dry_run=True)['prompt'], '')
+        self.assertEqual(self.taste_log.read_text(encoding='utf-8'), history_log)
+
+        self.save(self.alpha, 'hold', base_requested_at=base, base_updated_at=batch['reviews'][self.alpha]['updated_at'],
+                  picked=['C'], reason='둘째 이유 #1')
+        result = self.deliver(status='actionable', dry_run=True)
+        self.assertEqual(result['queued_count'], 1)
+        self.assertIn('둘째 질문', result['prompt'])
+        self.assertIn('둘째 이유 #1', result['prompt'])
+        self.assertIn(Path(fresh['attachment']['path']).name, result['prompt'])
+        self.assertNotIn('첫 질문', result['prompt'])
+        self.assertNotIn('첫 기타', result['prompt'])
+        self.assertNotIn(Path(image['attachment']['path']).name, result['prompt'])
+        self.assertEqual(len(self.taste_log.read_text(encoding='utf-8').splitlines()), 2)
+
+        detail, = mcp_exchange(command, [mcp_call(3, 'get_asset_review', asset_id_or_path=self.alpha)])
+        record = mcp_result(detail)['review']
+        previous, = (entry for entry in record['history'] if entry.get('kind') == 'round')
+        self.assertEqual(previous['status'], 'changes')
+        self.assertEqual(previous['updated_at'], old['updated_at'])
+        self.assertEqual(previous['review_request']['requested_at'], old['review_request']['requested_at'])
+        self.assertEqual(previous['review_request']['file'], old_file)
+        self.assertEqual(previous['notes'], '첫 메모')
+        self.assertEqual(previous['choice'], dict(question='첫 질문', options=first, picked=['B'], other='첫 기타',
+                                                 reason='첫 이유 #1', option_notes={'B': '첫 선택 메모 #1'}, recommended=['A']))
+        attachment, = previous['attachments']
+        self.assertEqual((attachment['ref'], attachment['path']), ('#1', image['attachment']['path']))
+        self.assertTrue((self.root / attachment['path']).is_file())
+
+    def test_round_delivery_corrections_and_acknowledgement_across_surfaces(self):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+
+        def call(name, **params):
+            reply, = mcp_exchange(command, [mcp_call(1, name, asset_id_or_path=self.alpha, **params)])
+            return reply
+
+        def state(expected, number=1):
+            review = self.get('/api/review', id=self.alpha)
+            info = review['round_state']
+            self.assertEqual((info['state'], info['round']), (expected, number))
+            self.assertEqual(self.get('/api/asset', id=self.alpha)['review']['round_state'], info)
+            asset = next(asset for asset in self.get('/api/assets')['assets'] if asset['id'] == self.alpha)
+            self.assertEqual(asset['round_state'], info)
+            row = next(row for row in self.get('/api/review-inbox')['items'] if row['asset_id'] == self.alpha)
+            self.assertEqual(row['round_state'], info)
+            return review
+
+        def copy_and_mark():
+            preview = self.deliver(status='inbox_reviewed', dry_run=True)
+            self.assertEqual(preview['queued_count'], 1)
+            self.assertIn('판 1', preview['prompt'])
+            self.assertIn('acknowledge_review', preview['prompt'])
+            mark = self.deliver(mark_sent=True, review_versions=preview['review_versions'])
+            self.assertEqual(mark['sent_count'], 1)
+            self.assertEqual(self.deliver(mark_sent=True, review_versions=preview['review_versions'])['sent_count'], 0)
+            self.assertEqual(self.deliver(status='all', dry_run=True, unsent_only=False)['prompt'], '')
+            return preview['prompt']
+
+        mcp_result(call('request_asset_review', question='첫 판 비교'))
+        waiting = state('waiting')
+        self.assertTrue(waiting['round_state']['requested_at'])
+        self.assertEqual(self.deliver(status='all', dry_run=True)['queued_count'], 0)
+        self.save(self.alpha, 'changes', reason='처음 저장한 답변')
+        first = state('unsent')['round_state']['answered_at']
+        self.assertTrue(call('acknowledge_review', round=1, answer_version=first, state='received', note='확인 중')['result']['isError'])
+        self.assertIn(first, copy_and_mark())
+        sent = state('sent')
+        self.assertFalse(sent['round_state']['editable'])
+        self.assertEqual(sent['sent_copy']['choice']['reason'], '처음 저장한 답변')
+        tagged = self.save(self.alpha, 'changes', tags=['재질'], base_updated_at=sent['updated_at'])
+        self.assertEqual(state('sent')['round_state']['answered_at'], first)
+        self.assertEqual(len(self.taste_log.read_text(encoding='utf-8').splitlines()), 1)
+        acknowledged = mcp_result(call('acknowledge_review', round=1, answer_version=first, state='received', note='모서리를 고치고 있어요'))
+        self.assertEqual(state('acknowledged')['round_state'], acknowledged['round_state'])
+        self.assertEqual(acknowledged['round_state']['ai_note'], '모서리를 고치고 있어요')
+        self.assertTrue(call('acknowledge_review', round=1, answer_version=first, state='handled', note='첫 줄\n둘째 줄')['result']['isError'])
+        finished = mcp_result(call('acknowledge_review', round=1, answer_version=first, state='handled', note='모서리를 고쳤어요'))
+        self.assertEqual(state('handled')['round_state'], finished['round_state'])
+
+        self.save(self.alpha, 'changes', reason='정정한 답변', base_updated_at=tagged['updated_at'])
+        correction = state('corrected')
+        self.assertEqual(correction['sent_copy'], sent['sent_copy'])
+        second = correction['round_state']['answered_at']
+        self.assertNotEqual(first, second)
+        corrected_prompt = copy_and_mark()
+        self.assertIn('같은 판', corrected_prompt)
+        self.assertIn('정정한 답변', corrected_prompt)
+        self.assertNotIn('처음 저장한 답변', corrected_prompt)
+        self.assertTrue(call('acknowledge_review', round=1, answer_version=first, state='handled', note='오래된 답변')['result']['isError'])
+        self.assertEqual(state('sent')['sent_copy']['choice']['reason'], '정정한 답변')
+        mcp_result(call('request_asset_review', question='새 판 비교'))
+        next_round = state('waiting', 2)
+        old, = (entry for entry in next_round['history'] if entry.get('kind') == 'round')
+        self.assertEqual((old['round_state']['round'], old['round_state']['state']), (1, 'handled'))
+        self.assertEqual(old['previous_deliveries'][0]['handled_note'], '모서리를 고쳤어요')
+        self.assertEqual(mcp_result(call('get_asset_review'))['review']['history'][-1]['round_state'], old['round_state'])
+        self.assertTrue(call('acknowledge_review', round=1, answer_version=second, state='handled', note='오래된 판')['result']['isError'])
 
     def test_mcp_request_asset_review_queues_and_lists_inbox_scopes(self):
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)

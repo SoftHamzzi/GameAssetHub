@@ -17,6 +17,7 @@
       <nav id="breadcrumb" class="breadcrumb" aria-label="현재 폴더"></nav>
       <div class="chrome-spacer"></div>
       <span id="asset-count" class="loaded-count"></span>
+      <button type="button" id="hub-update" class="chrome-pill" aria-haspopup="dialog" hidden>업데이트</button>
       <button id="disk-change" class="chrome-icon" title="디스크 변경 감지 · 새로고침" aria-label="디스크 변경 감지 · 새로고침" hidden>●</button>
       <div class="chrome-actions" role="group" aria-label="작업 공간 도구">
         <button id="refresh" class="chrome-icon" title="새로고침" aria-label="새로고침">↻</button>
@@ -33,6 +34,9 @@
         <h3>화면</h3>
         <label>테마 <select id="theme-select" aria-label="테마"></select></label>
         <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
+        <h3>버전 <span id="hub-version"></span></h3>
+        <label><input id="hub-update-auto" type="checkbox" disabled> 자동 업데이트</label>
+        <p id="hub-update-state" class="section-info" hidden></p>
         <h3>도구</h3>
         <div class="settings-tools" role="group" aria-label="보관함 도구">
           <button id="quick-open" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기</button>
@@ -141,6 +145,17 @@
     <div class="audio-metadata"><small id="audio-info"></small> <small id="wave-note" role="status"></small></div>
     <audio id="audio" preload="metadata"></audio>
   </section>
+  <dialog id="hub-update-notes" class="hub-update-dialog" aria-labelledby="hub-update-title">
+    <header class="compare-head"><h2 id="hub-update-title">업데이트</h2><button id="hub-update-close" class="quiet square" aria-label="변경 내용 닫기">×</button></header>
+    <p class="section-info">변경 내용</p>
+    <pre id="hub-update-changes"></pre>
+    <p id="hub-update-feedback" class="section-info" role="status"></p>
+    <div class="actions"><button type="button" id="hub-update-install" class="primary">지금 업데이트</button></div>
+  </dialog>
+  <dialog id="hub-update-progress" class="hub-update-dialog" aria-labelledby="hub-update-progress-title">
+    <h2 id="hub-update-progress-title">업데이트 중</h2>
+    <p role="status">허브가 다시 열리면 이 탭도 새로고침합니다.</p>
+  </dialog>
   <dialog id="image-studio" class="studio" aria-labelledby="studio-title">
     <header class="compare-head studio-head">
       <div class="studio-identity"><span class="eyebrow">이미지 스튜디오</span><h2 id="studio-title"></h2><small id="studio-resolution"></small></div>

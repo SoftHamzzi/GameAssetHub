@@ -30,7 +30,7 @@ https://github.com/SoftHamzzi/GameAssetHub.git 저장소를 클론해서 현재 
 
 ### 방법 2: 터미널에서 직접 실행하기
 
-소스를 내려받고 해당 폴더에서 터미널을 엽니다. Python 3.11 이상에서 다음 명령을 실행하세요.
+[릴리스](https://github.com/SoftHamzzi/GameAssetHub/releases/latest)에서 `GameAssetHub.zip`을 받아 풀거나 저장소를 클론한 뒤 해당 폴더에서 터미널을 엽니다. Python 3.11 이상에서 다음 명령을 실행하세요.
 
 ```sh
 python server.py --dir "/path/to/my-assets"
@@ -43,6 +43,23 @@ Windows에서는 `D:\Art\MyAssets` 같은 경로를 지정하거나 `launch_hub.
 ```sh
 git clone https://github.com/SoftHamzzi/GameAssetHub.git
 ```
+
+## 업데이트
+
+새 버전이 공개되면 화면 위쪽의 **업데이트**에서 변경 내용을 볼 수 있습니다. **지금 업데이트**를 누르거나 **설정 → 자동 업데이트**에서 자동 설치 여부를 바꾸세요. 공식 릴리스 ZIP과 업데이트 가능한 Git 클론은 기본값이 켜짐입니다. 확인해 둔 업데이트는 시작할 때 먼저 설치할 수 있습니다. 아직 없으면 백그라운드에서 확인 결과를 저장하고 열린 탭의 편집이 저장될 때까지 기다립니다. 같은 프로그램 폴더를 쓰는 다른 허브가 실행 중이면 설치 전에 닫아 주세요. 설치 뒤 허브는 같은 주소로 다시 열립니다. 이미 실행 중인 MCP는 새 코드를 사용하려면 다시 연결하세요.
+
+토큰 없이 공개 GitHub 릴리스만 확인합니다. 공식 ZIP으로 설치했다면 SHA-256을 확인한 뒤 프로그램 파일만 바꾸고, 새 버전이 시작되지 않으면 이전 파일로 되돌립니다. Git으로 클론했다면 변경 사항이 없어야 하고, 현재 브랜치의 커밋이 공개 릴리스 태그로 바로 이동할 수 있어야 합니다. 브랜치에 연결된 공식 원격 저장소(없으면 `origin`)에서 태그를 받고 fast-forward만 합니다. 로컬 변경, 브랜치 미선택, 갈라진 기록, 다른 원격 저장소, Git 미설치, 다른 저장소에 포함된 사본은 업데이트를 막고 설정에 해결 방법을 안내합니다. 애셋, 허브 설정, 프로젝트 상태는 바꾸지 않습니다.
+
+### 릴리스 발행
+
+[`VERSION`](VERSION)을 바꾸고 [`CHANGELOG.md`](CHANGELOG.md)에 그 버전의 `## [x.y.z]` 항목을 추가하세요. 릴리스 변경과 함께 커밋한 다음 같은 버전의 `v` 태그를 만들어 올립니다. 예:
+
+```sh
+git tag -a v1.0.0 -m "GameAssetHub 1.0.0"
+git push origin v1.0.0
+```
+
+태그 워크플로가 Windows와 Linux에서 테스트를 실행한 뒤 `GameAssetHub.zip`, `.sha256` 파일과 변경 내용을 GitHub 릴리스에 올립니다. GitHub가 자동으로 만든 소스 코드 압축 파일은 업데이트용이 아닙니다.
 
 ## 여러 보관함 설정하기
 
@@ -116,11 +133,17 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 출력 대상은 `omp`, `claude`, `codex`, `cursor`, `generic`(기본)입니다. Codex의 `config.toml`을 직접 편집할 때는 MCP 연결 설정의 TOML을 복사하세요. MCP 서버는 Python 3.11 이상만 필요합니다. MCP `2024-11-05` 및 `2025-03-26`의 줄 구분 JSON과 `Content-Length` 프레이밍을 지원합니다. 설정은 `--config`, `GAMEASSETHUB_CONFIG`, `--root` 안이나 스크립트 옆의 `hub_config.json` 순서로 찾습니다. 웹 서버에서 `--repo-root`를 사용했다면 `--root`를 함께 지정하세요. MCP 연결 설정에서 복사한 내용에는 현재 프로젝트와 상태 경로가 반영됩니다.
 
-`game-asset-hub`의 도구는 `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `list_assets`, `get_hub_status`입니다. 웹과 같은 카탈로그와 리뷰 파일을 사용하므로, 로컬 애셋 정보를 읽고 리뷰를 변경해도 되는 클라이언트에만 연결하세요.
+`game-asset-hub`의 도구는 `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `acknowledge_review`, `list_assets`, `get_hub_status`입니다. 웹과 같은 카탈로그와 리뷰 파일을 사용하므로, 로컬 애셋 정보를 읽고 리뷰를 변경해도 되는 클라이언트에만 연결하세요.
 
 `request_asset_review`는 `question`(질문), `options`(서로 다른 짧은 키 `A`, `B`, `C` 등을 담은 `{key, label}` 2~8개, `other`는 기타용), `recommended`(추천하는 키 배열, 키 하나도 허용, `null`은 추천 없음)를 선택적으로 받습니다. 애셋 하나를 요청할 때나 `items` 안의 각 항목에 넣을 수 있습니다.
 
+인스펙터, 검토 대기함, 애셋 목록에서 같은 판 번호와 상태를 확인할 수 있습니다. 보낸 답변은 읽기 전용으로 남습니다. **답변 고치기**를 눌러 수정한 뒤 저장하면 **고침, 다시 보내야 함**으로 표시됩니다. 새 요청이 오면 이전 판은 처리 완료로 기록되고 검토 이력에 남습니다.
+
+AI는 전달문에 적힌 `asset_id_or_path`(애셋 ID), `round`(판 번호), `answer_version`(답변 버전)을 그대로 넣어 `acknowledge_review`를 호출합니다. 받으면 `state: "received"`와 진행 상황을, 처리를 마치면 `state: "handled"`와 결과를 한국어 한 줄 `note`로 남깁니다. 고친 답변을 다시 받은 경우 새 답변 버전을 사용하세요.
+
 선택지나 답변이 있으면 `list_pending_reviews`의 각 항목 `choice`와 `get_asset_review`의 `review.choice`에서 `question`, `options`, `picked`, `other`, `reason`, `recommended`(항상 배열)를 읽을 수 있습니다. `option_notes`에는 A, B 같은 선택지의 메모만 담깁니다. 예전에 별도로 저장한 기타 메모는 읽을 때 `other` 내용 뒤에 붙습니다. 기타를 체크하고 내용은 비워 두면 `other_checked`가 `true`입니다. 기존 리뷰 메모는 별개이며 MCP의 `note`로 계속 수정할 수 있습니다. AI 전달에는 추천, 실제 선택, 각 메모, 이유와 사진 번호가 포함됩니다.
+
+같은 애셋에 새 요청이 오면 새 검토로 시작하며, 그 요청의 답변을 저장하기 전에는 검토 대기에 남습니다. AI 전달에 옛 상태, 답변이나 사진을 섞지 않습니다. 이전 검토는 미리보기의 **이전 검토**나 MCP `get_asset_review`의 `review.history` (`kind: "round"`)에서 다시 읽을 수 있습니다.
 
 선택이나 글 답변이 있는 리뷰를 승인, 수정요청, 보류로 변경해 저장하면 상태 폴더의 `taste_log.jsonl`에 UTF-8 JSON 한 줄이 추가됩니다. 항목별 메모에서 가리킨 사진은 `option_images`에 프로젝트 상대 경로로 쌓이고, 이유나 기타 내용에서 가리킨 사진은 `images`에서 대표 파일 경로 뒤에 들어갑니다. 변경 없이 다시 저장하면 추가하지 않습니다. `get_hub_status`의 `config.taste_log`에서 경로를 확인할 수 있습니다.
 

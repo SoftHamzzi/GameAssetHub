@@ -10,6 +10,8 @@ import sys
 from ai_bridge import BLOCK_ID
 from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, catalog_signature, read_json, relative_parts
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
+from hub_update import version
+from review_rounds import public_review
 from server import Hub, OPTION_KEY, REQUEST_CHOICE_FIELDS, STATUSES, choice_for, review_counts, review_fields
 
 VERSIONS = ('2025-03-26', '2024-11-05')
@@ -53,13 +55,20 @@ TOOLS = [
         'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; inbox/inbox_reviewed inspect AI review requests; all includes every saved status.'),
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
-    tool('get_asset_review', 'Read full catalog metadata, the saved review and its structured choice, and local attachments.',
+    tool('get_asset_review', 'Read asset metadata, current review round and delivery state, sent copy, history, and local attachments.',
          {'asset_id_or_path': ASSET_REF}, ('asset_id_or_path',)),
     tool('update_review_status', 'Set a review status and optionally replace or append its note.', {
         'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
         'note': {'type': ['string', 'null'], 'maxLength': 12000, 'default': None}, 'append_note': boolean(False),
     }, ('asset_id_or_path', 'status')),
-    tool('request_asset_review', 'Queue one or more assets in the top-right AI review inbox for user inspection.', {
+    tool('acknowledge_review', 'Confirm the exact delivered answer using the round and answer version in the delivery prompt. Give a one-line Korean progress note when received, or a result when handled.', {
+        'asset_id_or_path': ASSET_REF,
+        'round': dict(type='integer', minimum=1, description='판 number in the delivery prompt.'),
+        'answer_version': string(minLength=1, maxLength=64, description='Exact 답변 버전 in the prompt or round_state.answered_at.'),
+        'state': string(enum=['received', 'handled']),
+        'note': string(minLength=1, maxLength=500, description='One line in Korean: what you are doing, or what you did.'),
+    }, ('asset_id_or_path', 'round', 'answer_version', 'state', 'note')),
+    tool('request_asset_review', 'Queue a fresh round in the AI review inbox; this automatically closes any previous round for that asset.', {
         'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
                              'description': 'Single asset ID or path to queue.'},
         **REQUEST_FIELDS,
@@ -152,6 +161,11 @@ class Tools:
         record = self.hub.update_review_status(asset_id, status, note, append_note)
         return dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
 
+    def acknowledge_review(self, asset_id_or_path, round, answer_version, state, note):
+        asset_id = self.asset_id(self.catalog(), asset_id_or_path)
+        record = self.hub.acknowledge_review(asset_id, round, answer_version, state, note)
+        return dict(asset_id=asset_id, round_state=record['round_state'])
+
     def request_asset_review(self, asset_id_or_path=None, summary='', file=None, items=None, **choice):
         if items is None and asset_id_or_path is not None:
             items = [dict(asset_id_or_path=asset_id_or_path, summary=summary, file=file, **choice)]
@@ -178,12 +192,20 @@ class Tools:
         result = self.hub.request_reviews(normalized, requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
         return {**result, 'inbox_hash': '#inbox'}
 
-    @staticmethod
-    def review(record):
-        result = {**record, **review_fields(record), 'note': record.get('notes', ''),
+    def review(self, record):
+        result = {**public_review(record), **review_fields(record), 'note': record.get('notes', ''),
                   'sent_at': record.get('sent_at'), 'updated_at': record.get('updated_at')}
         if (choice := choice_for(record)) is not None:
             result['choice'] = choice
+        if history := result.get('history'):
+            def past(entry):
+                if entry.get('kind') != 'round':
+                    return entry
+                round_data = {**entry, 'attachments': self.hub.review_attachments(entry)}
+                if (old_choice := choice_for(entry)) is not None:
+                    round_data['choice'] = old_choice
+                return round_data
+            result['history'] = [past(entry) for entry in history]
         return result
 
     def list_assets(self, folder='', kind='', query='', sort='mtime-desc', limit=50):
@@ -246,7 +268,7 @@ class MCP:
         if method == 'initialize':
             requested = params.get('protocolVersion')
             return dict(protocolVersion=requested if requested in VERSIONS else VERSIONS[0],
-                        capabilities={'tools': {}}, serverInfo=dict(name=TOOL_NAME, version='1.0.0'))
+                        capabilities={'tools': {}}, serverInfo=dict(name=TOOL_NAME, version=version()))
         if method == 'ping':
             return {}
         if method == 'tools/list':

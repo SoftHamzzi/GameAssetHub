@@ -32,7 +32,7 @@ Clone https://github.com/SoftHamzzi/GameAssetHub.git, create hub_config.json for
 
 ### Option 2: Run it from the terminal
 
-Download or clone the source, then open a terminal in its folder. With Python 3.11+:
+Download `GameAssetHub.zip` from [Releases](https://github.com/SoftHamzzi/GameAssetHub/releases/latest) and extract it, or clone the repository. Open a terminal in that folder. With Python 3.11+:
 
 ```sh
 python server.py --dir "/path/to/my-assets"
@@ -45,6 +45,23 @@ The browser opens at `http://127.0.0.1:8765` by default. If occupied, the server
 ```sh
 git clone https://github.com/SoftHamzzi/GameAssetHub.git
 ```
+
+## Updates
+
+When a newer published release is available, **업데이트** in the top bar opens its release notes. Choose **지금 업데이트** to install it, or use **설정 → 자동 업데이트** to change whether the hub installs automatically. Automatic updates are on by default for official ZIP installs and eligible Git clones. A cached update can install at startup; otherwise the hub checks in the background, caches results, and waits for open tabs to finish saving. If another hub process uses the same program folder, close it before installing. The hub restarts at the same URL. Reconnect an already running MCP client to use the new code.
+
+The hub checks public GitHub release metadata without a token. An official ZIP install verifies the release's SHA-256 file before replacing program files and restores the previous files if the new server cannot start. An official Git clone must be clean and on a branch whose current commit is an ancestor of the published release tag. The hub fetches tags from the branch's configured remote (or `origin`) and fast-forwards only. Local changes, detached/diverged branches, nonofficial remotes, missing Git and copies bundled inside another repository disable updates; Settings shows what to do. Assets, hub configuration, and project state are not part of the update.
+
+### Publishing a release
+
+Change [`VERSION`](VERSION) and add a matching `## [x.y.z]` section to [`CHANGELOG.md`](CHANGELOG.md). Commit them with the release changes, then create and push the matching `v` tag, for example:
+
+```sh
+git tag -a v1.0.0 -m "GameAssetHub 1.0.0"
+git push origin v1.0.0
+```
+
+The tag workflow runs tests on Windows and Linux and then publishes `GameAssetHub.zip`, its `.sha256` file, and the changelog section as the GitHub release notes. GitHub's generated source archives are not update packages.
 
 ## Multiple libraries
 
@@ -118,11 +135,17 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, use the dialog's native TOML snippet if editing `config.toml` directly. The MCP process uses Python 3.11+ with no packages to install. It accepts standard newline-delimited JSON and `Content-Length`-framed stdio on MCP `2024-11-05` or `2025-03-26`. Config lookup is `--config`, then `GAMEASSETHUB_CONFIG`, then `hub_config.json` under `--root` or beside the script. Pass `--root` if the web server uses `--repo-root`; the generated snippets preserve the web server's active project and state settings.
 
-The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
+The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `acknowledge_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
 
 `request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Supply them on the single-asset call or separately in each `items` entry.
 
+The inspector, inbox, and asset badge show the same round number and state: waiting, saved but unsent, sent, received, handled, or corrected and ready to resend. Sending preserves a read-only copy. Use **답변 고치기** to reopen the editor; edits do not change what was already sent. A new request closes the previous round and keeps it in history.
+
+The delivery prompt identifies each asset, its `round`, and its `answer_version`. Call `acknowledge_review` with those values (`asset_id_or_path`, `round`, `answer_version`), `state: "received"` and a one-line Korean progress `note`. When you finish, call it again with `state: "handled"` and a one-line result. Use the new answer version after a correction is sent; a stale acknowledgement cannot change the current round.
+
 When a request or review has choice data, `list_pending_reviews` returns `choice` on its row, and `get_asset_review` returns it under `review.choice`: `question`, `options`, `picked`, `other`, `reason`, and `recommended` (always an array). `option_notes` maps lettered options to text. An older separate Other note is appended to `other` when the review is read. `other_checked` is true if Other was selected without text. The previous memo stays separate and can still be updated through MCP's `note` argument. AI delivery includes the picks, recommendations, notes, reason, and picture refs.
+
+A new request for the same asset starts a new round and stays in the inbox until that round is saved. It does not reuse the old status, answer, or images when delivering to the AI. Past rounds remain available in the inspector's **이전 검토** and in `get_asset_review` under `review.history` (`kind: "round"`).
 
 Saving a changed approval, change request, or hold with a pick or text answer appends a UTF-8 JSON line to `taste_log.jsonl` in the hub state directory. The optional `option_images` maps option-note keys to project-relative attachment paths; images referenced in the reason or Other text follow the focused file in `images`. An unchanged save does not append. `get_hub_status` reports `config.taste_log`.
 

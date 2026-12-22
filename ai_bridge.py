@@ -253,6 +253,10 @@ def build_prompt(reviews, *, remaining_inbox=0):
         path = clean(review['path']).replace('\n', ' ')
         note = clean(review['note']).strip().replace('\n', '\n   ') or '(없음)'
         lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
+        if info := review.get('round_state'):
+            revision = ' (고친 답변, 같은 판)' if info['state'] == 'corrected' else ''
+            lines.append(f'   판 {info["round"]}{revision} · 애셋 ID: {clean(review["asset_id"])}')
+            lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}')
         if choice := review.get('choice'):
             lines.extend(f'   {line}' for line in choice_lines(choice))
         for idx, item in enumerate(review['attachments'], 1):
@@ -263,7 +267,8 @@ def build_prompt(reviews, *, remaining_inbox=0):
         lines.append(f'   메모: {note}')
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 애셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
-    lines.extend(('', '`game-asset-hub` MCP 도구로 리뷰를 읽고 상태를 업데이트할 수도 있습니다.'))
+    lines.extend(('', '`game-asset-hub` MCP의 `acknowledge_review`로 애셋 ID, 판 번호, 답변 버전을 넘겨 주세요.',
+                  '받으면 `received`로 진행 상황을, 마치면 `handled`로 결과를 한국어 한 줄로 남겨 주세요.'))
     return '\n'.join(lines)
 
 

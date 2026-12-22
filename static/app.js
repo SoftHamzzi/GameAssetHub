@@ -7,6 +7,8 @@ import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
+import {lockRound, roundBadge, roundPresentation, sentRound} from './review-round.js';
+import {makeUpdates} from './updates.js';
 
 const $ = id => document.getElementById(id);
 const stageNames = {concept: '콘셉트', tripo: 'Tripo', blender: 'Blender', render: '렌더', audio: '오디오', ue: 'UE연동'};
@@ -19,6 +21,7 @@ const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', 
 const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
 const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
 const drafts = new Map(), modelDetails = new Map();
+const roundEdits = new Map();
 let assets = [], assetById = new Map(), collection;
 let selectedId = null, detail = null, selectedFile = null, detailSeq = 0, detailRead;
 let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
@@ -438,6 +441,7 @@ const batchTools = makeBatchTools({
 let unsentReviews = 0;
 const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
   beforeSend: () => reviewWrite,
+  onDelivered: refreshReviewStates,
   countsChanged(count) {
     unsentReviews = count;
     const stamp = $('review-save-status');
@@ -452,7 +456,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     else notify('각도를 잡고 연필 버튼으로 스케치한 뒤 저장하면 검토 카드로 돌아갑니다.');
   },
   async onReviewSaved(id, saved) {
-    drafts.delete(id);
+    drafts.delete(id); roundEdits.delete(id);
     applyReview(id, saved);
     if (detail?.id === id) { detail.review = saved; inspector.updateReview(detail); }
     await browser.refresh({choose: false});
@@ -464,6 +468,18 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
   dropZone,
 });
 function savedReviewMessage() { return `저장됨 · AI 전달 대기 ${unsentReviews}건`; }
+async function refreshReviewStates() {
+  const id = detail?.id, seq = detailSeq;
+  if (id && !drafts.has(id) && !reviewWrite) {
+    const review = await api(`/api/review?${new URLSearchParams({id})}`);
+    if (seq === detailSeq && detail?.id === id && !drafts.has(id)) {
+      detail.review = review;
+      applyReview(id, review);
+      inspector.updateReview(detail);
+    }
+  }
+  await browser.refresh({choose: false});
+}
 
 function protectsInspector() {
   return activeModal() || drafts.has(selectedId) || reviewWrite;
@@ -510,6 +526,7 @@ async function readCatalog(reopen = false) {
     if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
   }
 }
+let reviewDiskRevision;
 async function pollDisk() {
   if (document.hidden || polling || catalogReading || !signature) return;
   const ticket = catalogSeq, reviewRevision = aiDelivery.revision();
@@ -518,6 +535,11 @@ async function pollDisk() {
     const result = await api('/api/catalog/signature');
     if (ticket !== catalogSeq || document.hidden) return;
     aiDelivery.setCounts(result, reviewRevision);
+    if (result.review_revision !== reviewDiskRevision && !reviewWrite) {
+      await refreshReviewStates();
+      await aiDelivery.refreshInbox();
+      reviewDiskRevision = result.review_revision;
+    }
     const changed = result.signature !== signature;
     if (changed && $('disk-change').hidden) $('announcement').textContent = $('disk-change').textContent;
     $('disk-change').hidden = !changed;
@@ -532,7 +554,9 @@ function updateSearch(asset) {
 function applyReview(id, review) {
   const asset = assetById.get(id);
   if (!asset) return;
-  Object.assign(asset, {status: review.status, tags: review.tags, starred: review.starred}); updateSearch(asset);
+  if (!review.status) return;
+  Object.assign(asset, {status: review.status, tags: review.tags, starred: review.starred,
+    round_state: review.round_state}); updateSearch(asset);
 }
 function reviewBusy() {
   if (!reviewWrite && !catalogReading) return false;
@@ -609,18 +633,78 @@ function reviewExtra(title, ...content) {
   return extra;
 }
 
+function pastReviewRounds(history) {
+  const rounds = (history ?? []).filter(entry => entry.kind === 'round');
+  if (!rounds.length) return null;
+  const past = reviewExtra(`이전 검토 · ${rounds.length}건`);
+  past.classList.add('review-round-history');
+  for (const entry of rounds.reverse()) {
+    const request = entry.review_request, choice = entry.choice;
+    const stamp = entry.updated_at || request?.requested_at || entry.archived_at;
+    const day = new Date(stamp).toLocaleString('ko-KR');
+    const round = reviewExtra(entry.round_state ? `판 ${entry.round_state.round} · ${entry.round_state.label}` : `${statuses[entry.status]} · ${day}`);
+    if (entry.round_state) round.append(roundBadge(el, entry.round_state));
+    const delivered = sentRound({el, fileURL}, entry.sent_copy);
+    if (delivered) round.append(delivered);
+    if (request?.summary) round.append(el('p', '', `AI 요청: ${request.summary}`));
+    if (request?.question) round.append(el('p', '', request.question));
+    if (request?.file) round.append(el('p', 'section-info', `검토 파일: ${request.file}`));
+    const notes = choice?.option_notes ?? {};
+    for (const {key, label} of request?.options ?? []) {
+      const note = Object.hasOwn(notes, key) ? notes[key] : '';
+      const selected = choice?.picked?.includes(key), recommended = request.recommended?.includes(key);
+      round.append(el('p', '', `${key} ${label} (${selected ? '선택' : '미선택'}${recommended ? ', 추천' : ''})${note ? `: ${note}` : ''}`));
+    }
+    if (choice?.other || choice?.other_checked) round.append(el('p', '', `기타${choice.other ? `: ${choice.other}` : ' (선택)'}`));
+    if (choice?.reason) round.append(el('p', '', `이유: ${choice.reason}`));
+    if (entry.notes) round.append(previousReviewNote(el, entry.notes));
+    if (entry.markups?.length) {
+      const files = el('div', 'attachment-chips');
+      for (const [index, item] of entry.markups.entries()) {
+        const ref = `#${index + 1}`;
+        const link = el('a', 'attachment-thumb'), image = el('img');
+        link.href = fileURL(item.path); link.target = '_blank'; link.rel = 'noopener';
+        link.title = `${ref} ${item.note || '첨부 이미지 열기'}`;
+        image.src = link.href; image.alt = link.title; image.loading = 'lazy';
+        link.append(image); files.append(link);
+      }
+      round.append(files);
+    }
+    past.append(round);
+  }
+  return past;
+}
+
 function reviewSection(data) {
-  const req = data.review.review_request;
-  const request = req && (req.active || req.reviewed_at ||
-    (req.requested_at && req.requested_at === data.review.choice_requested_at)) ? req : {};
-  const draft = drafts.get(data.id) ?? {status: data.review.status ?? 'unreviewed', notes: data.review.notes ?? '',
+  const info = data.review.round_state;
+  const past = pastReviewRounds(data.review.history);
+  const box = el('section', 'review-editor');
+  box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
+  const {locked, banner} = roundPresentation(info, info && roundEdits.get(data.id) === info.sent_at);
+  if (banner) box.append(roundBadge(el, banner));
+  const form = el('div', 'round-form');
+  if (locked) {
+    box.append(lockRound(el, form, button('답변 고치기', () => {
+      roundEdits.set(data.id, info.sent_at);
+      inspector.updateReview(data);
+      choiceInput($('review-panel'))?.focus();
+    }, 'quiet round-edit')));
+  } else {
+    const delivered = sentRound({el, fileURL}, data.review.sent_copy);
+    if (delivered) box.append(delivered);
+    box.append(form);
+  }
+  const shown = locked ? data.review.sent_copy ?? data.review : data.review;
+  const req = shown.review_request;
+  const answered = Boolean(info?.answered_at);
+  const request = req && (info || req.requested_at && req.requested_at === shown.choice_requested_at) ? req : {};
+  const draft = (!locked && drafts.get(data.id)) || {status: shown.status ?? 'unreviewed', notes: shown.notes ?? '',
     tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
-    request, ...choiceDraft(data.review.choice, request.recommended, data.review.choice || request.reviewed_at)};
+    request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
   function remember() {
     drafts.set(data.id, draft); stamp.dataset.saved = 'false'; stamp.textContent = '저장되지 않은 변경';
   }
-  const box = el('section', 'review-editor'), list = el('div', 'review-buttons');
-  box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
+  const list = el('div', 'review-buttons');
   list.role = 'group'; list.setAttribute('aria-label', '리뷰 상태');
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
   const stamp = el('p', 'section-info');
@@ -689,6 +773,8 @@ function reviewSection(data) {
           inbox_count: Number(headers.get('X-Asset-Hub-Inbox-Count')),
           inbox_waiting_count: Number(headers.get('X-Asset-Hub-Inbox-Waiting-Count')),
           inbox_reviewed_count: Number(headers.get('X-Asset-Hub-Inbox-Reviewed-Count')),
+          inbox_sendable_count: Number(headers.get('X-Asset-Hub-Inbox-Sendable-Count')),
+          inbox_delivered_count: Number(headers.get('X-Asset-Hub-Inbox-Delivered-Count')),
           badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
         }));
         const currentChoice = choiceFields(draft);
@@ -698,7 +784,7 @@ function reviewSection(data) {
           currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked;
         draft.base_updated_at = saved.updated_at; data.review = saved;
         if (!changedInFlight) {
-          drafts.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
+          drafts.delete(data.id); roundEdits.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
         }
         applyReview(data.id, saved);
         if (!changedInFlight && data === detail) inspector.updateReview(data);
@@ -708,7 +794,8 @@ function reviewSection(data) {
     });
   }}, 'primary');
   save.id = 'save-review';
-  const markups = el('div', 'review-markups'); markups.id = 'review-markups'; attachments.render(markups, data, strip);
+  const markups = el('div', 'review-markups'); markups.id = 'review-markups';
+  attachments.render(markups, locked ? {...data, review: shown} : data, strip);
   const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', '이 에셋 수정 지시 복사');
   function startSketch(key, caret) {
     inboxSketch = null;
@@ -729,11 +816,13 @@ function reviewSection(data) {
         draft.status = 'changes'; renderStatus();
       }
       remember();
-    }}, draft.request, draft);
-  box.append(list);
-  if (draft.request.summary) box.append(el('p', 'inbox-request-note', `AI 요청: ${draft.request.summary}`));
-  if (draft.notes) box.append(previousReviewNote(el, draft.notes));
-  box.append(strip, answer, markups, save, stamp, reviewExtra('태그와 리뷰 도구', tags, tagLine, attach, handoff));
+    }}, draft.request, draft, {locked});
+  form.append(list);
+  if (draft.request.summary) form.append(el('p', 'inbox-request-note', `AI 요청: ${draft.request.summary}`));
+  if (draft.notes) form.append(previousReviewNote(el, draft.notes));
+  form.append(strip, answer, markups);
+  if (!locked) form.append(save, stamp, reviewExtra('태그와 리뷰 도구', tags, tagLine, attach, handoff));
+  if (past) box.append(past);
   return box;
 }
 function linksSection(data) {
@@ -866,6 +955,7 @@ async function copyAssetHandoff(id) {
   try {
     if (reviewWrite) await reviewWrite;
     const result = await api('/api/reviews/handoff?' + new URLSearchParams({id}));
+    if (!result.markdown) { notify('보낼 새 답변이 없습니다. 이미 보냈다면 먼저 답변을 고쳐 주세요.'); return; }
     if (!await copy(result.markdown, '이 애셋의 저장된 수정 지시를 복사했습니다.') && !activeModal()) {
       aiDelivery.showPreview({markdown: result.markdown, machine: JSON.stringify(result.reviews, null, 2)});
     }
@@ -990,4 +1080,8 @@ for (const [icon, selectors] of Object.entries({
 document.querySelector('.search>span').replaceChildren(hubIcon('search'));
 $('find-duplicates').classList.add('icon-label');
 $('find-duplicates').prepend(hubIcon('search'));
+makeUpdates({api, jsonPost, notify, dirty: () => Boolean(
+  drafts.size || reviewWrite || batchWriting.size || uploadActive || aiDelivery.busy() ||
+  $('image-studio').open || $('batch-tag').value.trim()
+)});
 renderFilters(); readCatalog();

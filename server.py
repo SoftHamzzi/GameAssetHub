@@ -21,7 +21,6 @@ import subprocess
 import tempfile
 from threading import Lock, RLock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-import webbrowser
 import zlib
 
 from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt, choice_lines
@@ -31,6 +30,8 @@ from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, INGEST, MODELS, VIDEO_
                      relative_parts, visible_ref)
 from hub_config import cli_overrides, mcp_snippets
 from image_headers import PNG_COLORS, image_header
+from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, answer_time, answered_after_request, attachment_snapshots,
+                           last_sent, public_review, round_state, sent_snapshot)
 from thumbnails import (MAX_THUMB, ThumbnailCache, ThumbnailLocationError, extract_blend_preview,
                         glb_key, thumb_key)
 
@@ -39,7 +40,6 @@ STATUSES = STATUS_LABELS.keys()
 PENDING_STATUSES = frozenset(('changes', 'hold'))
 REVIEW_FILE = '.asset_hub_reviews.json'
 TASTE_LOG = 'taste_log.jsonl'
-ANSWERED_STATUSES = ('approved', 'changes', 'hold')
 CHOICE_FIELDS = ('picked', 'other', 'reason', 'option_notes', 'other_checked')
 IMAGE_REF = re.compile(r'(?<![\w#])#([0-9]+)\b')
 REQUEST_CHOICE_FIELDS = ('question', 'options', 'recommended')
@@ -52,6 +52,7 @@ STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
           '/media-text.js': 'media-text.js', '/actions-menu.js': 'actions-menu.js', '/catalog-query.js': 'catalog-query.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
+          '/review-round.js': 'review-round.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
           '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
@@ -381,7 +382,7 @@ def recommended_keys(value):
 
 def answer_request(record):
     req = record.get('review_request')
-    if isinstance(req, dict) and (req.get('active') or req.get('reviewed_at') or
+    if isinstance(req, dict) and (req.get('active') or answered_after_request(req) or
                                   req.get('requested_at') and req['requested_at'] == record.get('choice_requested_at')):
         return req
     return {}
@@ -440,42 +441,74 @@ def review_request_state(record):
     req = record.get('review_request')
     if not isinstance(req, dict) or req.get('active') is not True:
         return None
-    if req.get('reviewed_at') and record.get('status') in ANSWERED_STATUSES:
+    if answer_time(record):
         return 'reviewed'
     return 'waiting'
 
 
-def review_event(previous, fields, *, answer_request_on_save=True):
+def start_review_round(previous, req):
+    fields = review_fields(previous)
+    history = previous.get('history', [])
+    number = previous.get('round', 1)
+    if previous.get('review_request') or fields['status'] in ANSWERED_STATUSES or fields['notes'] or previous.get('choice') or previous.get('markups'):
+        closed = {key: value for key, value in previous.items() if key != 'history'}
+        closed.update(kind='round', round=number, archived_at=req['requested_at'],
+                      handled_at=previous.get('handled_at') or req['requested_at'])
+        history = [*history, closed]
+        number += 1
+    return dict(status='unreviewed', notes='', tags=fields['tags'], starred=fields['starred'],
+                round=number, answered_at=None, sent_at=None, history=history, review_request=req)
+
+
+def review_event(previous, fields, *, answer_request_on_save=True, editing_answer=True):
     event = {**fields, 'updated_at': iso_time()}
-    record = {**previous, **event, 'sent_at': None, 'history': [*previous.get('history', [])[-9:], event]}
+    history = previous.get('history', [])
+    recent = [entry for index, entry in enumerate(history) if entry.get('kind') == 'round' or index >= len(history) - 9]
+    record = {**previous, **event, 'history': [*recent, event]}
+    if not editing_answer:
+        record['answered_at'] = answer_time(previous)
+        return record
+    if previous.get('sent_at') and not previous.get('sent_copy'):
+        record['sent_copy'] = sent_snapshot(previous, previous['sent_at'])
+    record['sent_at'] = None
     req = previous.get('review_request')
-    if answer_request_on_save and isinstance(req, dict) and req.get('active') is True:
-        next_req = dict(req)
-        next_req['reviewed_at'] = event['updated_at'] if fields['status'] in ANSWERED_STATUSES else None
-        record['review_request'] = next_req
+    if fields['status'] not in ANSWERED_STATUSES:
+        record['answered_at'] = None
+    elif not req or answer_request_on_save or answer_time(previous):
+        record['answered_at'] = event['updated_at']
+    else:
+        record['answered_at'] = None
+    if req and answer_request_on_save:
+        record['review_request'] = {**req, 'reviewed_at': record['answered_at']}
     return record
 
 
 def review_counts(reviews):
-    pending = unsent = inbox = inbox_waiting = inbox_reviewed = badge = 0
+    pending = unsent = inbox = inbox_waiting = inbox_reviewed = inbox_sendable = inbox_delivered = badge = 0
     for review in reviews.values():
-        is_pending = review.get('status') in ('changes', 'hold')
-        is_unsent = is_pending and not review.get('sent_at')
+        active = review_request_state(review)
+        lifecycle = round_state(review)
+        state = lifecycle['state'] if lifecycle else None
+        is_pending = state != 'waiting' and review.get('status') in PENDING_STATUSES
+        deliverable = state in DELIVERABLE
+        is_unsent = is_pending and deliverable
+        visible = not review.get('review_request', {}).get('dismissed_at')
+        inbox_sendable += deliverable and visible
+        inbox_delivered += state in ('sent', 'acknowledged', 'handled') and visible
         if is_pending:
             pending += 1
             unsent += is_unsent
-        state = review_request_state(review)
-        if state is not None:
+        if active is not None:
             inbox += 1
-            if state == 'waiting':
+            if active == 'waiting':
                 inbox_waiting += 1
             else:
                 inbox_reviewed += 1
-        if is_unsent or state is not None:
+        if deliverable or active == 'waiting':
             badge += 1
     return dict(pending_count=pending, unsent_count=unsent,
-                inbox_count=inbox, inbox_waiting_count=inbox_waiting,
-                inbox_reviewed_count=inbox_reviewed, badge_count=badge)
+                inbox_count=inbox, inbox_waiting_count=inbox_waiting, inbox_reviewed_count=inbox_reviewed,
+                inbox_sendable_count=inbox_sendable, inbox_delivered_count=inbox_delivered, badge_count=badge)
 
 
 class Hub:
@@ -634,10 +667,17 @@ class Hub:
             raise HubError(409, 'reviews.json 형식이 올바르지 않아 덮어쓰지 않았습니다.') from exc
         if not isinstance(reviews, dict) or not all(isinstance(value, dict) for value in reviews.values()):
             raise HubError(409, 'reviews.json 형식이 올바르지 않아 덮어쓰지 않았습니다.')
-        for record in reviews.values():
+        for asset_id, record in reviews.items():
             req = record.get('review_request')
-            if isinstance(req, dict) and 'recommended' in req:
-                req['recommended'] = recommended_keys(req['recommended'])
+            if isinstance(req, dict):
+                if 'recommended' in req:
+                    req['recommended'] = recommended_keys(req['recommended'])
+                updated = record.get('updated_at')
+                if (req.get('active') and not answered_after_request(req) and isinstance(updated, str)
+                        and isinstance(req.get('requested_at'), str) and updated < req['requested_at']):
+                    # Older queues overwrote the request but left the previous answer's timestamp and attachments.
+                    previous = {key: value for key, value in record.items() if key != 'review_request'}
+                    reviews[asset_id] = start_review_round(previous, {**req, 'reviewed_at': None})
             if isinstance(choice := record.get('choice'), dict):
                 option_notes = choice.get('option_notes')
                 if isinstance(option_notes, dict) and 'other' in option_notes:
@@ -720,10 +760,13 @@ class Hub:
             focus = data.get('focused_file')
             if focus is not None and (not isinstance(focus, str) or not any(f['path'] == focus for f in asset.files)):
                 raise HubError(400, '검토 중인 파일이 애셋 안에 없습니다.')
+            before_fields = review_fields(previous)
             completing_inbox = review_request_state(previous) == 'waiting' and status in ANSWERED_STATUSES
-            if previous and review_fields(previous) == fields and answer == old_choice and not completing_inbox:
+            changed_answer = (completing_inbox or answer != old_choice or status != before_fields['status']
+                              or notes != before_fields['notes'])
+            if previous and before_fields == fields and not changed_answer:
                 return previous, review_counts(reviews)
-            record = reviews[asset.id] = review_event(previous, fields)
+            record = reviews[asset.id] = review_event(previous, fields, editing_answer=changed_answer)
             if answer is None:
                 record.pop('choice', None)
                 record.pop('choice_requested_at', None)
@@ -732,7 +775,7 @@ class Hub:
                 if req.get('requested_at'):
                     record['choice_requested_at'] = req['requested_at']
             logged_answer = {key: value for key, value in answer.items() if key != 'other_checked'} if answer else {}
-            if status in ANSWERED_STATUSES and any(logged_answer.values()):
+            if changed_answer and status in ANSWERED_STATUSES and any(logged_answer.values()):
                 at = record['updated_at']
                 focus = focus or req.get('file')
                 markups = record.get('markups', [])
@@ -774,7 +817,7 @@ class Hub:
                 fields['notes'] = note
             if previous and review_fields(previous) == fields:
                 return previous
-            record = reviews[asset_id] = review_event(previous, fields)
+            record = reviews[asset_id] = review_event(previous, fields, answer_request_on_save=False)
             self.write_reviews(reviews)
             return record
 
@@ -817,15 +860,17 @@ class Hub:
                         raise HubError(400, f'{asset_id}: 태그는 16개까지 추가할 수 있습니다.')
                     if tags != original_tags:
                         after['tags'] = sorted(tags)
-                completing_inbox = review_request_state(previous) == 'waiting' and after['status'] in ANSWERED_STATUSES
+                status_save = 'status' in patch
+                completing_inbox = status_save and review_request_state(previous) == 'waiting' and after['status'] in ANSWERED_STATUSES
                 if after != before or completing_inbox:
-                    reviews[asset_id] = result[asset_id] = review_event(previous, after)
+                    reviews[asset_id] = result[asset_id] = review_event(previous, after, answer_request_on_save=status_save,
+                                                                       editing_answer=status_save)
                     updated += 1
                 else:
                     result[asset_id] = {**previous, **before}
             if updated:
                 self.write_reviews(reviews)
-            return {'reviews': result, 'updated': updated, **review_counts(reviews)}
+            return {'reviews': {key: public_review(value) for key, value in result.items()}, 'updated': updated, **review_counts(reviews)}
 
     def request_reviews(self, items, *, requester_id=None):
         if not isinstance(items, list) or not 1 <= len(items) <= 200:
@@ -861,13 +906,9 @@ class Hub:
                 req = dict(active=True, summary=summary, file=file_ref, requested_at=now, reviewed_at=None, **choice)
                 if requester_id is not None:
                     req['requester_id'] = requester_id
-                record = {**review_fields(previous), **previous, 'review_request': req}
-                # Each request answers its own question, even when reusing the same option keys.
-                record.pop('choice', None)
-                record.pop('choice_requested_at', None)
-                reviews[asset.id] = record
+                reviews[asset.id] = start_review_round(previous, req)
                 queued.append(dict(asset_id=asset.id, path=asset.folder_ref, summary=summary, file=file_ref, requested_at=now,
-                                   **choice))
+                                   round_state=round_state(reviews[asset.id]), **choice))
             self.write_reviews(reviews)
             return dict(queued=queued, **review_counts(reviews))
 
@@ -879,8 +920,10 @@ class Hub:
             for asset_id in ids:
                 entry = reviews.get(asset_id)
                 req = entry.get('review_request') if isinstance(entry, dict) else None
-                if isinstance(req, dict) and req.get('active') is True:
-                    entry['review_request'] = {**req, 'active': False}
+                if req and not req.get('dismissed_at'):
+                    entry['review_request'] = {**req, 'active': False, 'dismissed_at': iso_time()}
+                    if not answer_time(entry):
+                        entry['status'] = 'unreviewed'
                     dismissed += 1
             if dismissed:
                 self.write_reviews(reviews)
@@ -893,10 +936,13 @@ class Hub:
         reviews = self.reviews() if reviews is None else reviews
         rows = []
         for asset_id, record in reviews.items():
-            state = review_request_state(record)
-            if state is None or (scope != 'all' and state != scope):
+            lifecycle = round_state(record)
+            if not lifecycle or record.get('review_request', {}).get('dismissed_at'):
                 continue
-            req = record['review_request']
+            state = 'waiting' if lifecycle['state'] == 'waiting' else 'reviewed'
+            if scope != 'all' and state != scope:
+                continue
+            req = record.get('review_request', {})
             fields = review_fields(record)
             asset = catalog.assets.get(asset_id)
             preview_file = req.get('file')
@@ -925,12 +971,16 @@ class Hub:
                 inbox_state=state,
                 request_summary=req.get('summary', ''),
                 choice=choice_for(record),
-                choice_saved='choice' in record or bool(req.get('reviewed_at')),
+                choice_saved='choice' in record or state == 'reviewed',
                 requested_at=req.get('requested_at'),
-                reviewed_at=req.get('reviewed_at'),
+                reviewed_at=lifecycle['answered_at'],
+                request_active=bool(req) and not req.get('dismissed_at'),
+                round_state=lifecycle,
+                sent_copy=last_sent(record),
                 attachments=self.review_attachments(record),
             ))
-        return sorted(rows, key=lambda r: (r['inbox_state'] == 'waiting', r['reviewed_at'] or r['requested_at'] or ''), reverse=True)
+        return sorted(rows, key=lambda row: (row['inbox_state'] == 'waiting', row['round_state']['deliverable'],
+                                             row['round_state']['at'] or ''), reverse=True)
 
     def export_reviews(self, data):
         ids = self.review_asset_ids(data)
@@ -938,7 +988,7 @@ class Hub:
         result = {}
         for asset_id in sorted(ids):
             record = reviews.get(asset_id, {})
-            result[asset_id] = {**record, **review_fields(record)}
+            result[asset_id] = {**public_review(record), **review_fields(record)}
         return result
 
     def write_reviews(self, reviews):
@@ -1001,7 +1051,7 @@ class Hub:
                 except (OSError, HubError):
                     path.unlink()
                     raise
-            return dict(attachment=entry, markups=record['markups'], status=record['status'], review=record,
+            return dict(attachment=entry, markups=record['markups'], status=record['status'], review=public_review(record),
                         previous_updated_at=previous.get('updated_at'), **review_counts(reviews))
 
     def change_attachment(self, data, delete=False):
@@ -1038,9 +1088,11 @@ class Hub:
                         raise HubError(404, '첨부 파일이 없습니다.') from exc
                     if not stat.S_ISREG(info.st_mode):
                         raise HubError(403, '실제 첨부 파일만 삭제할 수 있습니다.')
-                    if any(other_id != asset.id and any(item['path'] == ref for item in other.get('markups', []))
-                           for other_id, other in reviews.items()):
-                        raise HubError(409, '다른 리뷰가 사용 중인 첨부 파일입니다.')
+                    if any(item['path'] == ref
+                           for other_id, current in reviews.items()
+                           for other in attachment_snapshots(current, include_current=other_id != asset.id)
+                           for item in other.get('markups', [])):
+                        raise HubError(409, '다른 리뷰나 이전 검토에서 사용 중인 첨부 파일입니다.')
                 record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
                 record['markups'] = [item for item in previous if item['path'] != ref]
                 if choice := original.get('choice'):
@@ -1061,7 +1113,7 @@ class Hub:
                         reviews[asset.id] = original
                         self.write_reviews(reviews)
                         raise
-            return dict(markups=record['markups'], review=record, previous_updated_at=original.get('updated_at'),
+            return dict(markups=record['markups'], review=public_review(record), previous_updated_at=original.get('updated_at'),
                         **review_counts(reviews))
 
     def review_attachments(self, record):
@@ -1087,32 +1139,33 @@ class Hub:
                 continue
             fields = review_fields(record)
             value = fields['status']
-            inbox_state = review_request_state(record)
+            lifecycle = round_state(record)
+            inbox_state = None if lifecycle is None else 'waiting' if lifecycle['state'] == 'waiting' else 'reviewed'
+            if record.get('review_request', {}).get('dismissed_at') and status in ('inbox', 'inbox_reviewed'):
+                continue
+            if inbox_state == 'waiting' and status != 'inbox':
+                continue
             if status == 'inbox':
                 if inbox_state is None:
                     continue
             elif status == 'inbox_reviewed':
-                if inbox_state != 'reviewed':
-                    continue
-                if unsent_only and record.get('sent_at'):
+                if inbox_state != 'reviewed' or unsent_only and not lifecycle['deliverable']:
                     continue
             elif status == 'actionable':
-                ready_inbox = inbox_state == 'reviewed' and (not unsent_only or not record.get('sent_at'))
-                ready_pending = value in PENDING_STATUSES and (not unsent_only or not record.get('sent_at'))
-                if not (ready_inbox or ready_pending):
+                if not lifecycle or not lifecycle['deliverable']:
                     continue
             else:
                 if value not in STATUSES or (status == 'pending' and value not in PENDING_STATUSES
                                              or status not in ('all', 'pending') and status != value):
                     continue
-                if unsent_only and (value not in PENDING_STATUSES or record.get('sent_at')):
+                if unsent_only and (not lifecycle or not lifecycle['deliverable']):
                     continue
             if value not in STATUSES:
                 continue
             asset = catalog.assets.get(asset_id)
             row = dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id, status=value,
                        note=fields['notes'], tags=fields['tags'], updated_at=record.get('updated_at'),
-                       sent_at=record.get('sent_at'), inbox_state=inbox_state)
+                       sent_at=record.get('sent_at'), inbox_state=inbox_state, round_state=lifecycle)
             if include_choice and (choice := choice_for(record)) is not None:
                 row['choice'] = choice
             if include_attachments:
@@ -1121,7 +1174,8 @@ class Hub:
         return sorted(rows, key=lambda row: (not row['sent_at'], row['updated_at'] or ''), reverse=True)
 
     def ai_targets(self, records):
-        requesters = {record['review_request'].get('requester_id') for record in records if review_request_state(record)}
+        requesters = {answer_request(record).get('requester_id') for record in records
+                      if (info := round_state(record)) and (info['deliverable'] or info['state'] == 'waiting')}
         requester = next(iter(requesters)) if len(requesters) == 1 else None
         return self.bridge.targets(requester)
 
@@ -1131,21 +1185,73 @@ class Hub:
         return dict(targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
                     mcp_configs=self.mcp_configs, **review_counts(reviews))
 
-    def mark_reviews_sent(self, versions):
+    def confirm_copied_reviews(self, versions):
+        if not self.dispatch_lock.acquire(blocking=False):
+            raise HubError(409, 'AI 전달이 이미 진행 중입니다.')
+        try:
+            return self.mark_reviews_sent(versions)
+        finally:
+            self.dispatch_lock.release()
+
+    def mark_reviews_sent(self, versions, snapshots=None):
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             stamp = iso_time()
             count = 0
+            changed = False
             for asset_id, version in versions.items():
                 entry = reviews.get(asset_id)
-                if entry is not None and entry.get('updated_at') == version:
+                source = snapshots.get(asset_id) if snapshots is not None else entry
+                lifecycle = round_state(source or {})
+                if not entry or not lifecycle or not lifecycle['deliverable']:
+                    continue
+                number = lifecycle['round']
+                same = number == entry.get('round', 1)
+                matched = same and entry.get('updated_at') == version and (round_state(entry) or {}).get('deliverable')
+                if not matched and snapshots is None:
+                    continue
+                target = entry if same else next((row for row in entry.get('history', [])
+                                                   if row.get('kind') == 'round' and row.get('round') == number), None)
+                if target is None:
+                    continue
+                if old := target.get('sent_copy'):
+                    delivery = {**old, **{key: target[key] for key in ('acknowledged_at', 'acknowledged_note',
+                                                                       'handled_at', 'handled_note') if key in target}}
+                    target['previous_deliveries'] = [*target.get('previous_deliveries', []), delivery]
+                target['sent_copy'] = sent_snapshot(source, stamp, lifecycle['answered_at'])
+                for field in ('acknowledged_at', 'acknowledged_note', 'handled_note'):
+                    target.pop(field, None)
+                if same:
+                    target.pop('handled_at', None)
+                changed = True
+                if matched:
                     entry['sent_at'] = stamp
-                    if review_request_state(entry) == 'reviewed':
-                        entry['review_request'] = {**entry['review_request'], 'active': False, 'sent_at': stamp}
+                    if req := entry.get('review_request'):
+                        entry['review_request'] = {**req, 'active': False, 'sent_at': stamp}
                     count += 1
-            if count:
+            if changed:
                 self.write_reviews(reviews)
             return count, review_counts(reviews)
+
+    def acknowledge_review(self, asset_id, number, answer_version, state, note):
+        if not note.strip() or len(note) > 500 or note.splitlines() != [note] or state not in ('received', 'handled'):
+            raise HubError(400, '진행 상황 또는 결과를 한 줄로 적어 주세요.')
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            entry = reviews.get(asset_id, {})
+            info = round_state(entry)
+            if (not info or info['round'] != number or info['state'] not in ('sent', 'acknowledged', 'handled')
+                    or (last_sent(entry) or {}).get('answered_at') != answer_version):
+                raise HubError(409, '현재 보낸 검토의 판 번호와 답변 버전을 확인해 주세요.')
+            if info['state'] == 'handled' and state == 'received':
+                raise HubError(409, '이미 처리가 끝난 검토입니다.')
+            moment = iso_time()
+            if state == 'received':
+                entry['acknowledged_at'], entry['acknowledged_note'] = moment, note
+            else:
+                entry['handled_at'], entry['handled_note'] = moment, note
+            self.write_reviews(reviews)
+            return public_review(entry)
 
     def ai_send(self, data):
         args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
@@ -1163,14 +1269,15 @@ class Hub:
                                    or any(value is not None and not isinstance(value, str) for value in expected.values())))):
             raise HubError(400, 'AI 전달 요청을 확인하세요.')
         if mark_sent:
-            stamped, counts = self.mark_reviews_sent(expected)
+            stamped, counts = self.confirm_copied_reviews(expected)
             return dict(ok=True, sent_count=stamped, target_label=None, prompt='', mode='mark_sent', **counts)
         if not self.dispatch_lock.acquire(blocking=False):
             raise HubError(409, '앞선 AI 전달이 끝난 뒤 다시 시도하세요.')
         try:
             reviews = self.reviews()
-            rows = self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None,
-                                    reviews=reviews, include_choice=True)
+            rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None,
+                                                    reviews=reviews, include_choice=True)
+                    if row['round_state'] and row['round_state']['deliverable']]
             versions = {row['asset_id']: row['updated_at'] for row in rows}
             counts_before = review_counts(reviews)
             remaining_inbox = counts_before['inbox_waiting_count'] if status in ('inbox_reviewed', 'actionable') else 0
@@ -1185,7 +1292,7 @@ class Hub:
             if target_id is None:
                 return dict(result, mode='no_target')
             target = self.bridge.send(target_id, prompt)
-            stamped, counts = self.mark_reviews_sent(versions)
+            stamped, counts = self.mark_reviews_sent(versions, reviews)
             return {**result, **counts, 'sent_count': len(rows), 'stamped_count': stamped,
                     'target_label': target['label'], 'mode': target['provider']}
         finally:
@@ -1202,6 +1309,9 @@ class Hub:
         rows = []
         markdown = ['# 에셋 매니저 수정 요청']
         for key, record in sorted(stored.items()):
+            lifecycle = round_state(record)
+            if not lifecycle or not lifecycle['deliverable']:
+                continue
             fields = review_fields(record)
             if asset_id is None and status != 'all' and fields['status'] != status:
                 continue
@@ -1213,9 +1323,11 @@ class Hub:
                         primary.setdefault(file['kind'], str(self.paths.repo / file['path']))
             sources = list(primary.values())
             attachments = self.review_attachments(record)
-            rows.append(dict(asset_id=key, **fields, sources=sources, markups=attachments,
+            rows.append(dict(asset_id=key, **fields, sources=sources, markups=attachments, round_state=lifecycle,
                              updated_at=record.get('updated_at'), history=record.get('history', [])))
-            markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}'))
+            revision = ' (고친 답변, 같은 판)' if lifecycle['state'] == 'corrected' else ''
+            markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}',
+                             f'- 판 {lifecycle["round"]}{revision}', f'- 답변 버전: {lifecycle["answered_at"]}'))
             if choice := choice_for(record):
                 rows[-1]['choice'] = choice
                 markdown.extend(('', '### 리뷰 선택', *(f'- {line}' for line in choice_lines(choice))))
@@ -1533,11 +1645,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(201, {'cached': True})
                 elif path == '/api/review':
                     record, counts = hub.save_review(self.read_body())
-                    self.send_json(200, record, X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
+                    self.send_json(200, public_review(record), X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
                                    X_Asset_Hub_Pending_Count=str(counts['pending_count']),
                                    X_Asset_Hub_Inbox_Count=str(counts['inbox_count']),
                                    X_Asset_Hub_Inbox_Waiting_Count=str(counts['inbox_waiting_count']),
                                    X_Asset_Hub_Inbox_Reviewed_Count=str(counts['inbox_reviewed_count']),
+                                   X_Asset_Hub_Inbox_Sendable_Count=str(counts['inbox_sendable_count']),
+                                   X_Asset_Hub_Inbox_Delivered_Count=str(counts['inbox_delivered_count']),
                                    X_Asset_Hub_Badge_Count=str(counts['badge_count']))
                 elif path == '/api/ai/send':
                     self.send_json(200, hub.ai_send(self.read_body()))
@@ -1649,7 +1763,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/file-context':
                 self.send_json(200, hub.file_context(query.get('id'), query.get('path')))
             elif path == '/api/catalog/signature':
-                self.send_json(200, {**catalog_signature(hub.paths), **review_counts(hub.reviews())})
+                with hub.review_transaction():
+                    path = hub.review_path(read=True)
+                    revision = path.stat().st_mtime_ns if path.exists() else None
+                    counts = review_counts(hub.read_reviews())
+                self.send_json(200, {**catalog_signature(hub.paths), **counts, 'review_revision': str(revision)})
             elif path == '/api/assets':
                 catalog = hub.catalog(refresh=query.get('refresh') != '0')
                 reviews = hub.reviews()
@@ -1673,11 +1791,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, dict(items=hub.review_inbox_rows(query.get('scope', 'all'), reviews=reviews),
                                          **review_counts(reviews)))
             elif path == '/api/reviews/pending':
-                self.send_json(200, {k: v for k, v in sorted(hub.reviews().items()) if v.get('status') == 'changes'})
+                self.send_json(200, {k: public_review(v) for k, v in sorted(hub.reviews().items())
+                                     if v.get('status') == 'changes' and review_request_state(v) != 'waiting'})
             elif path == '/api/reviews/handoff':
                 self.send_json(200, hub.review_handoff(query.get('status', 'changes'), query.get('id')))
             elif path == '/api/review':
-                self.send_json(200, hub.reviews().get(query.get('id'), {}))
+                record = hub.reviews().get(query.get('id'))
+                self.send_json(200, public_review(record) if record is not None else {})
             elif path == '/api/ue-sync':
                 catalog = hub.catalog(refresh=True)
                 self.send_json(200, dict(status=catalog.sync_status, content_paths_present=catalog.sync_status in ('ready', 'invalid'),

@@ -1,4 +1,5 @@
 import {setIconButton} from './actions-menu.js';
+import {roundBadge} from './review-round.js';
 
 const $ = id => document.getElementById(id);
 const order = new Intl.Collator('ko', {numeric: true, sensitivity: 'base'});
@@ -275,7 +276,8 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       modified.dateTime = date.toISOString(); modified.title = fullTime.format(date); meta.append(modified);
     }
     info.append(el('strong', '', file.name), meta);
-    if (folder && file.review_status !== 'unreviewed') {
+    if (file.round_state) info.append(roundBadge(el, file.round_state, {compact: true}));
+    else if (folder && file.review_status !== 'unreviewed') {
       const review = el('small', 'tile-review', statuses[file.review_status]);
       const dot = el('i', 'status-dot'); dot.dataset.status = file.review_status;
       review.prepend(dot); info.append(review);

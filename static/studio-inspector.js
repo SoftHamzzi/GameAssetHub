@@ -47,7 +47,7 @@ export function dropChoiceRef(host, number) {
   }
 }
 
-export function reviewChoice({el, button, dropZone, upload, sketch, remember, save}, {question, options, recommended}, draft) {
+export function reviewChoice({el, button, dropZone, upload, sketch, remember, save}, {question, options, recommended}, draft, {locked = false} = {}) {
   const box = el('div', 'review-choice'), picker = el('input');
   box.dataset.activeField = draft.activeField;
   picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp';
@@ -95,13 +95,20 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     for (const {key, label} of options) {
       const group = el('div', 'review-option'), mark = el('label'), check = el('input');
       const title = `${key}  ${label}`;
+      check.type = 'checkbox'; check.checked = draft.picked.includes(key);
+      mark.append(check, el('span', '', title));
+      if (recommended?.includes(key)) mark.append(el('small', 'choice-recommended', '추천'));
+      group.append(mark); choices.append(group);
+      if (locked) {
+        if (draft.optionNotes[key]) group.append(el('p', 'locked-option-note', draft.optionNotes[key]));
+        continue;
+      }
       const memo = field(key, `${title} 메모`, '이 선택지에 대해 더 적으세요. 사진도 붙여넣을 수 있어요.');
       const text = memo.querySelector('textarea');
       const preview = el('span', 'review-note-preview'), photos = el('small', 'review-note-photos');
       const toggle = button('', () => showNote(true, true), 'review-note-link');
       toggle.setAttribute('aria-label', `${title} 메모 수정`);
       toggle.append(preview, photos);
-      check.type = 'checkbox'; check.checked = draft.picked.includes(key);
       function paintPreview() {
         const refs = new Set();
         const line = text.value.replace(/(?<![\w#])#([0-9]+)\b/g, (match, digits) => {
@@ -145,9 +152,7 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
       };
       showNote(draft.openNote === key);
       paintPreview();
-      mark.append(check, el('span', '', title));
-      if (recommended?.includes(key)) mark.append(el('small', 'choice-recommended', '추천'));
-      group.append(mark, toggle, memo); choices.append(group);
+      group.append(toggle, memo);
     }
     const group = el('div', 'review-option'), mark = el('label'), check = el('input'), other = el('textarea', 'review-other');
     check.type = 'checkbox'; check.checked = draft.otherChecked;

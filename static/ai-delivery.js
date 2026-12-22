@@ -32,7 +32,7 @@ function rememberedTarget(choices, remembered) {
 
 export function makeAIDelivery({
   api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
-  beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved,
+  beforeSend, countsChanged, jumpToAsset, openEditor, onReviewSaved, onDelivered,
   uploadAttachment, removeAttachment, openAttachments, dropZone,
 }) {
   const dialog = $('pending-dialog'), select = $('ai-target'), filters = $('pending-filters');
@@ -71,8 +71,8 @@ export function makeAIDelivery({
   function hideCopyPreview() { preview.hidden = true; }
 
   const inbox = makeInboxPanel({
-    api, jsonPost, el, button, pressed, dot, fileURL, copy,
-    beforeSend, jumpToAsset, openEditor, onReviewSaved,
+    api, jsonPost, el, button, pressed, fileURL, copy,
+    beforeSend, jumpToAsset, openEditor, onReviewSaved, onDelivered,
     uploadAttachment, removeAttachment, openAttachments, dropZone,
     getTarget: () => select.value,
     isOpen: () => activeQueue() && mode === 'inbox',
@@ -339,6 +339,7 @@ export function makeAIDelivery({
       const result = await api('/api/ai/send', jsonPost({...options, ...(targetId ? {target_id: targetId} : {})}));
       setCounts(result);
       if (result.sent_count) {
+        await onDelivered();
         clearCopy();
         feedback(`"${result.target_label}"로 리뷰 ${result.sent_count}건을 바로 전달했어요!`);
         if (activeQueue()) {
@@ -358,7 +359,8 @@ export function makeAIDelivery({
     try {
       const result = await api('/api/ai/send', jsonPost({mark_sent: true, review_versions: versions}));
       setCounts(result); clearCopy();
-      feedback(result.sent_count ? `리뷰 ${result.sent_count}건을 전달 완료로 표시했어요.` : '복사한 뒤 리뷰가 바뀌었어요. 최신 프롬프트를 다시 복사하세요.');
+      if (result.sent_count) await onDelivered();
+      feedback(result.sent_count ? `리뷰 ${result.sent_count}건을 전달 완료로 표시했어요.` : '이미 보냈거나 복사한 뒤 리뷰가 바뀌었어요.');
       if (activeQueue()) await loadQueue();
     } catch (error) { feedback(error.message, true); }
     finally { working = false; controls(); }
@@ -416,7 +418,8 @@ export function makeAIDelivery({
   };
   mark.onclick = () => markSent(copied);
   controls();
-  return {setCounts, open, revision: () => revision, showPreview,
+  return {setCounts, open, revision: () => revision, showPreview, busy: () => working || inbox.hasDraft(),
+    refreshInbox: () => activeQueue() && mode === 'inbox' && !working && !inbox.hasDraft() ? inbox.loadList() : null,
     // A sketch started from an inbox card was saved: reopen that card with the new #N in its note.
     returnSketch(assetId, ref) { inbox.queueRef(assetId, ref); open('inbox'); }};
 }

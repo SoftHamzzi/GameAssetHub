@@ -13,6 +13,7 @@ import re
 import stat
 from urllib.parse import quote, urlencode
 
+from review_rounds import public_review, round_state
 from thumbnails import thumb_key
 
 IMAGES = frozenset('.png .jpg .jpeg .webp .gif .bmp .avif'.split())
@@ -330,7 +331,7 @@ class Asset:
                     thumbnail=best['path'] if best else None, thumbnail_mtime=best['mtime'] if best else None,
                     thumbnail_version=best['version'] if best else None,
                     stages=[stage for stage in STAGES if stage in stages], status=review.get('status', 'unreviewed'),
-                    tags=review.get('tags', []), starred=review.get('starred') is True,
+                    tags=review.get('tags', []), starred=review.get('starred') is True, round_state=round_state(review),
                     kinds=sorted({'image' if f['ext'] in IMAGE_SOURCES else BROWSE_KINDS.get(f['kind'], f['kind'])
                                   for f in self.files if f['kind'] != 'support' or f['ext'] in IMAGE_SOURCES}),
                     total_size=sum(f['size'] for f in self.files), mtime=max(f['mtime'] for f in self.files))
@@ -373,7 +374,7 @@ class BrowserFolder:
         status = review_status(reviews, self.asset_id)
         return dict(name=self.name, path=self.id, file_count=self.file_count, folder_count=len(self.children),
                     mtime=self.mtime, size=self.size, asset_id=self.asset_id, preview_url=preview, hero=hero,
-                    sidecar=self.sidecar(),
+                    sidecar=self.sidecar(), round_state=round_state(reviews.get(self.asset_id, {})),
                     review_status=rolled_up.get(self.id, 'unreviewed') if status == 'unreviewed' else status)
 
 
@@ -385,6 +386,7 @@ def review_status(reviews, asset_id):
 def file_view(file, reviews, keys):
     return {**{k: v for k, v in file.items() if k != 'thumb_key'},
             'review_status': review_status(reviews, file['asset_id']),
+            'round_state': round_state(reviews.get(file['asset_id'], {})),
             'has_thumb': file['kind'] == 'image' or file.get('thumb_key') in keys}
 
 
@@ -710,7 +712,7 @@ class Catalog:
                     if size:
                         file['dimensions'] = dict(cm=size, source=manifest['path'])
         return {**asset.summary(review), 'writable': asset.writable,
-                'files': files, 'review': review, 'links': asset.links, 'assembly': assembled, 'warnings': warnings}
+                'files': files, 'review': public_review(review), 'links': asset.links, 'assembly': assembled, 'warnings': warnings}
 
     def sync(self, qa_root):
         r3 = qa_root / 'ContentPaths.json'
