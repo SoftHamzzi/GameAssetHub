@@ -1,3 +1,5 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
+  MessageError as $MessageError, errorText, labelNode, joined, number, numberFormat} from './i18n.js';
 import {imageInspection, imageTools} from './image-inspect.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
 import {setIconButton} from './actions-menu.js';
@@ -27,21 +29,21 @@ export function makeCompare(fileURL, notify, el, button) {
       if (!file) return;
       if (!held) hold(file);
       else if (held.path !== file.path) open(held, file, candidates());
-    }), 'compare', '비교');
+    }), 'compare', $t('compare'));
     const name = el('span', 'image-compare-name');
     name.setAttribute('aria-live', 'polite');
-    const clear = setIconButton(button('', () => { hold(null); action.focus(); }, 'quiet'), 'close', '비교 기준 이미지 A 해제');
+    const clear = setIconButton(button('', () => { hold(null); action.focus(); }, 'quiet'), 'close', $t('clear_comparison_reference_a'));
     element.append(action, name, clear);
     function sync() {
       const file = current();
       action.disabled = !file;
       action.setAttribute('aria-disabled', String(!file || held?.path === file.path));
-      action.title = !held ? '비교 · 현재 이미지를 기준 A로 지정' :
-        held.path === file?.path ? '비교 · 다른 이미지를 열고 누르세요' : '비교 · 기준 A와 현재 이미지';
+      $prop(action, 'title', !held ? $t('compare_set_current_image_as_reference_a') :
+        held.path === file?.path ? $t('compare_open_another_image_then_press_compare') : $t('compare_reference_a_and_current_image'));
       element.toggleAttribute('data-held', Boolean(held));
       name.hidden = clear.hidden = !held;
-      name.textContent = held ? `A · ${held.name}` : '';
-      name.title = held?.name ?? '';
+      $text(name, held ? `A · ${held.name}` : '');
+      $prop(name, 'title', held?.name ?? '');
     }
     controls.push(sync);
     sync();
@@ -50,7 +52,7 @@ export function makeCompare(fileURL, notify, el, button) {
   let relative = 1, base = 'fit', x = 0, y = 0, pan = null, hovered = -1;
   const scales = [1, 1];
   const state = imageTools($('compare-inspect'), () => { refreshImages(); transform(); });
-  const fitButton = setIconButton($('zoom-reset'), 'fit', '화면에 맞춤');
+  const fitButton = setIconButton($('zoom-reset'), 'fit', $t('fit_to_view_2'));
   const actualButton = $('zoom-actual');
   function transform() {
     fitButton.setAttribute('aria-pressed', String(base === 'fit' && relative === 1 && x === 0 && y === 0));
@@ -65,7 +67,7 @@ export function makeCompare(fileURL, notify, el, button) {
       style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${scale})`;
       inspectors[i].zoom(scale, state.tiles);
     }
-    $('compare-scale').textContent = images.map((image, i) => image.naturalWidth ? `${Math.round(100 * scales[i])}%` : '…').join(' / ');
+    $text($('compare-scale'), images.map((image, i) => image.naturalWidth ? `${Math.round(100 * scales[i])}%` : '…').join(' / '));
   }
   new ResizeObserver(transform).observe(view);
   function refreshImages() {
@@ -93,19 +95,19 @@ export function makeCompare(fileURL, notify, el, button) {
     if (view.dataset.mode === 'overlay') split(index ? 0 : 100);
     view.focus(); return true;
   }
-  setIconButton($('compare-close'), 'close', '비교 닫기').onclick = () => dialog.close();
-  setIconButton($('compare-swap'), 'swap', 'A/B 바꾸기').onclick = () => {
+  setIconButton($('compare-close'), 'close', $t('close_comparison')).onclick = () => dialog.close();
+  setIconButton($('compare-swap'), 'swap', $t('swap_a_and_b')).onclick = () => {
     const [a, b] = selects;
     [a.value, b.value] = [b.value, a.value];
     a.onchange(); b.onchange();
   };
-  setIconButton($('zoom-in'), 'zoomIn', '확대').onclick = () => zoom(relative * 1.25);
-  setIconButton($('zoom-out'), 'zoomOut', '축소').onclick = () => zoom(relative / 1.25);
+  setIconButton($('zoom-in'), 'zoomIn', $t('zoom_in')).onclick = () => zoom(relative * 1.25);
+  setIconButton($('zoom-out'), 'zoomOut', $t('zoom_out')).onclick = () => zoom(relative / 1.25);
   fitButton.onclick = () => reset();
   actualButton.onclick = () => reset('actual');
   $('overlay-range').oninput = event => split(event.target.value);
-  setIconButton($('compare-mode').querySelector('[data-mode=side]'), 'split', '나란히 비교');
-  setIconButton($('compare-mode').querySelector('[data-mode=overlay]'), 'slider', '슬라이더 비교');
+  setIconButton($('compare-mode').querySelector('[data-mode=side]'), 'split', $t('compare_side_by_side'));
+  setIconButton($('compare-mode').querySelector('[data-mode=overlay]'), 'slider', $t('compare_with_slider'));
   $('compare-mode').onclick = event => {
     const mode = event.target.closest('[data-mode]')?.dataset.mode;
     if (!mode) return;
@@ -148,7 +150,7 @@ export function makeCompare(fileURL, notify, el, button) {
       if (!dialog.open) return;
       sheets[i].hidden = false; inspectors[i].update(state, choices.get(select.value)); transform();
     };
-    images[i].onerror = () => { if (dialog.open) notify('비교 이미지 파일을 읽을 수 없습니다.', true); };
+    images[i].onerror = () => { if (dialog.open) notify($t('could_not_load_the_comparison_image'), true); };
   }
   dialog.onclose = () => {
     if (dialog.open) return;
@@ -164,7 +166,7 @@ export function makeCompare(fileURL, notify, el, button) {
     dialog.showModal(); reset(); split(50); delete view.dataset.deck;
     const paths = [...choices.keys()];
     for (const [i, select] of selects.entries()) {
-      select.replaceChildren(...paths.map(path => new Option(path, path)));
+      select.replaceChildren(...paths.map(path => $option(path, path)));
       select.value = (i ? b : a).path; select.onchange();
     }
   }
@@ -179,22 +181,22 @@ function clock(seconds) {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
 function syncPlayButton(control, paused) {
-  const label = paused ? '재생' : '일시 정지';
+  const label = paused ? $t('play') : $t('pause');
   if (control.getAttribute('aria-label') !== label) setIconButton(control, paused ? 'play' : 'pause', label, `${label} (Space)`);
 }
 function buttonsFor(media, host, notify) {
-  const loop = setIconButton(document.createElement('button'), 'repeat', '반복 재생'); loop.type = 'button';
-  const speed = document.createElement('select'); speed.setAttribute('aria-label', '재생 속도');
+  const loop = setIconButton(document.createElement('button'), 'repeat', $t('loop_playback')); loop.type = 'button';
+  const speed = document.createElement('select'); $attr(speed, 'aria-label', $t('playback_speed'));
   speed.append(...[.5, .75, 1, 1.25, 1.5, 2].map(rate => new Option(`${rate}×`, rate, rate === 1, rate === 1)));
   const volume = document.createElement('input'); volume.type = 'range'; volume.min = 0; volume.max = 1;
-  volume.step = .01; volume.value = 1; volume.setAttribute('aria-label', '볼륨');
+  volume.step = .01; volume.value = 1; $attr(volume, 'aria-label', $t('volume'));
   const mute = document.createElement('button'); mute.type = 'button';
   host.append(loop, speed, volume, mute);
   const muteToggle = () => { media.muted = !media.muted; };
   const sync = () => {
     const muted = String(media.muted);
     if (mute.getAttribute('aria-pressed') !== muted) {
-      setIconButton(mute, media.muted ? 'mute' : 'volume', '음소거', '음소거 (M)');
+      setIconButton(mute, media.muted ? 'mute' : 'volume', $t('mute'), $t('mute_m'));
       mute.setAttribute('aria-pressed', muted);
     }
     volume.value = media.volume; speed.value = media.playbackRate;
@@ -206,7 +208,7 @@ function buttonsFor(media, host, notify) {
   mute.onclick = muteToggle; media.onvolumechange = media.onratechange = sync; sync();
   function play() {
     media.play().catch(error => {
-      if (error.name !== 'AbortError') notify(error.name === 'NotAllowedError' ? '재생 버튼을 눌러 브라우저 재생을 시작하세요.' : '이 파일을 재생할 수 없습니다.', true);
+      if (error.name !== 'AbortError') notify(error.name === 'NotAllowedError' ? $t('press_play_to_start_playback_in_the') : $t('this_file_cannot_be_played'), true);
     });
   }
   return {play, toggle() { if (media.paused) play(); else media.pause(); }, mute: muteToggle, muteButton: mute};
@@ -223,7 +225,7 @@ export function makeAudioDeck(fileURL, notify) {
     const label = document.createElement('label'), pitch = document.createElement('input'); pitch.type = 'checkbox';
     pitch.checked = !audio.preservesPitch;
     pitch.onchange = () => { audio.preservesPitch = !pitch.checked; };
-    label.append(pitch, ' 속도와 함께 피치 변경'); host.append(label);
+    label.append(pitch, labelNode($t('change_pitch_with_speed'))); host.append(label);
   }
   const graphics = canvas.getContext('2d');
   let selected, active, request, peaks, context, drawing = 0, carry = 0, pcm, decodedRate, pointer;
@@ -231,12 +233,12 @@ export function makeAudioDeck(fileURL, notify) {
   function metadata() {
     if (!selected) return;
     const labels = [];
-    if (pcm) labels.push(`PCM WAV 헤더: ${pcm.sample_rate.toLocaleString()} Hz · ${pcm.bit_depth} bit · ${pcm.channels} 채널`);
-    if (decodedRate) labels.push(`브라우저 디코드: ${decodedRate.toLocaleString()} Hz`);
+    if (pcm) labels.push($t('pcm_wav_header_hz_bit_channels', {p1: pcm.sample_rate, p2: pcm.bit_depth, p3: pcm.channels}));
+    if (decodedRate) labels.push($t('browser_decode_hz', {p1: decodedRate}));
     if (audio.duration > 0 && Number.isFinite(audio.duration) && selected.size) {
-      labels.push(`추정 ${Math.round(selected.size * 8 / audio.duration / 1000)} kb/s (파일 크기 기준)`);
+      labels.push($t('estimated_kb_s_by_file_size', {p1: Math.round(selected.size * 8 / audio.duration / 1000)}));
     }
-    info.textContent = labels.join(' · ');
+    $text(info, joined(labels, ' · '));
   }
   function draw() {
     if (deck.hidden || !selected) return;
@@ -244,7 +246,7 @@ export function makeAudioDeck(fileURL, notify) {
     const width = Math.max(1, Math.round(canvas.clientWidth * dpr)), height = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
     const fraction = audio.duration > 0 && Number.isFinite(audio.duration) ? audio.currentTime / audio.duration : 0;
-    seek.value = fraction; $('audio-time').textContent = `${clock(audio.currentTime)} / ${clock(audio.duration)}`;
+    seek.value = fraction; $text($('audio-time'), `${clock(audio.currentTime)} / ${clock(audio.duration)}`);
     if (!graphics || !peaks) return;
     graphics.clearRect(0, 0, width, height);
     const col = width / bins;
@@ -256,12 +258,12 @@ export function makeAudioDeck(fileURL, notify) {
     graphics.fillStyle = '#c8ccff'; graphics.fillRect(Math.min(width - 1, fraction * width), 0, 1, height);
   }
   function sync() { syncPlayButton($('audio-play'), audio.paused); draw(); }
-  function unavailable(reason) { note.textContent = `파형 없음: ${reason}. 탐색 막대를 사용하세요.`; }
+  function unavailable(reason) { $text(note, $t('no_waveform_use_the_seek_bar', {p1: reason})); }
   async function waveform(file, signal) {
     if (file.size > maxBytes || !(audio.duration > 0 && audio.duration <= maxSeconds)) {
-      unavailable('20 MiB / 3분 제한 또는 길이 미확인'); return;
+      unavailable($t('20_mib_3_min_limit_or_unknown')); return;
     }
-    note.textContent = '파형을 읽고 있습니다…';
+    $text(note, $t('loading_waveform'));
     try {
       context ??= new OfflineAudioContext(1, 1, 24000);
       const response = await fetch(fileURL(file.path, file.version), {signal});
@@ -280,14 +282,14 @@ export function makeAudioDeck(fileURL, notify) {
           for (let j = start; j < end; j += stride) next[i] = Math.max(next[i], Math.abs(samples[j]));
         }
       }
-      peaks = next; decodedRate = data.sampleRate; canvas.hidden = false; note.textContent = '';
+      peaks = next; decodedRate = data.sampleRate; canvas.hidden = false; $text(note, '');
       metadata(); draw();
-    } catch { if (!signal.aborted) unavailable('브라우저 디코드 실패'); }
+    } catch { if (!signal.aborted) unavailable($t('browser_decoding_failed')); }
   }
   function displaySlots() {
     for (const name of ['a', 'b']) {
       const btn = $(`play-${name}`);
-      btn.querySelector('span').textContent = slots[name]?.name ?? '비어 있음';
+      $text(btn.querySelector('span'), slots[name]?.name ?? $t('empty'));
       btn.setAttribute('aria-pressed', String(active === name)); btn.disabled = !slots[name];
     }
   }
@@ -298,7 +300,7 @@ export function makeAudioDeck(fileURL, notify) {
       request?.abort(); request = new AbortController();
       const {signal} = request;
       peaks = pcm = decodedRate = null; canvas.hidden = true; seek.disabled = true;
-      selected = file; note.textContent = '오디오 정보를 읽고 있습니다…'; metadata();
+      selected = file; $text(note, $t('loading_audio_information')); metadata();
       const rate = audio.playbackRate;
       audio.src = fileURL(file.path, file.version);
       audio.defaultPlaybackRate = audio.playbackRate = rate;
@@ -307,7 +309,7 @@ export function makeAudioDeck(fileURL, notify) {
           if (!signal.aborted) { pcm = result?.pcm; metadata(); }
         }).catch(() => {});
     }
-    active = name; $('audio-name').textContent = file.name; $('audio-name').title = file.path;
+    active = name; $text($('audio-name'), file.name); $prop($('audio-name'), 'title', file.path);
     displaySlots(); if (autoplay) controls.play(); sync();
   }
   function switchTo(name) {
@@ -316,7 +318,7 @@ export function makeAudioDeck(fileURL, notify) {
   }
   function close() {
     request?.abort(); selected = active = peaks = null; canvas.hidden = true;
-    deck.hidden = true; release(audio); info.textContent = ''; note.textContent = '';
+    deck.hidden = true; release(audio); $text(info, ''); $text(note, '');
     if (drawing) cancelAnimationFrame(drawing); drawing = 0;
   }
   audio.onloadedmetadata = () => {
@@ -327,7 +329,7 @@ export function makeAudioDeck(fileURL, notify) {
   };
   audio.onplay = audio.onpause = audio.onended = audio.onseeked = sync;
   audio.ontimeupdate = () => { if (!drawing) drawing = requestAnimationFrame(() => { drawing = 0; draw(); }); };
-  audio.onerror = () => { if (selected) { unavailable('파일 또는 코덱을 열 수 없음'); notify('오디오 파일을 열 수 없습니다.', true); } };
+  audio.onerror = () => { if (selected) { unavailable($t('cannot_open_file_or_codec')); notify($t('could_not_open_the_audio_file'), true); } };
   seek.oninput = () => { if (!seek.disabled) audio.currentTime = Number(seek.value) * audio.duration; draw(); };
   function seekCanvas(event) {
     if (seek.disabled) return;
@@ -350,7 +352,7 @@ export function makeAudioDeck(fileURL, notify) {
       slots[name] = file;
       if (!selected || name === active) select(file, name);
       else { displaySlots(); draw(); }
-      notify(`데크 ${name.toUpperCase()}에 지정했습니다: ${file.name}`);
+      notify($t('assigned_to_deck', {p1: name.toUpperCase(), p2: file.name}));
     },
   };
 }
@@ -358,12 +360,12 @@ export function makeAudioDeck(fileURL, notify) {
 export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
   const panel = document.createElement('section'); panel.className = 'video-preview';
   const video = document.createElement('video'); video.preload = 'metadata'; video.playsInline = true; video.tabIndex = 0;
-  video.setAttribute('aria-label', file.name);
+  $attr(video, 'aria-label', file.name);
   const transport = document.createElement('div'); transport.className = 'actions video-transport';
   const tools = document.createElement('div'); tools.className = 'actions';
   const controls = buttonsFor(video, tools, notify);
   const play = document.createElement('button'); syncPlayButton(play, true); play.disabled = true;
-  const capture = setIconButton(document.createElement('button'), 'camera', '현재 프레임 PNG 다운로드'); capture.type = 'button';
+  const capture = setIconButton(document.createElement('button'), 'camera', $t('download_current_frame_as_png')); capture.type = 'button';
   let capturing = false;
   const lifetime = new AbortController();
   function captureState() { capture.disabled = capturing || video.seeking || !video.videoWidth || Boolean(video.error); }
@@ -377,7 +379,7 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
           await new Promise((resolve, reject) => {
             const waiting = new AbortController(), {signal} = waiting;
             const stop = () => { clearTimeout(timer); waiting.abort(); };
-            const fail = () => { stop(); reject(new Error('현재 위치의 프레임을 불러오지 못했습니다.')); };
+            const fail = () => { stop(); reject(new $MessageError($t('could_not_load_the_frame_at_the'))); };
             const ready = () => {
               if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) { stop(); resolve(); }
             };
@@ -395,32 +397,33 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
       canvas = boundedCanvas(video.videoWidth, video.videoHeight);
       canvas.getContext('2d').drawImage(video, 0, 0);
       await downloadCanvasPNG(canvas, `${file.name.replace(/\.[^.]+$/, '')}_${time}ms.png`);
-    } catch (error) { if (!lifetime.signal.aborted) notify(error.message, true); }
+    } catch (error) { if (!lifetime.signal.aborted) notify(errorText(error), true); }
     finally { if (canvas) canvas.width = canvas.height = 0; capturing = false; captureState(); }
   };
   captureState();
   bind(play, 'play', {play: controls.toggle});
   bind(controls.muteButton, 'mute', {mute: controls.mute});
   const seek = document.createElement('input'); seek.type = 'range'; seek.min = 0; seek.max = 1; seek.step = .01;
-  seek.value = 0; seek.disabled = true; seek.setAttribute('aria-label', '비디오 재생 위치');
+  seek.value = 0; seek.disabled = true; $attr(seek, 'aria-label', $t('video_playback_position'));
   const stamp = document.createElement('span'); stamp.className = 'time';
   transport.append(play, seek, stamp);
   function sync() {
     const duration = video.duration;
     if (Number.isFinite(duration) && duration > 0) seek.value = video.currentTime;
-    stamp.textContent = `${clock(video.currentTime)} / ${clock(duration)}`;
+    $text(stamp, `${clock(video.currentTime)} / ${clock(duration)}`);
     syncPlayButton(play, video.paused);
   }
   seek.oninput = () => { video.currentTime = Number(seek.value); sync(); };
   const message = document.createElement('small'); message.setAttribute('role', 'status');
-  message.textContent = '비디오 정보를 읽고 있습니다…';
-  const open = setIconButton(document.createElement('button'), 'external', '기본 앱으로 열기');
+  $text(message, $t('loading_video_information'));
+  const open = setIconButton(document.createElement('button'), 'external', $t('open_in_default_app'));
   bind(open, 'open-file', {file});
   tools.append(capture, open);
   panel.append(video, transport, tools, message); surface.replaceChildren(panel);
   video.onloadedmetadata = () => {
     const {videoWidth: w, videoHeight: h, duration} = video;
-    message.textContent = `${w} × ${h} px · ${(w / h).toFixed(3)}:1 · ${clock(duration)} · ${file.size.toLocaleString()} bytes`;
+    const ratio = numberFormat({minimumFractionDigits: 3, maximumFractionDigits: 3}).format(w / h);
+    $text(message, $live(() => `${number(w)} × ${number(h)} px · ${ratio}:1 · ${clock(duration)} · ${$t('bytes', {p1: file.size})}`));
     if (Number.isFinite(duration) && duration > 0) { seek.disabled = false; seek.max = duration; }
     play.disabled = false; sync(); captureState();
   };
@@ -428,8 +431,8 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
   video.onerror = () => {
     play.disabled = seek.disabled = true; captureState();
     const mime = {'.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime'}[file.ext];
-    message.textContent = video.error?.code === 2 ? '전송 중 오류. 기본 앱에서 확인하세요.' :
-      `${video.error?.code === 3 ? '디코드 실패' : video.canPlayType(mime) ? '파일 또는 코덱 미지원' : '브라우저에서 이 형식을 지원하지 않음'}. 기본 앱에서 확인하세요.`;
+    $text(message, video.error?.code === 2 ? $t('transfer_error_check_the_file_in_the') :
+      $t('check_the_file_in_the_default_app', {p1: video.error?.code === 3 ? $t('decoding_failed') : video.canPlayType(mime) ? $t('unsupported_file_or_codec') : $t('browser_does_not_support_this_format')}));
   };
   video.onkeydown = event => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !Number.isFinite(video.duration)) return;

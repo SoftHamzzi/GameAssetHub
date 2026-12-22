@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+from hub_i18n import korean, msg
+
 HOME = Path(__file__).resolve().parent
 REPO = 'SoftHamzzi/GameAssetHub'
 LATEST = f'https://api.github.com/repos/{REPO}/releases/latest'
@@ -33,14 +35,28 @@ RETRY_INTERVAL = 15 * 60
 UPDATE_EXIT = 77
 CORE = frozenset(('VERSION', 'server.py', 'hub_update.py', 'mcp_server.py', 'catalog.py',
                   'hub_config.py', 'batch_tools.py', 'ai_bridge.py', 'image_headers.py', 'thumbnails.py',
-                  'review_rounds.py',
+                  'review_rounds.py', 'index_cache.py', 'language_packs.py',
                   'launch_hub.bat', 'hub_config.example.json', 'README.md', 'README.ko.md', 'LICENSE',
-                  'CHANGELOG.md', 'static/index.html'))
+                  'CHANGELOG.md', 'static/index.html', 'static/daylight-interior.hdr', 'hub_i18n.py',
+                  'static/i18n.js', 'static/locales/ko.json', 'static/locales/en.json',
+                  'static/locales/ja.json', 'static/locales/zh.json'))
 VERSION_RE = re.compile(r'(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})')
 
 
 class UpdateError(RuntimeError):
-    pass
+    @property
+    def message(self):
+        return self.args[0]
+
+    def __str__(self):
+        return korean(self.message)
+
+
+def update_issue(value):
+    if isinstance(value, dict) or not value:
+        return value
+    # Releases before localization persisted preformatted strings.
+    return msg('could_not_update', p1=msg('check_the_launcher_window'))
 
 
 def version_key(text):
@@ -64,7 +80,7 @@ class GitHubRedirect(HTTPRedirectHandler):
         target = urlsplit(newurl)
         if (req.full_url == LATEST or target.scheme != 'https'
                 or target.netloc not in ('release-assets.githubusercontent.com', 'objects.githubusercontent.com')):
-            raise UpdateError('GitHub 다운로드 주소를 확인할 수 없습니다.')
+            raise UpdateError(msg('could_not_verify_the_github_download_url'))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -78,14 +94,14 @@ def github_read(url, limit, *, etag=None, output=None):
             if output is None:
                 contents = response.read(limit + 1)
                 if len(contents) > limit:
-                    raise UpdateError('릴리스 응답이 너무 큽니다.')
+                    raise UpdateError(msg('the_release_response_is_too_large'))
                 return contents, response.headers
             remaining = limit
             with output.open('xb') as stream:
                 while chunk := response.read(min(remaining + 1, 128 * 1024)):
                     remaining -= len(chunk)
                     if remaining < 0:
-                        raise UpdateError('업데이트 파일이 너무 큽니다.')
+                        raise UpdateError(msg('the_update_file_is_too_large'))
                     stream.write(chunk)
             return None, response.headers
     except HTTPError as exc:
@@ -101,12 +117,12 @@ def read_object(path):
         return {}
 
 
-def write_object(path, data):
+def write_object(path, data, *, indent=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
         try:
-            json.dump(data, stream, ensure_ascii=False)
+            json.dump(data, stream, ensure_ascii=False, indent=indent)
             stream.flush()
             stream.close()
             os.replace(temp, path)
@@ -157,11 +173,11 @@ def git(home, *args, permitted=(0,)):
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace',
                                 env=env, timeout=30, check=False)
     except FileNotFoundError as exc:
-        raise UpdateError('Git을 설치하고 실행 창을 다시 열어 주세요.') from exc
+        raise UpdateError(msg('install_git_and_reopen_the_launcher_window')) from exc
     except subprocess.TimeoutExpired as exc:
-        raise UpdateError('Git 응답이 늦습니다. 연결을 확인한 뒤 다시 시도해 주세요.') from exc
+        raise UpdateError(msg('git_did_not_respond_in_time_check')) from exc
     if result.returncode not in permitted:
-        raise UpdateError('Git 저장소 상태나 원격 연결을 확인한 뒤 다시 시도해 주세요.')
+        raise UpdateError(msg('check_the_git_repository_status_or_remote'))
     return result
 
 
@@ -177,22 +193,22 @@ def install_source(home):
     git_dir = next((folder for folder in (home, *home.parents) if os.path.lexists(folder / '.git')), None)
     if git_dir is None:
         if not (home / RELEASE_MARKER).is_file():
-            raise UpdateError('복사본은 자동으로 바꾸지 않습니다. 공식 저장소를 클론하거나 릴리스 ZIP을 사용해 주세요.')
+            raise UpdateError(msg('copied_installations_are_not_updated_automatically_clone'))
         return 'zip', None
     if git_dir != home or Path(git(home, 'rev-parse', '--show-toplevel').stdout.strip()).resolve() != home:
-        raise UpdateError('다른 저장소 안의 사본입니다. 상위 저장소에서 업데이트해 주세요.')
+        raise UpdateError(msg('this_is_a_copy_inside_another_repository'))
     if git(home, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').stdout.strip():
-        raise UpdateError('로컬 변경을 먼저 저장하거나 커밋한 뒤 다시 시도해 주세요.')
+        raise UpdateError(msg('save_or_commit_your_local_changes_before'))
     branch = git(home, 'symbolic-ref', '--quiet', '--short', 'HEAD', permitted=(0, 1))
     if branch.returncode:
-        raise UpdateError('Git 브랜치로 이동한 뒤 다시 시도해 주세요. 지금은 브랜치가 선택되지 않았습니다.')
+        raise UpdateError(msg('no_git_branch_is_checked_out_switch'))
     if any(Path(git(home, 'rev-parse', '--path-format=absolute', '--git-path', marker).stdout.strip()).exists()
            for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')):
-        raise UpdateError('진행 중인 Git 작업을 끝낸 뒤 다시 시도해 주세요.')
+        raise UpdateError(msg('finish_the_current_git_operation_then_try'))
     remote = git(home, 'config', '--get', f'branch.{branch.stdout.strip()}.remote', permitted=(0, 1)).stdout.strip() or 'origin'
     result = git(home, 'remote', 'get-url', '--', remote, permitted=(0, 2, 128))
     if result.returncode or not official_remote(result.stdout.strip()):
-        raise UpdateError('공식 GameAssetHub 저장소의 원격 주소를 설정하거나 릴리스 ZIP을 사용해 주세요.')
+        raise UpdateError(msg('set_the_official_gameassethub_git_repository_as'))
     return 'git', remote
 
 
@@ -207,11 +223,11 @@ def git_candidate(home, tag, remote, verified=None):
         verified = remote_refs.get(ref + '^{}', remote_refs.get(ref))
     target = git(home, 'rev-parse', '--verify', ref + '^{commit}').stdout.strip()
     if target != verified:
-        raise UpdateError('현재 태그가 공식 릴리스 태그와 다릅니다. Git 태그를 확인해 주세요.')
+        raise UpdateError(msg('the_current_tag_differs_from_the_official'))
     if git(home, 'merge-base', '--is-ancestor', old, target, permitted=(0, 1)).returncode:
-        raise UpdateError('릴리스와 현재 브랜치의 기록이 다릅니다. Git에서 직접 합치거나 릴리스 ZIP을 사용해 주세요.')
+        raise UpdateError(msg('the_release_and_current_branch_have_different'))
     if git(home, 'show', f'{target}:VERSION').stdout.strip() != tag[1:]:
-        raise UpdateError('Git 태그와 릴리스 버전이 다릅니다.')
+        raise UpdateError(msg('the_git_tag_and_release_version_differ'))
     return old, target
 
 
@@ -234,7 +250,7 @@ def verify_archive(archive, checksum, release, dest):
     with archive.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest().encode('ascii')
     if not match or match[1].lower() != digest:
-        raise UpdateError('업데이트 ZIP의 SHA-256이 맞지 않습니다.')
+        raise UpdateError(msg('the_update_zips_sha_256_does_not'))
     with ZipFile(archive) as package:
         entries = package.infolist()
         names = {entry.filename for entry in entries}
@@ -242,10 +258,10 @@ def verify_archive(archive, checksum, release, dest):
                 or len(entries) > 1000 or sum(entry.file_size for entry in entries) > MAX_ARCHIVE
                 or any(not program_file(entry.filename) or stat.S_IFMT(entry.external_attr >> 16)
                        not in (0, stat.S_IFREG) or entry.flag_bits & 1 for entry in entries)):
-            raise UpdateError('업데이트 ZIP에 허용되지 않는 파일이 있습니다.')
+            raise UpdateError(msg('the_update_zip_contains_a_disallowed_file'))
         if (package.read('VERSION').decode('ascii').strip() != release['tag'][1:]
                 or package.read(RELEASE_MARKER) != b'zip\n'):
-            raise UpdateError('업데이트 ZIP과 릴리스 버전이 다릅니다.')
+            raise UpdateError(msg('the_update_zip_and_release_version_differ'))
         for entry in entries:
             path = dest / entry.filename
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -320,8 +336,10 @@ class UpdateState:
         try:
             kind, _ = install_source(self.home)
             return kind, ''
-        except (UpdateError, OSError) as exc:
-            return None, str(exc)
+        except UpdateError as exc:
+            return None, exc.message
+        except OSError:
+            return None, msg('check_the_launcher_window')
 
     def cached_artifact(self, release):
         cache = self.path.parent / 'update-download.zip'
@@ -384,17 +402,17 @@ class UpdateWorker:
             release = self.state.offer()
             return dict(version=self.state.current, update=release, eligible=self.source is not None, managed=True,
                         auto=self.source is not None and self.state.data.get('auto', True),
-                        error=self.refusal or self.state.data.get('error', ''), prepare=self.intent and self.intent[0],
+                        error=update_issue(self.refusal or self.state.data.get('error')), prepare=self.intent and self.intent[0],
                         installing=self.installing)
 
     def automatic(self, value):
         if not isinstance(value, bool):
-            raise UpdateError('자동 업데이트 설정을 확인해 주세요.')
+            raise UpdateError(msg('check_the_automatic_update_setting'))
         source, refusal = self.state.permit()
         with self.lock:
             self.source, self.refusal = source, refusal
             if self.installing:
-                raise UpdateError('이미 업데이트 중입니다.')
+                raise UpdateError(msg('an_update_is_already_in_progress'))
             if not self.source:
                 raise UpdateError(self.refusal)
             with self.state.lock:
@@ -409,7 +427,7 @@ class UpdateWorker:
         tab, dirty, acknowledged = body.get('tab'), body.get('dirty'), body.get('ack')
         if (not isinstance(tab, str) or not re.fullmatch(r'[0-9a-f-]{36}', tab)
                 or not isinstance(dirty, bool) or (acknowledged is not None and not isinstance(acknowledged, str))):
-            raise UpdateError('브라우저 상태를 확인할 수 없습니다.')
+            raise UpdateError(msg('could_not_check_the_browser_state'))
         with self.lock:
             if body.get('close') is True:
                 self.tabs.pop(tab, None)
@@ -425,7 +443,7 @@ class UpdateWorker:
             if not self.source:
                 raise UpdateError(self.refusal)
             if not status['update']:
-                raise UpdateError('설치할 새 버전이 없습니다.')
+                raise UpdateError(msg('there_is_no_new_version_to_install'))
             if not self.installing:
                 self.intent = (secrets.token_hex(16), self.clock(), True)
             return self._status()
@@ -434,7 +452,7 @@ class UpdateWorker:
     def writing(self):
         with self.lock:
             if self.installing:
-                raise UpdateError('업데이트 중입니다. 다시 연결된 뒤 저장해 주세요.')
+                raise UpdateError(msg('an_update_is_in_progress_save_after'))
             self.writes += 1
         try:
             yield
@@ -473,7 +491,7 @@ class UpdateWorker:
             with self.lock:
                 self.intent, self.installing = None, False
             with self.state.lock:
-                self.state.save(error='업데이트 요청을 저장하지 못했습니다.', failed=release['tag'])
+                self.state.save(error=msg('could_not_save_the_update_request'), failed=release['tag'])
             print(f'GameAssetHub update request: {exc}', file=sys.stderr, flush=True)
 
     def run(self):
@@ -513,11 +531,11 @@ def update_paths(home, names, protected):
     for name in sorted(names, key=lambda name: (name == 'VERSION', name)):
         target = home / name
         if any(linked(path) for path in (target, *target.parents) if path != home and path.is_relative_to(home)):
-            raise UpdateError('설치 폴더에 연결된 파일이 있습니다. 안전한 폴더에 다시 설치해 주세요.')
+            raise UpdateError(msg('the_installation_contains_linked_files_reinstall_in'))
         if any(target.is_relative_to(path) or path.is_relative_to(target) for path in protected):
-            raise UpdateError('프로젝트 설정이나 상태와 겹쳐서 프로그램을 바꿀 수 없습니다.')
+            raise UpdateError(msg('the_program_cannot_be_updated_because_it'))
         if target.exists() and not target.is_file():
-            raise UpdateError('프로그램 파일 위치에 같은 이름의 폴더가 있습니다.')
+            raise UpdateError(msg('a_folder_with_the_same_name_exists'))
         yield name, target
 
 
@@ -568,7 +586,7 @@ def download_release(state, release, temp):
 
 def stage_release(state, release, temp):
     if not newer(release, state.current):
-        raise UpdateError('이미 최신 버전을 사용 중입니다.')
+        raise UpdateError(msg('you_are_already_on_the_latest_version'))
     archive, checksum = state.cached_artifact(release) or download_release(state, release, temp)
     staged = temp / 'release'
     names = verify_archive(archive, checksum, release, staged)
@@ -579,10 +597,10 @@ def import_probe(home):
     # Import fresh sources without writing caches or touching any project files.
     result = subprocess.run([sys.executable, '-B', '-c', 'import server, mcp_server; '
                              'assert all((server.HOME / "static" / name).is_file() for name in server.STATIC.values())'],
-                            cwd=home, capture_output=True, timeout=12, check=False)
+                            cwd=home, stdin=subprocess.DEVNULL, capture_output=True, timeout=12, check=False)
     if result.returncode:
         sys.stderr.buffer.write(result.stderr)
-        raise UpdateError('새 버전을 시작할 수 없어 현재 버전을 유지했습니다.')
+        raise UpdateError(msg('the_new_version_could_not_start_the'))
 
 
 def git_program_snapshot(home, output, ref):
@@ -604,14 +622,14 @@ def git_fast_forward(home, tag, remote, workspace, protected, validate, verified
     validate(candidate)
     if (install_source(home) != ('git', remote) or git(home, 'rev-parse', 'HEAD').stdout.strip() != old
             or git(home, 'symbolic-ref', 'HEAD').stdout.strip() != branch):
-        raise UpdateError('업데이트를 준비하는 동안 Git 상태가 바뀌었습니다. 변경을 확인해 주세요.')
+        raise UpdateError(msg('the_git_state_changed_while_preparing_the'))
     prior = git_program_snapshot(home, workspace / 'previous', old)
     for name in git(home, 'diff', '--name-only', '-z', old, target).stdout.split('\0'):
         if not name:
             continue
         path = home / name
         if any(path.is_relative_to(root) or root.is_relative_to(path) for root in protected):
-            raise UpdateError('릴리스 파일이 프로젝트 설정이나 상태와 겹칩니다.')
+            raise UpdateError(msg('a_release_file_overlaps_with_project_settings'))
     git(home, 'merge', '--ff-only', '--no-overwrite-ignore', '--', target)
     return prior
 
@@ -627,7 +645,7 @@ def update_install(state, release, workspace, protected, args):
             worker, ready = start_worker(program, args, ipc, 0, False)
             finish_worker(worker)
             if ready['version'] != release['tag'][1:]:
-                raise UpdateError('Git 릴리스가 올바른 버전으로 시작되지 않았습니다.')
+                raise UpdateError(msg('the_git_release_did_not_start_with'))
         yield git_fast_forward(home, release['tag'], remote, workspace, protected, validate, state.cached_git(release, remote))
         return
     staged, names = stage_release(state, release, workspace)
@@ -663,17 +681,17 @@ def install_lease(root):
                 return False
 
         if not claim(0):
-            raise UpdateError('이 설치 폴더의 허브가 업데이트 중입니다. 잠시 뒤 다시 열어 주세요.')
+            raise UpdateError(msg('the_hub_in_this_installation_folder_is'))
         try:
             slot = next((index for index in range(1, 65) if claim(index)), None)
             if slot is None:
-                raise UpdateError('이 설치 폴더에서 열린 허브가 너무 많습니다. 다른 창을 닫고 다시 열어 주세요.')
+                raise UpdateError(msg('too_many_hub_instances_are_open_from'))
         finally:
             change(0, 1, False)
 
         @contextmanager
         def replacing():
-            message = '같은 설치 폴더로 실행 중인 다른 허브를 종료한 뒤 다시 업데이트해 주세요.'
+            message = msg('close_other_hubs_running_from_this_installation')
             if not claim(0):
                 raise UpdateError(message)
             change(slot, 1, False)
@@ -723,9 +741,9 @@ def start_worker(program, args, ipc, port, updates_enabled):
             if ready and healthy(ready['port'], ready['version']):
                 return process, ready
             if process.poll() is not None:
-                raise UpdateError('허브가 시작되지 않았습니다. 실행 창을 확인해 주세요.')
+                raise UpdateError(msg('the_hub_did_not_start_check_the'))
             time.sleep(0.05)
-        raise UpdateError('허브가 제시간에 시작되지 않았습니다.')
+        raise UpdateError(msg('the_hub_did_not_start_in_time'))
     except BaseException:
         finish_worker(process)
         raise
@@ -780,16 +798,15 @@ def supervise(args, state_dir, protected, open_browser):
                         ready = boot(state.home)
                         if (not ready or ready['version'] != release['tag'][1:]):
                             finish_worker(process)
-                            raise UpdateError('새 버전이 올바르게 시작되지 않았습니다.')
+                            raise UpdateError(msg('the_new_version_did_not_start_correctly'))
                     state.current = ready['version']
                 except (OSError, ValueError, RuntimeError, BadZipFile, subprocess.SubprocessError) as exc:
                     if prior is not None:
                         retained.enter_context(scratch.pop_all())
                         active = prior
-                    detail = str(exc) if isinstance(exc, UpdateError) else '실행 창을 확인해 주세요.'
-                    if prior is not None:
-                        detail += ' Git 브랜치는 새 태그로 이동했습니다. 이전 버전으로 임시 실행합니다.'
-                    state.save(error=f'업데이트하지 못했습니다. {detail}', failed=release['tag'])
+                    detail = exc.message if isinstance(exc, UpdateError) else msg('check_the_launcher_window')
+                    error = msg('could_not_update_with_previous_version', p1=detail) if prior is not None else msg('could_not_update', p1=detail)
+                    state.save(error=error, failed=release['tag'])
                     print(f'GameAssetHub update: {exc}', file=sys.stderr, flush=True)
                     boot(active, with_updates=active == state.home)
 

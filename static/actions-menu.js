@@ -1,3 +1,4 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, errorText, live, labelNode} from './i18n.js';
 const iconPaths = {
   grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   list: 'M4 6h16M4 12h16M4 18h16',
@@ -42,8 +43,16 @@ const iconPaths = {
   repeat: 'M4 10V6h15m-3-3 3 3-3 3m4 5v4H5m3-3-3 3 3 3',
   reset: 'M4 11a8 8 0 1 1 2 7m-2-7V5m0 6h6',
   camera: 'M3 8h4l2-3h6l2 3h4v11H3zM15 13a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
-  wire: 'm12 3 9 16H3zM7.5 11h9L12 19z',
-  layers: 'm12 3 9 5-9 5-9-5zm-9 9 9 5 9-5m-18 4 9 5 9-5',
+  wire: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM9 3c-3 4-3 14 0 18M3 8h18M3 16h18',
+  square: 'M4 4h16v16H4z',
+  checker: 'M2 2h12v12H2zM8 3h5v5H8zM3 8h5v5H3z',
+  xray: 'M3 3h12v12H3zM9 9h12v12H9z',
+  thumbsUp: 'M7 10H3v10h4zm0 9 3 1h8a2 2 0 0 0 2-1.6l1-6A2 2 0 0 0 19 10h-5l.6-3.2C15 5 14 4 12.7 4L7 11',
+  normal: 'm3 17 9 4 9-4-9-4zM12 17V3m-4 4 4-4 4 4',
+  none: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM6 18 18 6',
+  send: 'M22 2 2 10l8 4 4 8 8-20ZM10 14 22 2',
+  save: 'M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-8h8v8',
+  check: 'm4 12 5 5L20 6',
   person: 'M14 4a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM5 9h14m-7 0v6m0 0-4 6m4-6 4 6',
   sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2',
   moon: 'M19 15a8 8 0 0 1-10-10 8 8 0 1 0 10 10z',
@@ -60,19 +69,25 @@ const iconPaths = {
 export function hubIcon(name) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', name === 'settings' ? '-1 1 26 27' : '0 0 24 24');
+  svg.setAttribute('viewBox', name === 'checker' ? '0 0 16 16' : name === 'settings' ? '-1 1 26 27' : '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', 'hub-icon');
   const path = document.createElementNS(ns, 'path');
   path.setAttribute('d', iconPaths[name]);
+  if (name === 'checker') {
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute('fill-rule', 'evenodd');
+    path.setAttribute('stroke', 'none');
+    path.setAttribute('shape-rendering', 'crispEdges');
+  }
   svg.append(path);
   return svg;
 }
 
 export function setIconButton(button, name, label, title = label) {
   button.classList.add('icon-button');
-  button.setAttribute('aria-label', label);
-  button.title = title;
+  $attr(button, 'aria-label', label);
+  $prop(button, 'title', title);
   button.replaceChildren(hubIcon(name));
   return button;
 }
@@ -82,7 +97,7 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
   const dialog = document.getElementById('shortcut-help');
   const helpList = dialog.querySelector('dl');
   const menu = document.createElement('div'); menu.className = 'asset-menu'; menu.role = 'menu';
-  menu.setAttribute('aria-label', '애셋 동작'); menu.tabIndex = -1; menu.hidden = true;
+  $attr(menu, 'aria-label', $t('asset_actions')); menu.tabIndex = -1; menu.hidden = true;
   document.body.append(menu);
   const targets = new WeakMap();
   let opener, contextRequest, menuTicket = 0;
@@ -90,15 +105,18 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     const definition = actions.get(id);
     const ctx = {...getContext(), ...context};
     if (!definition || definition.when && !definition.when(ctx)) return false;
-    try { Promise.resolve(definition.run(ctx)).catch(error => notify(error.message, true)); }
-    catch (error) { notify(error.message, true); }
+    try { Promise.resolve(definition.run(ctx)).catch(error => notify(errorText(error), true)); }
+    catch (error) { notify(errorText(error), true); }
     return true;
   }
   function bind(button, id, context) {
     const def = actions.get(id);
     button.type = 'button'; button.dataset.action = id;
-    if (!button.textContent && !button.classList.contains('icon-button')) button.textContent = def.label;
-    if (def.key) { button.title ||= `${def.label} (${def.key})`; button.setAttribute('aria-keyshortcuts', def.aria ?? def.key); }
+    if (!button.textContent && !button.classList.contains('icon-button')) $text(button, def.label);
+    if (def.key) {
+      if (!button.title) $prop(button, 'title', live(() => `${def.label} (${def.key})`));
+      button.setAttribute('aria-keyshortcuts', def.aria ?? def.key);
+    }
     button.onclick = () => invoke(id, context);
     return button;
   }
@@ -106,6 +124,7 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     if (menu.hidden) return;
     menu.hidden = true; menu.replaceChildren(); contextRequest?.abort(); menuTicket++;
     const button = opener; opener = null;
+    if (button?.hasAttribute('aria-expanded')) button.setAttribute('aria-expanded', 'false');
     if (restore && button?.isConnected) button.focus({preventScroll: true});
   }
   function place(x, y) {
@@ -114,7 +133,8 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     menu.style.top = `${Math.max(6, Math.min(y, innerHeight - rect.height - 6))}px`;
   }
   async function openMenu(target, x, y) {
-    hideMenu(false); opener = target; menu.hidden = false; menu.textContent = '동작을 읽는 중…';
+    hideMenu(false); opener = target; menu.hidden = false; $text(menu, $t('loading_actions'));
+    if (target.hasAttribute('aria-expanded')) target.setAttribute('aria-expanded', 'true');
     const ticket = ++menuTicket;
     contextRequest = new AbortController();
     place(x, y); menu.focus({preventScroll: true});
@@ -125,12 +145,12 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
         const node = document.createElement('button'); node.type = 'button'; node.role = 'menuitem'; node.tabIndex = -1;
         const definition = actions.get(id);
         if (definition.icon) node.append(hubIcon(definition.icon));
-        node.append(label ?? definition.label);
+        node.append(labelNode(label ?? definition.label));
         node.onclick = () => { hideMenu(); invoke(id, context); }; return node;
       });
       menu.replaceChildren(...rows); place(x, y); (rows[0] ?? menu).focus({preventScroll: true});
     } catch (error) {
-      if (ticket === menuTicket) { hideMenu(); notify(error.message, true); }
+      if (ticket === menuTicket) { hideMenu(); notify(errorText(error), true); }
     }
   }
   function watch(target, context, trigger) {
@@ -138,7 +158,9 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     if (trigger) {
       targets.set(trigger, context);
       trigger.setAttribute('aria-haspopup', 'menu');
+      trigger.setAttribute('aria-expanded', 'false');
       trigger.onclick = () => {
+        if (opener === trigger) { hideMenu(); return; }
         const {left, bottom} = trigger.getBoundingClientRect();
         openMenu(trigger, left, bottom);
       };
@@ -153,13 +175,15 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     const content = document.createDocumentFragment();
     for (const {key, label, scope} of actions.values()) if (key) {
       const term = document.createElement('dt'), description = document.createElement('dd');
-      term.textContent = key; description.textContent = label + (scope ? ` · ${scope}` : '');
+      $text(term, key); $text(description, scope ? live(() => `${label} · ${scope}`) : label);
       content.append(term, description);
     }
     helpList.replaceChildren(content); dialog.showModal();
   }
   dialog.querySelector('button').onclick = () => dialog.close();
-  document.addEventListener('pointerdown', event => { if (!menu.contains(event.target)) hideMenu(); });
+  document.addEventListener('pointerdown', event => {
+    if (!menu.contains(event.target) && !opener?.contains(event.target)) hideMenu();
+  });
   window.addEventListener('resize', () => hideMenu());
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;

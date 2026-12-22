@@ -1,3 +1,6 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
+  locale as $locale, initLanguage, apiError, bound, joined, message, MessageError as $MessageError, errorText,
+  refreshLanguagePacks, languagePacks, blockedLanguage} from './i18n.js';
 import {makeAudioDeck, makeCompare} from './review-media.js';
 import {makeImageStudio} from './image-studio.js';
 import {hubIcon, makeActions, setIconButton} from './actions-menu.js';
@@ -7,16 +10,17 @@ import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
-import {lockRound, requestPictures, roundBadge, roundPresentation, sentRound} from './review-round.js';
+import {lockRound, optionRecommendation, requestPictures, roundBadge, roundLabel, roundPresentation, sentRound} from './review-round.js';
 import {makeUpdates} from './updates.js';
 
 const $ = id => document.getElementById(id);
-const stageNames = {concept: '콘셉트', tripo: 'Tripo', blender: 'Blender', render: '렌더', audio: '오디오', ue: 'UE연동'};
-const statuses = {unreviewed: '미검토', approved: '승인', changes: '수정요청', hold: '보류'};
-const categoryNames = {Props: '소품', Monsters: '몬스터', Character: '캐릭터', Environment: '환경', UI: 'UI',
-  Concept: '콘셉트', Fx: '이펙트', SourceAudio: '오디오', ArtDocs: '아트 문서', Tripo: 'Tripo 받은 파일함', Other: '기타 소스'};
+await initLanguage(preference);
+const stageNames = {concept: $t('concept'), tripo: $t('ai_generation'), blender: 'Blender', render: $t('render'), audio: $t('audio'), engine: $t('engine_integration')};
+const statuses = {unreviewed: $t('unreviewed'), approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
+const categoryNames = {Props: $t('props'), Monsters: $t('monsters'), Character: $t('characters'), Environment: $t('environment'), UI: 'UI',
+  Concept: $t('concept'), Fx: $t('effects'), SourceAudio: $t('audio'), ArtDocs: $t('art_documents'), Tripo: $t('ai_generation_inbox'), Other: $t('other_sources')};
 const reviewOrder = ['changes', 'approved', 'hold', 'unreviewed'];
-const kinds = {'': '전체', model: '3D', image: '이미지', audio: '오디오', video: '비디오', text: '문서'};
+const kinds = {'': $t('all'), model: '3D', image: $t('images'), audio: $t('audio'), video: $t('video'), text: $t('documents')};
 const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', starred: false, members: null};
 const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
 const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
@@ -26,12 +30,12 @@ let assets = [], assetById = new Map(), collection;
 let selectedId = null, detail = null, selectedFile = null, detailSeq = 0, detailRead;
 let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
 let batchWriting = new Set(), toastTimer, currentRead;
-let ueEnabled = false, markupPrefix;
+let engine, markupPrefix;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (text !== undefined) $text(node, text);
   return node;
 }
 function button(text, click, className) {
@@ -39,21 +43,53 @@ function button(text, click, className) {
   node.type = 'button'; node.onclick = click;
   return node;
 }
-function opt(value, text) { return new Option(text, value); }
+function opt(value, text) { return $option(value, text); }
 function pressed(node, value) { node.setAttribute('aria-pressed', String(value)); }
 function dot(status) {
   const node = el('i', 'status-dot');
   node.dataset.status = status;
-  node.title = statuses[status] ?? status;
+  $prop(node, 'title', statuses[status] ?? status);
   return node;
 }
 function fileURL(path, stamp) {
   return '/api/file/' + path.split('/').map(encodeURIComponent).join('/') + (stamp ? `?v=${stamp}` : '');
 }
+let pageBuild, buildCheck;
+const buildNotice = $('build-notice');
+buildNotice.oncancel = event => event.preventDefault();
+$('build-reload').onclick = () => location.reload();
+
+function showBuildNotice(restart) {
+  $text($('build-notice-title'), $t(restart ? 'restart_the_hub' : 'reload_this_page'));
+  $text($('build-notice-message'), $t(restart ? 'hub_files_changed_restart' : 'hub_restarted_reload'));
+  if (!buildNotice.open) buildNotice.showModal();
+}
+
+function checkBuild() {
+  return buildCheck ??= (async () => {
+    const response = await fetch('/api/build', {cache: 'no-store', signal: AbortSignal.timeout(4000)});
+    if (response.status === 404) { showBuildNotice(true); return; }
+    if (!response.ok) return;
+    const {started, current} = await response.json();
+    if (started !== current) showBuildNotice(true);
+    else if (pageBuild && pageBuild !== started) showBuildNotice(false);
+    pageBuild ??= started;
+  })().catch(() => { /* Offline is not evidence of a version mismatch. */ }).finally(() => { buildCheck = null; });
+}
+
+const initialBuild = checkBuild();
+window.addEventListener('focus', checkBuild);
+setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
+
 async function api(path, options, onResponse) {
+  await initialBuild;
+  if (buildNotice.open) throw new DOMException('', 'AbortError');
   const response = await fetch(path, options);
+  const started = response.headers.get('X-Asset-Hub-Build');
+  if (response.status === 404 || (pageBuild && started && started !== pageBuild)) await checkBuild();
+  if (buildNotice.open) throw new DOMException('', 'AbortError');
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error ?? `요청 실패 (${response.status})`);
+  if (!response.ok) throw apiError(data, response.status);
   onResponse?.(response.headers);
   return data;
 }
@@ -61,13 +97,13 @@ const jsonPost = data => ({method: 'POST', headers: {'X-Asset-Hub': '1', 'Conten
 function notify(text, error = false) {
   const toast = $('toast');
   clearTimeout(toastTimer);
-  toast.textContent = text; toast.dataset.error = error; toast.hidden = false;
-  $('announcement').textContent = text;
+  $text(toast, text); toast.dataset.error = error; toast.hidden = false;
+  $text($('announcement'), text);
   toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 6500 : 3500);
 }
 async function copy(text, message) {
   try { await navigator.clipboard.writeText(text); notify(message); return true; }
-  catch { notify('클립보드 권한이 없습니다. 텍스트를 직접 복사하세요.', true); return false; }
+  catch { notify($t('clipboard_access_is_unavailable_copy_the_text'), true); return false; }
 }
 const compare = makeCompare(fileURL, notify, el, button);
 const audio = makeAudioDeck(fileURL, notify);
@@ -119,8 +155,8 @@ const studio = makeImageStudio({
     }
     if (mode === 'new_version') {
       compare.hold(file);
-      notify('새 버전을 저장했습니다. 새 버전에서 비교를 누르면 원본과 비교할 수 있습니다.');
-    } else notify('원본 이미지를 교체했습니다.');
+      notify($t('new_version_saved_choose_compare_on_the'));
+    } else notify($t('original_image_replaced'));
   },
 });
 function previewImage() { return selectedFile?.kind === 'image' ? selectedFile : images()[0]; }
@@ -135,7 +171,7 @@ function openImage(file = previewImage(), drawing = false) {
 let inboxSketch = null, inspectorSketch = null;
 function openSketch(blob, file, kind, label) {
   const id = attachmentOwner(file);
-  if (id) studio.open([{name: `${file.name} · ${label}`, blob, attachment: {kind, source: file.path}}], null, id, true);
+  if (id) studio.open([{name: $live(() => `${file.name} · ${label}`), blob, attachment: {kind, source: file.path}}], null, id, true);
 }
 
 const modelDialog = $('model-dialog');
@@ -176,48 +212,45 @@ function closeTop(modal) {
   else modal.close();
 }
 const actionRegistry = makeActions([
-  {id: 'find', label: '검색으로 이동', key: '/', run: () => $('search').focus()},
-  {id: 'palette', label: '동작 찾기', key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
+  {id: 'find', label: $t('go_to_search'), key: '/', run: () => $('search').focus()},
+  {id: 'palette', label: $t('find_actions'), key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
     run: () => batchTools.openPalette()},
-  {id: 'view-toggle', label: '그리드 / 목록 전환', run: () => browser.toggleView()},
-  {id: 'navigate-folder', label: '폴더 들어가기', icon: 'folder', run: ({path}) => browser.openFolder(path)},
-  {id: 'lightbox', label: '이미지 크게 보기', when: () => Boolean(previewImage()), run: () => openImage()},
-  {id: 'draw', label: '그리기 / 수정 스튜디오 열기', when: () => Boolean(previewImage()), run: () => openImage(previewImage(), true)},
-  {id: 'model-expand', label: '3D 크게 보기', when: modelActive, run: largePreview},
-  {id: 'zip', label: 'ZIP 내보내기', when: () => deliveryAvailable('zip'), run: () => batchTools.run('zip')},
-  {id: 'contact', label: '연락 시트 인쇄', when: () => deliveryAvailable('contact'), run: () => batchTools.run('contact')},
-  {id: 'duplicates', label: '정확한 중복 검사 (SHA-256)', when: () => deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
-  {id: 'large', label: '크게 보기', key: 'F', modal: true, when: ({modal, expand}) => Boolean(expand || (!modal || modal === modelDialog) && selectedFile?.previewable),
+  {id: 'view-toggle', label: $t('switch_grid_list'), run: () => browser.toggleView()},
+  {id: 'navigate-folder', label: $t('open_folder'), icon: 'folder', run: ({path}) => browser.openFolder(path)},
+  {id: 'lightbox', label: $t('enlarge_image'), when: () => Boolean(previewImage()), run: () => openImage()},
+  {id: 'draw', label: $t('open_drawing_editing_studio'), when: () => Boolean(previewImage()), run: () => openImage(previewImage(), true)},
+  {id: 'model-expand', label: $t('enlarge_3d_preview'), when: modelActive, run: largePreview},
+  {id: 'zip', label: $t('export_zip'), when: () => deliveryAvailable('zip'), run: () => batchTools.run('zip')},
+  {id: 'contact', label: $t('print_contact_sheet'), when: () => deliveryAvailable('contact'), run: () => batchTools.run('contact')},
+  {id: 'duplicates', label: $t('find_exact_duplicates_sha_256'), when: () => deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
+  {id: 'large', label: $t('enlarge'), key: 'F', modal: true, when: ({modal, expand}) => Boolean(expand || (!modal || modal === modelDialog) && selectedFile?.previewable),
     run: ({expand}) => expand ? expand() : largePreview()},
-  {id: 'fit', label: '화면 맞춤', key: 'Shift+F', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
+  {id: 'fit', label: $t('fit_to_view'), key: 'Shift+F', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
     run: () => modelActive() ? stage.viewer().fit() : stage.resetImage()},
-  {id: 'reset', label: '시점 초기화', key: 'Home', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
+  {id: 'reset', label: $t('reset_view'), key: 'Home', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
     run: () => modelActive() ? stage.viewer().reset() : stage.resetImage()},
   ...['Front +Z', 'Back −Z', 'Left −X', 'Right +X', 'Top +Y', 'Bottom −Y', 'Iso'].map((label, index) => ({
-    id: `view${index}`, label, key: String(index + 1), scope: '3D 초점', modal: true,
+    id: `view${index}`, label, key: String(index + 1), scope: $t('focus_3d_view'), modal: true,
     when: ({target}) => modelActive() && viewerFocus(target), run: () => stage.viewer().pointCamera(index),
   })),
-  ...['a', 'b'].map((slot, index) => ({id: `deck-${slot}`, label: `${slot.toUpperCase()}로 전환`, key: slot.toUpperCase(), modal: true,
-    scope: '이미지 비교 / 오디오 데크', when: ({modal}) => modal?.id === 'compare' || !modal && audio.canSwitch(slot),
+  ...['a', 'b'].map((slot, index) => ({id: `deck-${slot}`, label: $t('switch_to', {p1: slot.toUpperCase()}), key: slot.toUpperCase(), modal: true,
+    scope: $t('compare_images_audio_decks'), when: ({modal}) => modal?.id === 'compare' || !modal && audio.canSwitch(slot),
     run: ({modal}) => modal?.id === 'compare' ? compare.switchTo(index) : (stage.video()?.pause(), audio.switchTo(slot)),
   })),
-  {id: 'play', label: '재생 / 일시 정지', key: 'Space', match: ' ', modal: true, scope: '미디어 / 3D 클립 초점',
+  {id: 'play', label: $t('play_pause'), key: 'Space', match: ' ', modal: true, scope: $t('focus_media_3d_clip'),
     when: ({target, play}) => Boolean(play || mediaFocus(target)), run: ({target, play}) => (play ?? mediaFocus(target).toggle)()},
-  {id: 'mute', label: '미디어 음소거', key: 'M', scope: '열린 오디오 / 비디오',
+  {id: 'mute', label: $t('mute_media'), key: 'M', scope: $t('open_audio_video'),
     when: ({target, mute}) => Boolean(mute || activeMute(target)), run: ({target, mute}) => (mute ?? activeMute(target))()},
-  {id: 'save-review', label: '리뷰 저장', key: 'Ctrl+Enter',
+  {id: 'save-review', label: $t('save_review'), key: 'Ctrl+Enter',
     when: ({save}) => Boolean(save || document.querySelector('#save-review:enabled')),
     run: ({save}) => save ? save() : $('save-review').click()},
-  {id: 'help', label: '단축키 도움말', key: '?', aria: 'Shift+/', modal: true,
+  {id: 'help', label: $t('keyboard_shortcut_help'), key: '?', aria: 'Shift+/', modal: true,
     when: ({modal}) => modal?.id !== 'shortcut-help', run: ({help}) => (help ?? actionRegistry.showHelp)()},
-  {id: 'open-file', label: '파일 열기', icon: 'external', run: ({id, file}) => openContextFile(id, file)},
-  {id: 'open-folder', label: '탐색기에서 폴더 열기', icon: 'folderOpen', run: ({path}) => action('folder', path)},
-  {id: 'reveal', label: '파일 위치', run: ({path}) => action('explorer', path)},
-  {id: 'copy-path', label: '경로 복사', icon: 'copy', run: ({path}) => copy(path, '경로를 복사했습니다.')},
-  ...['a', 'b'].map(slot => ({id: `pin-audio-${slot}`, label: `데크 ${slot.toUpperCase()}에 지정`, run: ({file}) => {
-    stage.video()?.pause(); audio.assign(slot, file);
-  }})),
-  {id: 'capture', label: 'PNG 캡처', icon: 'camera', run: async ({id, file}) => {
+  {id: 'open-file', label: $t('open_file'), icon: 'external', run: ({id, file}) => openContextFile(id, file)},
+  {id: 'open-folder', label: $t('open_folder_in_file_explorer'), icon: 'folderOpen', run: ({path}) => action('folder', path)},
+  {id: 'reveal', label: $t('file_location'), run: ({path}) => action('explorer', path)},
+  {id: 'copy-path', label: $t('copy_path'), icon: 'copy', run: ({path}) => copy(path, $t('path_copied'))},
+  {id: 'capture', label: $t('capture_png'), icon: 'camera', run: async ({id, file}) => {
     if (selectedFile?.path !== file.path) await jumpToAsset(id, file.path);
     await currentRead;
     if (selectedFile?.path !== file.path || !modelActive()) return;
@@ -242,11 +275,11 @@ function deliveryAvailable(kind) {
 function deliveryScope(kind) {
   const checked = browser.checked();
   if (kind === 'zip' && collection && !checked.length) {
-    return {data: {collection_id: collection.id}, label: `모음: ${collection.name} · ${collection.asset_ids.length}개 애셋`};
+    return {data: {collection_id: collection.id}, label: $t('collection_assets', {p1: collection.name, p2: collection.asset_ids.length})};
   }
   const list = checked.length ? checked : kind === 'zip' && selectedFile ? [selectedFile] : browser.visible();
   if (!list.length) return null;
-  return {files: list, data: {file_paths: list.map(file => file.path)}, label: `${checked.length ? '선택' : '현재'} 파일 ${list.length}개`};
+  return {files: list, data: {file_paths: list.map(file => file.path)}, label: $t('files', {p1: checked.length ? $t('selected') : $t('current'), p2: list.length})};
 }
 function snapshotFilter() {
   return {query: $('search').value, category: filters.category, status: [...filters.reviews][0] ?? '',
@@ -256,6 +289,7 @@ function snapshotFilter() {
 function setFilter(filter) {
   filters.category = filter.category; filters.kind = filter.type; filters.starred = filter.starred;
   filters.reviews = new Set(filter.status ? [filter.status] : []); filters.stages = new Set(filter.stages);
+  if (!engine) filters.stages.delete('engine');
   $('search').value = filter.query; browser.setSort(filter.sort); $('category-filter').value = filter.category;
   renderFilters();
 }
@@ -276,7 +310,7 @@ function clearFilters() {
 }
 async function jumpToAsset(id, path, reset = true) {
   const asset = assetById.get(id);
-  if (!path && !asset?.folder) { notify('파일이나 애셋이 보관함에 없습니다. 새로고침하세요.', true); return; }
+  if (!path && !asset?.folder) { notify($t('the_file_or_asset_isnt_in_the'), true); return; }
   if (reset && (narrowed() || $('search').value)) setFilter({...defaultFilter, sort: browser.sort()});
   if (reset && collection && !filters.members.has(id)) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
   if ($('search-scope').value === 'all') $('search-scope').value = 'current';
@@ -315,7 +349,7 @@ async function openReviewPicture(id, fallback, path, dock) {
     }
     return file;
   } catch (error) {
-    if (!signal.aborted) notify(error.message, true);
+    if (!signal.aborted) notify(errorText(error), true);
   }
 }
 $('review-return').onclick = async () => {
@@ -355,11 +389,9 @@ async function contextItems({id, file, folder}, signal) {
   const choices = [
     {id: 'open-file', context: {id, file}},
     {id: 'open-folder', context: {path: file.folder}},
-    ...(result ? [{id: 'copy-path', label: '절대 경로 복사', context: {path: result.absolute}}] : []),
-    {id: 'copy-path', label: '저장소 상대 경로 복사', context: {path}},
-    ...(result?.unreal ?? []).map(path => ({id: 'copy-path', label: `복사: ${path}`, context: {path}})),
+    ...(result ? [{id: 'copy-path', label: $t('copy_absolute_path'), context: {path: result.absolute}}] : []),
+    {id: 'copy-path', label: $t('copy_repository_relative_path'), context: {path}},
   ];
-  if (file?.kind === 'audio') for (const slot of ['a', 'b']) choices.push({id: `pin-audio-${slot}`, context: {file}});
   if (file?.kind === 'model') choices.push({id: 'capture', context: {id, file}});
   return choices;
 }
@@ -377,7 +409,7 @@ function fileMatches(file, asset, terms) {
       filters.kind && (file.kind === 'blend' ? 'model' : file.kind) !== filters.kind ||
       filters.starred && !asset?.starred ||
       filters.reviews.size && !filters.reviews.has(asset?.status ?? 'unreviewed') ||
-      [...filters.stages].some(stage => !(stage === 'ue' ? asset?.stages : file.stages)?.includes(stage))) return false;
+      [...filters.stages].some(stage => !(stage === 'engine' ? asset?.stages : file.stages)?.includes(stage))) return false;
   if (!terms.length) return true;
   const label = `${file.path} ${asset?.search ?? ''}`.toLocaleLowerCase();
   return terms.every(term => label.includes(term));
@@ -389,20 +421,20 @@ function renderFilters() {
     ['review-filters', statuses, filters.reviews, value => { filters.reviews = filters.reviews.has(value) ? new Set() : new Set([value]); }],
   ]) {
     const group = $(id), focus = group.contains(document.activeElement) ? document.activeElement.dataset.value : null;
-    group.replaceChildren(...Object.entries(entries).filter(([value]) => value !== 'ue' || ueEnabled).map(([value, name]) => {
+    group.replaceChildren(...Object.entries(entries).filter(([value]) => value !== 'engine' || engine).map(([value, name]) => {
       const choice = button(name, () => { change(value); renderFilters(); browser.paint(); });
       choice.dataset.value = value; pressed(choice, current instanceof Set ? current.has(value) : current === value); return choice;
     }));
     if (focus !== null) group.querySelector(`[data-value="${CSS.escape(focus)}"]`)?.focus();
   }
   pressed($('star-filter'), filters.starred);
-  $('filter-button').textContent = narrowed() && !collection ? '필터 ● ▾' : '필터 ▾';
+  $text($('filter-button'), narrowed() && !collection ? $t('filters') : $t('filters_2'));
 }
 function syncSelection() {
   const files = browser.checked(), ids = batchIds(), bar = $('batch-bar');
   bar.hidden = !files.length;
   $('batch-compare').hidden = !isComparePair(files);
-  $('batch-count').textContent = `${files.length} 파일 · ${ids.length} 애셋`;
+  $text($('batch-count'), $t('files_assets', {p1: files.length, p2: ids.length}));
   for (const id of ['batch-status', 'batch-tag', 'batch-add-tag', 'batch-remove-tag', 'batch-star', 'batch-unstar', 'batch-copy']) $(id).disabled = !ids.length;
   $('select-filtered').disabled = !browser.visible().length;
   updateDelivery();
@@ -415,9 +447,9 @@ let recents = parseRecents();
 function renderRail() {
   const favorite = assets.filter(asset => asset.starred);
   $('favorites-list').replaceChildren(...favorite.map(asset => button(asset.name, () => jumpToAsset(asset.id), 'quiet')));
-  if (!favorite.length) $('favorites-list').append(el('p', 'section-info', '즐겨찾기 없음'));
+  if (!favorite.length) $('favorites-list').append(el('p', 'section-info', $t('no_favorites')));
   $('recent-list').replaceChildren(...recents.map(item => button(item.name, () => jumpToAsset(item.asset_id, item.path), 'quiet')));
-  if (!recents.length) $('recent-list').append(el('p', 'section-info', '최근 선택 없음'));
+  if (!recents.length) $('recent-list').append(el('p', 'section-info', $t('no_recent_selections')));
 }
 function modelContext(file, local, signal) {
   if (assetById.has(file.asset_id)) {
@@ -456,7 +488,7 @@ async function selectEntry(file, folder, local) {
   updateDelivery();
   inspector.show(file, folder, local, pending);
   currentRead = stage.show(file, folder, local, pending.catch(() => null)).catch(error => {
-    if (seq === detailSeq) notify(error.message, true);
+    if (seq === detailSeq) notify(errorText(error), true);
   });
   detailRead = pending.then(data => {
     if (seq === detailSeq) {
@@ -478,8 +510,8 @@ const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
 const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner,
   compare: compare.control, candidates: comparisonCandidates, action, jump: jumpToAsset,
   modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
-const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, linksSection, uploadSection,
-  stageNames, mutate: mutateReviews, action,
+const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, uploadSection,
+  stageNames, mutate: mutateReviews, action, getEngine: () => engine,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
 const batchTools = makeBatchTools({
   el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,
@@ -498,7 +530,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
   countsChanged(count) {
     unsentReviews = count;
     const stamp = $('review-save-status');
-    if (stamp?.dataset.saved === 'true') stamp.textContent = savedReviewMessage();
+    if (stamp?.dataset.saved === 'true') $text(stamp, savedReviewMessage());
   },
   jumpToAsset: (id, path) => jumpToAsset(id, path),
   openReviewPicture, currentPicture, revealInspector: () => setSide('right', true),
@@ -507,7 +539,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
     inspectorSketch = null;
     inboxSketch = row.asset_id;
     if (selectedFile?.kind === 'image') openImage(selectedFile, true);
-    else notify('각도를 잡고 연필 버튼으로 스케치한 뒤 저장하면 검토 카드로 돌아갑니다.');
+    else notify($t('set_the_angle_sketch_with_the_pencil'));
   },
   async onReviewSaved(id, saved) {
     drafts.delete(id); roundEdits.delete(id);
@@ -521,7 +553,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
   openAttachments: (entries, index, id) => attachments.openFiles(entries, index, id),
   dropZone,
 });
-function savedReviewMessage() { return `저장됨 · AI 전달 대기 ${unsentReviews}건`; }
+function savedReviewMessage() { return $t('saved_pending_delivery_to_ai', {p1: unsentReviews}); }
 async function refreshReviewStates() {
   const id = detail?.id, seq = detailSeq;
   if (id && !drafts.has(id) && !reviewWrite) {
@@ -545,27 +577,20 @@ async function readCatalog(reopen = false) {
     if (reviewWrite) await reviewWrite;
     if (ticket !== catalogSeq) return;
     const reviewRevision = aiDelivery.revision();
-    const data = await api('/api/assets');
+    const [data, tree] = await Promise.all([api('/api/assets'), api('/api/tree')]);
     if (ticket !== catalogSeq) return;
     aiDelivery.setCounts(data, reviewRevision);
     assets = data.assets; assetById = new Map(assets.map(asset => [asset.id, asset]));
     for (const asset of assets) updateSearch(asset);
     signature = data.signature; modelDetails.clear();
     $('disk-change').hidden = true;
-    document.title = data.title || 'GameAssetHub';
-    $('hub-title').textContent = document.title;
-    $('hub-title').title = document.title;
+    $prop(document, 'title', data.title || 'GameAssetHub');
+    $text($('hub-title'), document.title);
+    $prop($('hub-title'), 'title', document.title);
     markupPrefix = data.markup_prefix;
-    ueEnabled = data.ue_enabled;
-    const sync = $('sync-status');
-    sync.hidden = !ueEnabled;
-    sync.dataset.state = data.ue_sync;
-    sync.textContent = ({ready: 'R3 경로 명부 연결됨', invalid: 'ContentPaths.json 읽기 실패',
-      missing: 'R3 U0b 대기 중 (ContentPaths.json 미생성)', unconfigured: 'UE 경로 명부가 설정되지 않음'})[data.ue_sync] ?? '';
+    engine = data.engine;
     renderFilters();
-    const banner = $('catalog-banner'); banner.textContent = data.warnings.join(' · '); banner.hidden = !data.warnings.length;
-    const tree = await api('/api/tree');
-    if (ticket !== catalogSeq) return;
+    const banner = $('catalog-banner'); $text(banner, joined(data.warnings.map(message), ' · ')); banner.hidden = !data.warnings.length;
     browser.setTree(tree);
     renderRail();
     const location = browser.current();
@@ -574,8 +599,8 @@ async function readCatalog(reopen = false) {
     if (!location) applyDeepLink();
   } catch (error) {
     if (ticket !== catalogSeq) return;
-    if (!assets.length) $('grid').replaceChildren(el('div', 'empty', `보관함을 열지 못했습니다: ${error.message}`));
-    notify(error.message, true);
+    if (!assets.length) $('grid').replaceChildren(el('div', 'empty', $t('could_not_open_library', {p1: errorText(error)})));
+    notify(errorText(error), true);
   } finally {
     if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
   }
@@ -595,7 +620,7 @@ async function pollDisk() {
       reviewDiskRevision = result.review_revision;
     }
     const changed = result.signature !== signature;
-    if (changed && $('disk-change').hidden) $('announcement').textContent = $('disk-change').textContent;
+    if (changed && $('disk-change').hidden) $text($('announcement'), $('disk-change').textContent);
     $('disk-change').hidden = !changed;
     if (changed && $('auto-refresh').checked && !protectsInspector() && !uploadActive) await readCatalog(true);
   } catch { /* The next visible poll retries; keep any pending disk notice. */ }
@@ -605,6 +630,8 @@ function updateSearch(asset) {
   asset.search = [asset.id, asset.name, asset.folder, categoryNames[asset.category], ...asset.tags, ...asset.types,
     ...asset.stages.map(stage => stageNames[stage]), statuses[asset.status]].join(' ').toLocaleLowerCase();
 }
+window.addEventListener('hub-languagechange', () => assets.forEach(updateSearch));
+
 function applyReview(id, review) {
   const asset = assetById.get(id);
   if (!asset) return;
@@ -614,7 +641,7 @@ function applyReview(id, review) {
 }
 function reviewBusy() {
   if (!reviewWrite && !catalogReading) return false;
-  notify('앞선 읽기 또는 저장이 끝난 뒤 다시 시도하세요.');
+  notify($t('wait_for_the_current_load_or_save'));
   return true;
 }
 function queueReviewWrite(work) {
@@ -624,10 +651,10 @@ function queueReviewWrite(work) {
   return write;
 }
 function writeReview(work) {
-  return queueReviewWrite(work).catch(error => notify(error.message, true));
+  return queueReviewWrite(work).catch(error => notify(errorText(error), true));
 }
 async function changeAttachments(id, work, redraw = true) {
-  if (reviewWrite || catalogReading) throw new Error('앞선 읽기 또는 저장이 끝난 뒤 다시 시도하세요.');
+  if (reviewWrite || catalogReading) throw new $MessageError($t('wait_for_the_current_load_or_save'));
   return queueReviewWrite(async () => {
     const result = await work();
     const statusChanged = assetById.get(id)?.status !== result.review.status;
@@ -642,7 +669,7 @@ async function changeAttachments(id, work, redraw = true) {
       else {
         const list = $('review-markups'), stamp = $('review-save-status');
         if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
-        if (stamp && !draft) { stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage(); }
+        if (stamp && !draft) { stamp.dataset.saved = 'true'; $text(stamp, savedReviewMessage()); }
       }
     }
     if (statusChanged) await browser.refresh({choose: false});
@@ -651,7 +678,7 @@ async function changeAttachments(id, work, redraw = true) {
 }
 function mutateReviews(ids, fields) {
   if (!ids.length || reviewBusy()) return;
-  if (ids.some(id => drafts.has(id))) { notify('선택한 애셋의 리뷰 초안을 먼저 저장하세요.', true); return; }
+  if (ids.some(id => drafts.has(id))) { notify($t('save_the_selected_assets_review_draft_first'), true); return; }
   batchWriting = new Set(ids);
   if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
   return writeReview(async () => {
@@ -663,7 +690,7 @@ function mutateReviews(ids, fields) {
         detail.review = reviews[detail.id]; inspector.updateReview(detail);
       }
       await browser.refresh({choose: false}); renderRail();
-      notify(updated ? `리뷰 ${updated}개를 변경했습니다.` : '변경할 항목이 없습니다.');
+      notify(message(result.warning) || (updated ? $t('reviews_updated', {p1: updated}) : $t('nothing_to_change')), Boolean(result.warning));
       return true;
     } finally {
       batchWriting.clear();
@@ -673,7 +700,7 @@ function mutateReviews(ids, fields) {
 }
 async function action(name, path) {
   try { await api('/api/action', jsonPost({action: name, path})); }
-  catch (error) { notify(error.message, true); }
+  catch (error) { notify(errorText(error), true); }
 }
 function section(title, corner) {
   const box = el('section', 'inspector-section'), head = el('div', 'section-head');
@@ -690,30 +717,30 @@ function reviewExtra(title, ...content) {
 function pastReviewRounds(history, pictures) {
   const rounds = (history ?? []).filter(entry => entry.kind === 'round');
   if (!rounds.length) return null;
-  const past = reviewExtra(`이전 검토 · ${rounds.length}건`);
+  const past = reviewExtra($t('previous_reviews', {p1: rounds.length}));
   past.classList.add('review-round-history');
   for (const entry of rounds.reverse()) {
     const request = entry.review_request, choice = entry.choice;
     const stamp = entry.updated_at || request?.requested_at || entry.archived_at;
-    const day = new Date(stamp).toLocaleString('ko-KR');
-    const round = reviewExtra(entry.round_state ? `판 ${entry.round_state.round} · ${entry.round_state.label}` : `${statuses[entry.status]} · ${day}`);
+    const round = reviewExtra(entry.round_state ? roundLabel(entry.round_state) :
+      $live(() => `${statuses[entry.status]} · ${new Date(stamp).toLocaleString($locale())}`));
     if (entry.round_state) round.append(roundBadge(el, entry.round_state));
-    const view = pictures(request?.files), strip = view.strip();
-    if (strip) round.append(strip);
+    const view = pictures(request?.files);
+    const requestSection = request && view.request(request);
+    if (requestSection) round.append(requestSection);
     const delivered = sentRound({el, fileURL, pictures}, entry.sent_copy);
     if (delivered) round.append(delivered);
-    if (request?.summary) round.append(view.text('p', '', `AI 요청: ${request.summary}`));
-    if (request?.question) round.append(view.text('p', '', request.question));
     const notes = choice?.option_notes ?? {};
     for (const {key, label} of request?.options ?? []) {
       const note = Object.hasOwn(notes, key) ? notes[key] : '';
       const selected = choice?.picked?.includes(key), recommended = request.recommended?.includes(key);
-      const option = view.text('p', '', `${key} ${label} (${selected ? '선택' : '미선택'}${recommended ? ', 추천' : ''})`);
+      const option = view.text('p', '', `${label} (${selected ? $t('selected') : $t('not_selected')})`);
+      if (recommended) option.append(optionRecommendation(el));
       if (note) option.append(`: ${note}`);
       round.append(option);
     }
-    if (choice?.other || choice?.other_checked) round.append(el('p', '', `기타${choice.other ? `: ${choice.other}` : ' (선택)'}`));
-    if (choice?.reason) round.append(el('p', '', `이유: ${choice.reason}`));
+    if (choice?.other || choice?.other_checked) round.append(el('p', '', $t('other', {p1: choice.other ? `: ${choice.other}` : $t('selected_2')})));
+    if (choice?.reason) round.append(el('p', '', $t('reason', {p1: choice.reason})));
     if (entry.notes) round.append(previousReviewNote(el, entry.notes));
     if (entry.markups?.length) {
       const files = el('div', 'attachment-chips');
@@ -721,8 +748,8 @@ function pastReviewRounds(history, pictures) {
         const ref = `#${index + 1}`;
         const link = el('a', 'attachment-thumb'), image = el('img');
         link.href = fileURL(item.path); link.target = '_blank'; link.rel = 'noopener';
-        link.title = `${ref} ${item.note || '첨부 이미지 열기'}`;
-        image.src = link.href; image.alt = link.title; image.loading = 'lazy';
+        $prop(link, 'title', $live(() => `${ref} ${item.note || $t('open_attached_image')}`));
+        image.src = link.href; $prop(image, 'alt', link.title); image.loading = 'lazy';
         link.append(image); files.append(link);
       }
       round.append(files);
@@ -735,7 +762,8 @@ function pastReviewRounds(history, pictures) {
 function reviewSection(data) {
   const info = data.review.round_state, pictures = inspectorPictures(data);
   const past = pastReviewRounds(data.review.history, pictures);
-  const box = el('section', 'review-editor');
+  const box = el('section', 'review-editor'), extras = el('div', 'review-extras');
+  if (past) extras.append(past);
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
   const {locked, banner} = roundPresentation(info, info && roundEdits.get(data.id) === info.sent_at);
   if (banner) box.append(roundBadge(el, banner));
@@ -744,38 +772,41 @@ function reviewSection(data) {
   const req = shown.review_request;
   const answered = Boolean(info?.answered_at);
   const request = req && (info || req.requested_at && req.requested_at === shown.choice_requested_at) ? req : {};
-  const view = pictures(request.files), requestStrip = view.strip();
-  if (requestStrip) box.append(requestStrip);
-  if (request.summary) box.append(view.text('p', 'inbox-request-note', `AI 요청: ${request.summary}`));
+  const view = pictures(request.files), requestSection = view.request(request);
+  if (requestSection) box.append(requestSection);
+  const reply = el('section', 'review-answer');
+  reply.append(el('h3', 'review-heading', $t('my_answer')));
   if (locked) {
-    box.append(...view.lockedLinks(request));
-    box.append(lockRound(el, form, button('답변 고치기', () => {
+    reply.append(...view.lockedLinks(request.options));
+    reply.append(lockRound(el, form, button($t('edit_answer'), () => {
       roundEdits.set(data.id, info.sent_at);
       inspector.updateReview(data);
       choiceInput($('review-panel'))?.focus();
     }, 'quiet round-edit')));
   } else {
     const delivered = sentRound({el, fileURL, pictures}, data.review.sent_copy);
-    if (delivered) box.append(delivered);
-    box.append(form);
+    if (delivered) extras.append(delivered);
+    reply.append(form);
   }
+  box.append(reply);
   const draft = (!locked && drafts.get(data.id)) || {status: shown.status ?? 'unreviewed', notes: shown.notes ?? '',
     tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
     request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
   function remember() {
-    drafts.set(data.id, draft); stamp.dataset.saved = 'false'; stamp.textContent = '저장되지 않은 변경';
+    drafts.set(data.id, draft); stamp.dataset.saved = 'false'; $text(stamp, $t('unsaved_changes'));
   }
   const list = el('div', 'review-buttons');
-  list.role = 'group'; list.setAttribute('aria-label', '리뷰 상태');
+  list.role = 'group'; $attr(list, 'aria-label', $t('review_status'));
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
   const stamp = el('p', 'section-info');
   stamp.id = 'review-save-status'; stamp.role = 'status';
   stamp.dataset.saved = String(!drafts.has(data.id) && Boolean(draft.base_updated_at));
-  stamp.textContent = drafts.has(data.id) ? '저장되지 않은 변경' :
-    draft.base_updated_at ? savedReviewMessage() : '아직 저장하지 않음';
+  $text(stamp, drafts.has(data.id) ? $t('unsaved_changes') :
+    draft.base_updated_at ? savedReviewMessage() : $t('not_saved_yet'));
   const statusButtons = reviewOrder.map(key => {
     const node = button('', () => { draft.status = key; renderStatus(); remember(); });
-    node.append(dot(key), el('span', '', statuses[key])); node.dataset.status = key;
+    const indicator = dot(key); indicator.setAttribute('aria-hidden', 'true');
+    node.append(indicator, el('span', '', statuses[key])); node.dataset.status = key;
     return node;
   });
   function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
@@ -783,7 +814,7 @@ function reviewSection(data) {
   const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
   async function attachIntoChoice(files, key, caret) {
     const images = filterImageFiles(files);
-    if (!images.length) { notify('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)만 첨부할 수 있어요.', true); return; }
+    if (!images.length) { notify($t('only_png_jpeg_or_webp_images_up'), true); return; }
     const refs = [];
     remember();
     try {
@@ -793,11 +824,11 @@ function reviewSection(data) {
       }
       if (detail?.id === data.id && refs.length) {
         insertImageRef(choiceInput($('review-panel'), key), refs, caret);
-        notify(`사진 ${refs.join(', ')}을 첨부했어요.`);
+        notify($t('photos_attached', {p1: refs.join(', ')}));
       }
-    } catch (error) { notify(error.message, true); }
+    } catch (error) { notify(errorText(error), true); }
   }
-  tagInput.placeholder = '태그 추가 (예: 재질)'; tagInput.maxLength = 32; tagInput.setAttribute('aria-label', '리뷰 태그');
+  $prop(tagInput, 'placeholder', $t('add_tag_e_g_material')); tagInput.maxLength = 32; $attr(tagInput, 'aria-label', $t('review_tags'));
   tagInput.value = draft.pendingTag;
   tagInput.oninput = () => { draft.pendingTag = tagInput.value; remember(); };
   function renderTags() {
@@ -805,22 +836,23 @@ function reviewSection(data) {
       const remove = button(tag, () => {
         draft.tags = draft.tags.filter(t => t !== tag); renderTags(); remember();
       }, 'tag-remove icon-label');
-      remove.title = `${tag} 태그 삭제`; remove.setAttribute('aria-label', remove.title); remove.append(hubIcon('close'));
+      const label = $t('remove_tag', {p1: tag});
+      $prop(remove, 'title', label); $attr(remove, 'aria-label', label); remove.append(hubIcon('close'));
       return remove;
     }));
   }
   function addTag() {
     const tag = tagInput.value.trim();
     if (tag && !draft.tags.includes(tag)) {
-      if (draft.tags.length >= 16) { notify('태그는 16개까지 추가할 수 있습니다.'); return false; }
+      if (draft.tags.length >= 16) { notify($t('you_can_add_up_to_16_tags')); return false; }
       draft.tags.push(tag); renderTags(); remember();
     }
     draft.pendingTag = tagInput.value = '';
     return true;
   }
   tagInput.onkeydown = event => { if (event.key === 'Enter' && !event.ctrlKey && !event.isComposing) { event.preventDefault(); addTag(); } };
-  renderTags(); tagLine.append(tagInput, setIconButton(button('', addTag), 'add', '리뷰 태그 추가'));
-  const save = actionButton('리뷰 저장', 'save-review', {save: () => {
+  renderTags(); tagLine.append(tagInput, setIconButton(button('', addTag), 'add', $t('add_review_tag')));
+  const save = actionButton($t('save_review'), 'save-review', {save: () => {
     if (reviewBusy() || !addTag()) return;
     save.disabled = true;
     const focused = data.files.find(file => file.path === selectedFile?.path);
@@ -830,12 +862,6 @@ function reviewSection(data) {
       try {
         const saved = await api('/api/review', jsonPost({asset_id: data.id, ...sent}), headers => aiDelivery.setCounts({
           unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
-          pending_count: Number(headers.get('X-Asset-Hub-Pending-Count')),
-          inbox_count: Number(headers.get('X-Asset-Hub-Inbox-Count')),
-          inbox_waiting_count: Number(headers.get('X-Asset-Hub-Inbox-Waiting-Count')),
-          inbox_reviewed_count: Number(headers.get('X-Asset-Hub-Inbox-Reviewed-Count')),
-          inbox_sendable_count: Number(headers.get('X-Asset-Hub-Inbox-Sendable-Count')),
-          inbox_delivered_count: Number(headers.get('X-Asset-Hub-Inbox-Delivered-Count')),
           badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
         }));
         const currentChoice = choiceFields(draft);
@@ -846,19 +872,19 @@ function reviewSection(data) {
           currentChoice.used_precheck !== sent.used_precheck;
         draft.base_updated_at = saved.updated_at; data.review = saved;
         if (!changedInFlight) {
-          drafts.delete(data.id); roundEdits.delete(data.id); stamp.dataset.saved = 'true'; stamp.textContent = savedReviewMessage();
+          drafts.delete(data.id); roundEdits.delete(data.id); stamp.dataset.saved = 'true'; $text(stamp, savedReviewMessage());
         }
         applyReview(data.id, saved);
         if (!changedInFlight && data === detail) inspector.updateReview(data);
         await browser.refresh({choose: false}); renderRail();
-        notify('리뷰를 저장했습니다.');
+        notify(message(saved.warning) || $t('review_saved'), Boolean(saved.warning));
       } finally { save.disabled = false; }
     });
   }}, 'primary');
   save.id = 'save-review';
   const markups = el('div', 'review-markups'); markups.id = 'review-markups';
   attachments.render(markups, locked ? {...data, review: shown} : data, strip);
-  const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', '이 에셋 수정 지시 복사');
+  const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', $t('copy_this_assets_revision_instructions'));
   function startSketch(key, caret) {
     inboxSketch = null;
     remember();
@@ -871,7 +897,7 @@ function reviewSection(data) {
   }
   const attach = attachments.zone(data.id, () => startSketch(draft.activeField, null));
   const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: locked ? el : view.text,
-    sketch(key, caret) { if (!startSketch(key, caret)) notify('스케치할 사진이나 모델을 먼저 선택하세요.', true); },
+    sketch(key, caret) { if (!startSketch(key, caret)) notify($t('select_a_photo_or_model_to_sketch'), true); },
     remember() {
       if (draft.status === 'unreviewed' && (draft.reason.trim() || draft.otherChecked ||
           draft.picked.length || Object.values(draft.optionNotes).some(text => text.trim()))) {
@@ -882,24 +908,8 @@ function reviewSection(data) {
   form.append(list);
   if (draft.notes) form.append(previousReviewNote(el, draft.notes));
   form.append(strip, answer, markups);
-  if (!locked) form.append(save, stamp, reviewExtra('태그와 리뷰 도구', tags, tagLine, attach, handoff));
-  if (past) box.append(past);
-  return box;
-}
-function linksSection(data) {
-  if (!ueEnabled) return null;
-  const box = section('Unreal 연동', el('small', '', `${data.links.length}개 경로`));
-  if (!data.links.length) {
-    box.append(el('p', 'section-info', '현재 명부에서 이 애셋의 /Game 경로를 찾지 못했습니다.'));
-    return box;
-  }
-  const list = el('div', 'link-list');
-  for (const link of data.links) {
-    const row = el('div', 'link-row'), labels = el('div');
-    labels.append(el('code', '', link.path), el('small', '', `${link.source} · ${link.kind === 'directory' ? '폴더' : '패키지'} ${link.exists ? '있음' : '없음'}`));
-    row.append(dot(link.exists ? 'approved' : 'unreviewed'), labels); list.append(row);
-  }
-  box.append(list); return box;
+  if (!locked) form.append(save, stamp, reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff));
+  return {editor: box, extras};
 }
 function dropZone(node, receive) {
   const accept = e => e.dataTransfer?.types.includes('Files');
@@ -909,15 +919,15 @@ function dropZone(node, receive) {
 }
 function uploadSection(data, path) {
   const form = el('div', 'upload-target'), choose = el('select');
-  choose.setAttribute('aria-label', '가져올 폴더');
-  const targets = path ? [['folder', '현재 폴더']] : [];
-  if (data?.writable) targets.push(...(data.category === 'SourceAudio' ? [['root', '애셋 폴더'], ['audio', '가져온 클립 / Import']] :
-    [['work', '작업 / Work'], ['concept', '콘셉트 / Concept'], ['render', '렌더 / Renders'], ['export', '내보내기 / Export'], ['root', '애셋 폴더']]));
+  $attr(choose, 'aria-label', $t('import_destination'));
+  const targets = path ? [['folder', $t('current_folder')]] : [];
+  if (data?.writable) targets.push(...(data.category === 'SourceAudio' ? [['root', $t('asset_folder')], ['audio', $t('imported_clips_import')]] :
+    [['work', $t('work_work')], ['concept', $t('concept_concept')], ['render', $t('renders_renders')], ['export', $t('exports_export')], ['root', $t('asset_folder')]]));
   for (const [key, name] of targets) choose.append(opt(key, name));
   const fileInput = el('input'); fileInput.type = 'file'; fileInput.hidden = fileInput.multiple = true;
   const receive = files => ingest(files, choose.value === 'folder' ? {target: 'folder', path} : {target: choose.value, asset_id: data.id});
-  const select = setIconButton(button('', () => fileInput.click()), 'upload', '가져올 파일 선택');
-  const drop = button('선택한 하위 폴더로 파일 놓기', () => fileInput.click(), 'dropzone');
+  const select = setIconButton(button('', () => fileInput.click()), 'upload', $t('select_files_to_import'));
+  const drop = button($t('drop_files_in_the_selected_subfolder'), () => fileInput.click(), 'dropzone');
   fileInput.onchange = () => { receive([...fileInput.files]); fileInput.value = ''; };
   dropZone(drop, receive); form.append(choose, select, drop, fileInput);
   return form;
@@ -925,31 +935,158 @@ function uploadSection(data, path) {
 async function ingest(input, target) {
   const files = [...input];
   if (!files.length) return;
-  if (uploadActive) { notify('앞선 파일을 가져오는 중입니다.'); return; }
+  if (uploadActive) { notify($t('an_import_is_already_in_progress')); return; }
   uploadActive = true;
   const batch = target.target === 'inbox' ? {batch: files[0].name.replace(/\.[^.]+$/, '')} : {};
   let done = 0, renamed = 0, failures = [];
   try {
     for (const file of files) {
-      notify(`가져오는 중 ${done + failures.length + 1}/${files.length} · ${file.name}`);
+      notify($t('importing', {p1: done + failures.length + 1, p2: files.length, p3: file.name}));
       try {
         const result = await api('/api/upload?' + new URLSearchParams({...target, ...batch, filename: file.name}),
           {method: 'POST', body: file, headers: {'X-Asset-Hub': '1', 'Content-Type': 'application/octet-stream'}});
         done++; if (result.renamed) renamed++;
-      } catch (error) { failures.push(`${file.name}: ${error.message}`); }
+      } catch (error) { failures.push(`${file.name}: ${errorText(error)}`); }
     }
     if (done) await readCatalog(true);
-    notify(`${done}개 가져옴${renamed ? ` · 이름 충돌 ${renamed}개에 번호 추가` : ''}${failures.length ? ` · ${failures.join(' / ')}` : ''}`, Boolean(failures.length));
+    notify($t('imported', {p1: done, p2: renamed ? $t('renamed_to_avoid_conflicts', {p1: renamed}) : '', p3: failures.length ? ` · ${failures.join(' / ')}` : ''}), Boolean(failures.length));
   } finally { uploadActive = false; }
 }
 
-$('category-filter').append(opt('', '모든 카테고리'), ...Object.entries(categoryNames).map(([id, label]) => opt(id, label)));
+$('category-filter').append(opt('', $t('all_categories')), ...Object.entries(categoryNames).map(([id, label]) => opt(id, label)));
 $('category-filter').onchange = event => { filters.category = event.target.value; renderFilters(); browser.paint(); };
 $('clear-filters').onclick = clearFilters;
 function bindSettings(id, actionId) {
   const control = bind($(id), actionId), invoke = control.onclick;
   control.onclick = () => { $('settings-menu').hidePopover(); invoke(); };
 }
+const languageForm = $('language-create'), languageList = $('language-issues'), languageFeedback = $('language-feedback');
+let translationPath, languageBusy = false, announcedBlock;
+
+function announceLanguageBlock() {
+  const blocked = blockedLanguage();
+  const key = 'asset-hub-language-block-notice';
+  if (!blocked) {
+    announcedBlock = null;
+    try { sessionStorage.removeItem(key); } catch { /* Optional tab storage. */ }
+    return;
+  }
+  if (announcedBlock === blocked.code) return;
+  announcedBlock = blocked.code;
+  try {
+    if (sessionStorage.getItem(key) === blocked.code) return;
+    sessionStorage.setItem(key, blocked.code);
+  } catch { /* A single notice per page still works without storage. */ }
+  notify($t('language_blocked_notice', {p1: blocked.name}), true);
+}
+
+function paintLanguageIssues() {
+  const rows = languagePacks().filter(pack => pack.blocked).map(pack => {
+    const row = el('article');
+    row.append(el('strong', '', $t('language_blocked_option', {p1: pack.name})),
+      el('p', 'section-info', joined(pack.reasons.map(message), ' ')));
+    if (pack.can_export) row.append(button($t('language_export_updates'), event => languageAction(event.currentTarget, async () => {
+      showTranslationFile(await api('/api/settings/languages/export', jsonPost({code: pack.code})));
+      await loadLanguagePacks();
+    })));
+    return row;
+  });
+  languageList.replaceChildren(...rows);
+  languageList.hidden = !rows.length;
+}
+
+async function loadLanguagePacks() {
+  await refreshLanguagePacks();
+  paintLanguageIssues();
+}
+
+async function languageAction(control, action) {
+  if (languageBusy) return;
+  languageBusy = true; control.disabled = true; languageFeedback.hidden = true;
+  try { await action(); }
+  catch (error) { $text(languageFeedback, errorText(error)); languageFeedback.hidden = false; }
+  finally { languageBusy = false; control.disabled = false; }
+}
+
+function showTranslationFile({path}) {
+  translationPath = path;
+  $text($('language-path'), path);
+  $('language-output').hidden = false;
+  $('language-prompt').hidden = true;
+}
+
+languageForm.onsubmit = event => {
+  event.preventDefault();
+  languageAction(event.submitter, async () => {
+    showTranslationFile(await api('/api/settings/languages', jsonPost({
+      code: $('language-code').value, name: $('language-name').value,
+    })));
+    languageForm.reset();
+    $('language-add').open = false;
+    await loadLanguagePacks();
+  });
+};
+$('language-open').onclick = event => languageAction(event.currentTarget,
+  () => api('/api/settings/languages/open', jsonPost({})));
+$('language-copy').onclick = async () => {
+  const prompt = $t('language_ai_prompt', {p1: translationPath}), field = $('language-prompt');
+  if (await copy(String(prompt), $t('language_prompt_copied'))) { field.hidden = true; return; }
+  $prop(field, 'value', prompt);
+  field.hidden = false; field.focus(); field.select();
+};
+$('settings-menu').addEventListener('toggle', event => {
+  if (event.newState === 'open') {
+    languageFeedback.hidden = true;
+    loadLanguagePacks().catch(error => {
+      $text(languageFeedback, errorText(error)); languageFeedback.hidden = false;
+    });
+  }
+});
+window.addEventListener('hub-languagechange', announceLanguageBlock);
+announceLanguageBlock();
+
+const tasteEnabled = $('taste-enabled'), tasteFolder = $('taste-folder'), tasteFeedback = $('taste-feedback');
+const tasteControls = [tasteEnabled, tasteFolder, $('taste-folder-save'), $('taste-folder-open')];
+let tastePreferences, tasteBusy = false;
+async function tasteAction(run, success) {
+  if (tasteBusy) return;
+  tasteBusy = true;
+  for (const control of tasteControls) control.disabled = true;
+  tasteFeedback.hidden = true;
+  let updated = false;
+  try {
+    await run();
+    updated = true;
+    if (success) { $text(tasteFeedback, success); tasteFeedback.hidden = false; }
+  } catch (error) {
+    $text(tasteFeedback, errorText(error));
+    tasteFeedback.hidden = false;
+  } finally {
+    if (tastePreferences) {
+      tasteEnabled.checked = tastePreferences.enabled;
+      $prop(tasteFolder, 'placeholder', tastePreferences.default_folder);
+      if (updated) tasteFolder.value = tastePreferences.folder;
+      for (const control of tasteControls) control.disabled = false;
+    }
+    tasteBusy = false;
+  }
+}
+$('settings-menu').addEventListener('toggle', event => {
+  if (event.newState === 'open') tasteAction(async () => {
+    tastePreferences = await api('/api/settings/taste');
+  });
+});
+tasteFolder.oninput = () => { tasteFeedback.hidden = true; };
+tasteEnabled.onchange = () => tasteAction(async () => {
+  tastePreferences = await api('/api/settings/taste', jsonPost({enabled: tasteEnabled.checked}));
+});
+$('taste-folder-form').onsubmit = event => {
+  event.preventDefault();
+  tasteAction(async () => {
+    tastePreferences = await api('/api/settings/taste', jsonPost({folder: tasteFolder.value}));
+  }, $t('save_folder_updated'));
+};
+$('taste-folder-open').onclick = () => tasteAction(() => api('/api/settings/taste/open', jsonPost({})));
 bindSettings('quick-open', 'palette');
 for (const [kind, id] of Object.entries(delivery)) bindSettings(id, kind);
 let beforeFavorites;
@@ -964,7 +1101,7 @@ $('star-filter').onclick = () => {
 };
 $('select-filtered').onclick = () => { $('filter-menu').hidePopover(); browser.selectAll(); };
 $('clear-selection').onclick = () => browser.clearSelection();
-setIconButton($('batch-compare'), 'compare', '비교', '비교 · 선택한 이미지 두 장');
+setIconButton($('batch-compare'), 'compare', $t('compare'), $t('compare_two_selected_images'));
 $('batch-compare').onclick = () => {
   const files = browser.checked();
   if (isComparePair(files)) compare.open(files[0], files[1], comparisonCandidates());
@@ -988,10 +1125,10 @@ $('batch-copy').onclick = async () => {
   try {
     const reviews = await api('/api/reviews/export', jsonPost({asset_ids: ids}));
     const text = JSON.stringify(reviews, null, 2);
-    if (!await copy(text, `선택한 리뷰 ${ids.length}개의 AI용 JSON을 복사했습니다.`) && !activeModal()) {
+    if (!await copy(text, $t('ai_json_copied_for_the_selected_reviews', {p1: ids.length})) && !activeModal()) {
       aiDelivery.showPreview({machine: text});
     }
-  } catch (error) { notify(error.message, true); }
+  } catch (error) { notify(errorText(error), true); }
   finally { control.disabled = false; }
 };
 $('refresh').onclick = $('disk-change').onclick = () => readCatalog(true);
@@ -1016,11 +1153,11 @@ async function copyAssetHandoff(id) {
   try {
     if (reviewWrite) await reviewWrite;
     const result = await api('/api/reviews/handoff?' + new URLSearchParams({id}));
-    if (!result.markdown) { notify('보낼 새 답변이 없습니다. 이미 보냈다면 먼저 답변을 고쳐 주세요.'); return; }
-    if (!await copy(result.markdown, '이 애셋의 저장된 수정 지시를 복사했습니다.') && !activeModal()) {
+    if (!result.markdown) { notify($t('there_is_no_new_answer_to_send')); return; }
+    if (!await copy(result.markdown, $t('saved_revision_instructions_for_this_asset_copied')) && !activeModal()) {
       aiDelivery.showPreview({markdown: result.markdown, machine: JSON.stringify(result.reviews, null, 2)});
     }
-  } catch (error) { notify(error.message, true); }
+  } catch (error) { notify(errorText(error), true); }
 }
 $('inbox').onclick = () => { $('settings-menu').hidePopover(); $('inbox-files').click(); };
 $('inbox-files').onchange = event => { ingest(event.target.files, {target: 'inbox'}); event.target.value = ''; };
@@ -1028,15 +1165,14 @@ dropZone($('inbox'), files => ingest(files, {target: 'inbox'}));
 window.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
 window.addEventListener('drop', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
 const workspace = $('workspace');
-const themes = {'cyberpunk': 'Cyberpunk', dark: 'Dark', forest: 'Forest', gray: 'Gray', light: 'Light',
-  midnight: 'Midnight', 'mint-gum': 'Mint Gum', pastel: 'Pastel', vampire: 'Vampire'};
+const themes = ['cyberpunk', 'dark', 'forest', 'gray', 'light', 'midnight', 'mint-gum', 'pastel', 'vampire'];
 function theme(value) {
-  const next = Object.hasOwn(themes, value) ? value : 'dark';
+  const next = themes.includes(value) ? value : 'dark';
   document.documentElement.dataset.theme = next; preference('asset-hub-theme', next);
   $('theme-select').value = next;
   if (modelActive()) stage.viewer().refreshLighting();
 }
-$('theme-select').append(...Object.entries(themes).map(([id, name]) => opt(id, name)));
+$('theme-select').append(...themes.map(id => opt(id, $t(`theme_${id.replaceAll('-', '_')}`))));
 $('theme-select').onchange = event => theme(event.target.value);
 theme(preference('asset-hub-theme'));
 const sides = {left: ['library-panel', 'left-split'], right: ['inspector', 'resizer']};
@@ -1045,9 +1181,10 @@ function setSide(side, show) {
   const [arrow, label] = tab.children;
   $(panel).hidden = $(handle).hidden = !show;
   workspace.dataset[side] = show ? 'open' : 'closed';
-  arrow.textContent = (side === 'left') === show ? '←' : '→';
-  tab.title = `${label.textContent} 패널 ${show ? '접기' : '펼치기'}`;
-  tab.setAttribute('aria-label', tab.title); tab.setAttribute('aria-expanded', String(show));
+  $text(arrow, (side === 'left') === show ? '←' : '→');
+  const description = $t('panel', {p1: bound(label), p2: show ? $t('collapse') : $t('expand')});
+  $prop(tab, 'title', description);
+  $attr(tab, 'aria-label', description); tab.setAttribute('aria-expanded', String(show));
   preference(`asset-hub-panel-${side}`, show);
 }
 for (const side of Object.keys(sides)) {
@@ -1061,8 +1198,8 @@ function setCenter(state) {
   $('stage-home').hidden = filesOnly; $('file-browser').hidden = previewOnly;
   $('stage-split').hidden = filesOnly || previewOnly;
   $('center-up').hidden = filesOnly; $('center-down').hidden = previewOnly;
-  $('center-up').textContent = previewOnly ? '↑ 둘 다 보기' : '↑ 파일 목록만';
-  $('center-down').textContent = filesOnly ? '↓ 둘 다 보기' : '↓ 미리보기만';
+  $text($('center-up'), previewOnly ? $t('show_both') : $t('files_only'));
+  $text($('center-down'), filesOnly ? $t('show_both_2') : $t('preview_only'));
   if (filesOnly) { stage.viewer()?.turntable(false); stage.video()?.pause(); }
   preference('asset-hub-panel-center', state);
 }
@@ -1111,8 +1248,8 @@ splitter('stage-split', '--stage', 63, 32, () => 79, event => {
 }, 'y');
 $('clear-thumbs').onclick = async () => {
   $('settings-menu').hidePopover();
-  try { notify(`썸네일 캐시 ${await browser.clearThumbs()}개를 비웠습니다.`); }
-  catch (error) { notify(error.message, true); }
+  try { notify($t('thumbnail_cache_cleared_entries', {p1: await browser.clearThumbs()})); }
+  catch (error) { notify(errorText(error), true); }
 };
 document.addEventListener('keydown', event => {
   if (!event.altKey || event.ctrlKey || event.metaKey || activeModal() || event.target.matches('input, textarea, select')) return;
@@ -1138,7 +1275,6 @@ for (const [icon, selectors] of Object.entries({
   star: '#star-filter, #batch-star',
   search: '#quick-open',
   help: '#help-shortcuts',
-  upload: '#inbox',
   download: '#export-zip',
   print: '#contact-sheet',
   trash: '#clear-thumbs, #collection-delete',
@@ -1146,29 +1282,27 @@ for (const [icon, selectors] of Object.entries({
   crop: '#studio-crop',
   play: '#audio-play',
   reset: '#clear-filters',
-  checkList: '#select-filtered',
+  checkList: '#select-filtered, #find-duplicates',
   tagOff: '#batch-remove-tag',
   tag: '#batch-add-tag',
   starOff: '#batch-unstar',
-  zoomOut: '#size-down, #collection-remove',
-  copy: '#batch-copy, #mcp-copy, #settings-json-copy, #inbox-copy-prompt, #pending-markdown-copy',
+  zoomOut: '#collection-remove',
+  copy: '#batch-copy, #mcp-copy, #settings-json-copy, #pending-markdown-copy',
   add: '#collection-add, #collection-create',
   close: '#pending-close, #reference-close, #model-close, #deck-hide, #clear-selection, #shortcut-help header button, #quick-palette [data-close], #batch-tools-dialog [data-close]',
   grid: '#view-modes [data-view=grid]',
   list: '#view-modes [data-view=list]',
-  zoomIn: '#size-up',
   back: 'button[data-nav=back], #studio-prev',
   forward: 'button[data-nav=forward], #studio-next',
   up: 'button[data-nav=up]',
 })) {
   for (const node of document.querySelectorAll(selectors)) {
-    const label = node.getAttribute('aria-label') || node.textContent.trim();
-    setIconButton(node, icon, label, node.title || label);
+    const label = bound(node, '@aria-label') ?? bound(node) ?? (node.getAttribute('aria-label') || node.textContent.trim());
+    setIconButton(node, icon, label, bound(node, '@title') ?? bound(node, 'title') ?? (node.title || label));
   }
 }
 document.querySelector('.search>span').replaceChildren(hubIcon('search'));
-$('find-duplicates').classList.add('icon-label');
-$('find-duplicates').prepend(hubIcon('search'));
+$('inbox').prepend(hubIcon('upload'));
 makeUpdates({api, jsonPost, notify, dirty: () => Boolean(
   drafts.size || reviewWrite || batchWriting.size || uploadActive || aiDelivery.busy() ||
   $('image-studio').open || $('batch-tag').value.trim()

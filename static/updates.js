@@ -1,3 +1,4 @@
+import {t as $t, text as $text, message, errorText} from './i18n.js';
 const $ = id => document.getElementById(id);
 
 export function makeUpdates({api, jsonPost, dirty, notify}) {
@@ -19,13 +20,13 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
       location.reload();
       return;
     }
-    $('hub-version').textContent = `v${next.version}`;
-    $('hub-update-state').textContent = next.error ?? '';
+    $text($('hub-version'), `v${next.version}`);
+    $text($('hub-update-state'), message(next.error));
     $('hub-update-state').hidden = !next.error;
     auto.checked = next.auto;
     auto.disabled = !next.eligible || setting || next.installing;
     button.hidden = !next.update;
-    if (next.update) button.textContent = `업데이트 ${next.update.tag}`;
+    if (next.update) $text(button, $t('update', {p1: next.update.tag}));
     if (notes.open) paintNotes();
     if (next.prepare && !dirty()) {
       freeze(true);
@@ -63,10 +64,10 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
 
   function paintNotes() {
     const release = status?.update;
-    $('hub-update-title').textContent = release ? `${release.tag} 업데이트` : '업데이트';
-    $('hub-update-changes').textContent = release?.notes || '릴리스에 변경 내용이 적혀 있지 않습니다.';
+    $text($('hub-update-title'), release ? $t('update_to', {p1: release.tag}) : $t('update_2'));
+    $text($('hub-update-changes'), release?.notes || $t('no_changes_were_listed_for_this_release'));
     $('hub-update-install').disabled = !release || !status.eligible || Boolean(status.prepare) || status.installing;
-    feedback.textContent = status?.error || (status?.prepare && !status.installing ? '열려 있는 탭에서 저장을 마치면 업데이트합니다.' : '');
+    $text(feedback, message(status?.error) || (status?.prepare && !status.installing ? $t('the_update_will_start_after_you_finish') : ''));
   }
 
   button.onclick = () => { paintNotes(); notes.showModal(); };
@@ -77,10 +78,10 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
     try {
       render(await api('/api/update/install', jsonPost({})));
       notes.close();
-      if (dirty()) notify('저장하지 않은 편집이 있습니다. 저장을 마치면 업데이트합니다.');
+      if (dirty()) notify($t('you_have_unsaved_edits_the_update_will'));
       poll();
     } catch (error) {
-      feedback.textContent = error.message;
+      $text(feedback, errorText(error));
       install.disabled = false;
     }
   };
@@ -88,7 +89,7 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
     setting = true;
     auto.disabled = true;
     try { render(await api('/api/update/auto', jsonPost({auto: auto.checked}))); }
-    catch (error) { notify(error.message, true); }
+    catch (error) { notify(errorText(error), true); }
     finally { setting = false; if (status) render(status); }
   };
   progress.addEventListener('cancel', event => event.preventDefault());
@@ -102,7 +103,7 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
   document.addEventListener('click', () => queueMicrotask(() => { if (dirty()) poll(); }));
   try {
     const installed = sessionStorage.getItem('assethub-updated');
-    if (installed) { sessionStorage.removeItem('assethub-updated'); notify(`v${installed} 업데이트 완료`); }
+    if (installed) { sessionStorage.removeItem('assethub-updated'); notify($t('updated_to_v', {p1: installed})); }
   } catch { /* Optional notification. */ }
   setInterval(poll, 2500);
   poll();

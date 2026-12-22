@@ -1,3 +1,4 @@
+import {t as $t, prop as $prop, MessageError as $MessageError, errorText} from './i18n.js';
 import {boundedCanvas} from './download.js';
 
 export function imageCrop({view, image, select, layers, ready, receive, error}) {
@@ -30,7 +31,7 @@ export function imageCrop({view, image, select, layers, ready, receive, error}) 
       right: base.right + base.width, bottom: base.bottom + base.height} : base;
     const clip = intersect(intersect(bounds, view.getBoundingClientRect()), visible);
     if (clip.right <= clip.left || clip.bottom <= clip.top) {
-      error('보이는 이미지 안에서 영역을 선택하세요.'); return;
+      error($t('select_an_area_inside_the_visible_image')); return;
     }
     const x = Math.floor((clip.left - base.left) * sx), y = Math.floor((clip.top - base.top) * sy);
     const width = Math.ceil((clip.right - base.left) * sx) - x, height = Math.ceil((clip.bottom - base.top) * sy) - y;
@@ -49,9 +50,9 @@ export function imageCrop({view, image, select, layers, ready, receive, error}) 
       } else ctx.drawImage(display, -x, -y, w, h);
       if (ink) ctx.drawImage(ink, -x, -y);
       const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error('캡처 이미지에서 PNG를 만들 수 없습니다.');
+      if (!blob) throw new $MessageError($t('could_not_create_a_png_from_the'));
       if (ticket === generation) receive(blob);
-    } catch (err) { if (ticket === generation) error(err.message); }
+    } catch (err) { if (ticket === generation) error(errorText(err)); }
     finally {
       if (canvas) canvas.width = canvas.height = 0;
       if (ticket === generation) { encoding = false; refresh(); }
@@ -62,7 +63,7 @@ export function imageCrop({view, image, select, layers, ready, receive, error}) 
     active = true; view.dataset.cropping = ''; select.setAttribute('aria-pressed', 'true'); view.focus({preventScroll: true});
   };
   select.setAttribute('aria-pressed', 'false');
-  select.title = '이미지 위에서 영역을 드래그하세요. Esc로 취소';
+  $prop(select, 'title', $t('drag_to_select_an_area_on_the'));
   const options = {capture: true};
   view.addEventListener('pointerdown', event => {
     if (!active || event.button !== 0 || drag) return;
@@ -84,7 +85,7 @@ export function imageCrop({view, image, select, layers, ready, receive, error}) 
     event.stopImmediatePropagation();
     const rect = selection(event.clientX, event.clientY);
     finish();
-    if (rect.right - rect.left < 3 || rect.bottom - rect.top < 3) { error('스케치할 영역을 드래그하세요.'); return; }
+    if (rect.right - rect.left < 3 || rect.bottom - rect.top < 3) { error($t('drag_to_select_the_area_to_sketch')); return; }
     take(rect);
   }, options);
   for (const type of ['lostpointercapture', 'pointercancel']) view.addEventListener(type, event => {

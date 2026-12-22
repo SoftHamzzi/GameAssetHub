@@ -1,3 +1,4 @@
+import {t as $t, MessageError as $MessageError, errorText, message, joined} from './i18n.js';
 import {prepareFbx} from './fbx-animation.js';
 
 const pin = 'https://esm.sh/three@0.170.0';
@@ -8,10 +9,11 @@ const gltfSupport = new Set(`KHR_lights_punctual KHR_materials_clearcoat KHR_mat
  KHR_materials_anisotropy KHR_materials_unlit KHR_materials_volume KHR_texture_transform KHR_mesh_quantization
  KHR_materials_emissive_strength EXT_materials_bump EXT_texture_webp EXT_texture_avif EXT_mesh_gpu_instancing`.split(/\s+/));
 const denied = '/api/file/';
+export const loadedResourcePaths = new WeakMap();
 
 function filename(url) {
-  try { return decodeURIComponent(new URL(url, location.href).pathname.split('/').at(-1)) || '(이름 없음)'; }
-  catch { return '(잘못된 경로)'; }
+  try { return decodeURIComponent(new URL(url, location.href).pathname.split('/').at(-1)) || $t('unnamed'); }
+  catch { return $t('invalid_path'); }
 }
 function localURL(value, base) {
   try {
@@ -22,6 +24,11 @@ function localURL(value, base) {
   } catch { /* The file endpoint still enforces its own resolved-root and extension rules. */ }
   return null;
 }
+export function modelResourcePath(value) {
+  const url = value && localURL(value, location.href);
+  return url ? decodeURIComponent(new URL(url).pathname.slice(denied.length)) : null;
+}
+
 function localBlob(value) {
   return /^blob:/i.test(value) && new URL(value, location.href).origin === location.origin;
 }
@@ -34,7 +41,7 @@ function sidecar(value, base) {
 function glbJSON(bytes) {
   const header = new DataView(bytes);
   if (bytes.byteLength < 20 || header.getUint32(0, true) !== 0x46546c67 || header.getUint32(4, true) !== 2 ||
-      header.getUint32(16, true) !== 0x4e4f534a || header.getUint32(12, true) > bytes.byteLength - 20) throw new Error('GLB 2.0 헤더가 올바르지 않습니다.');
+      header.getUint32(16, true) !== 0x4e4f534a || header.getUint32(12, true) > bytes.byteLength - 20) throw new $MessageError($t('invalid_glb_2_0_header'));
   return JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 20, header.getUint32(12, true))));
 }
 function wrapGLB(json, buffer) {
@@ -78,19 +85,84 @@ function discardMissingBuffers(gltf, missing, missingImage) {
     accessorMissing(sampler.input) || accessorMissing(sampler.output)) &&
     !clip.channels.some(channel => channel.target.path === 'weights' && noWeights.has(channel.target.node)));
   for (const [i, image] of (gltf.images ?? []).entries()) if (viewMissing(image.bufferView)) {
-    delete image.bufferView; image.uri = missingImage(image.name || `내장 텍스처 ${i + 1}`);
+    delete image.bufferView; image.uri = missingImage(image.name || $t('embedded_texture', {p1: i + 1}));
   }
+}
+
+const imageExtension = /\.(?:png|jpe?g|webp|gif|bmp|tga|tiff?|exr|dds|hdr|ktx2?|avif|svg)$/i;
+
+export function referencedTexture(files, name) {
+  if (name === 'undefined') return {notice: $t('the_fbx_texture_has_no_linked_image')};
+  const key = String(name).toLowerCase();
+  let match;
+  for (const item of files) {
+    if (item.path.split('/').at(-1).toLowerCase() !== key) continue;
+    if (match) return {notice: $t('the_model_references_but_the_asset_has', {p1: name})};
+    match = item;
+  }
+  if (match) return {match};
+  const unsaved = imageExtension.test(name) ? '' : $t('the_image_may_not_have_been_saved');
+  return {notice: $t('the_model_references_but_the_asset_does', {p1: name, p2: unsaved})};
+}
+
+async function parseWithTextures(manager, signal, parse, onDone) {
+  // FBX and OBJ return before their texture loaders finish; wait before rendering or caching a thumbnail.
+  const batch = 'model-texture-batch';
+  manager.itemStart(batch);
+  let done;
+  const settled = new Promise(resolve => { done = resolve; });
+  manager.onLoad = () => { onDone?.(); done(); };
+  signal.addEventListener('abort', done, {once: true});
+  try {
+    const object = parse();
+    manager.itemEnd(batch);
+    await settled;
+    if (!signal.aborted) fixMissingMaps(object);
+    return object;
+  } finally {
+    signal.removeEventListener('abort', done);
+  }
+}
+
+function fixMissingMaps(object, expectsBaseMap) {
+  const checked = new Set(), discarded = new Set();
+  object.traverse(node => {
+    if (!node.material) return;
+    for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+      if (!material || checked.has(material)) continue;
+      checked.add(material);
+      let missingBase = !material.map && expectsBaseMap?.(material);
+      for (const slot in material) {
+        const texture = material[slot];
+        if (!texture?.isTexture) continue;
+        const image = texture.source.data;
+        if (image && (!texture.isDataTexture || image.data)) continue;
+        material[slot] = null;
+        discarded.add(texture);
+        if (slot === 'map') missingBase = true;
+      }
+      if (missingBase) material.color?.setHex(0xff00ff);
+    }
+  });
+  for (const texture of discarded) texture.dispose();
 }
 
 export async function readModel(T, fileURL, file, asset, signal, report) {
   const ext = file.preview_ext || file.ext;
   const url = new URL(file.preview_url || fileURL(file.path, file.version), location.href).href;
   const folder = new URL('.', url).href;
-  const role = new Map(), notices = new Set();
-  const tell = text => { if (!notices.has(text)) { notices.add(text); report([...notices].join('\n')); } };
+  const role = new Map(), notices = new Map();
+  const noticeTexts = () => [...notices.values()].map(item => item.text);
+  function tell(text, info = false) {
+    const key = String(text);
+    if (notices.has(key)) return;
+    notices.set(key, {text, info});
+    report(joined(noticeTexts(), '\n'), [...notices.values()].every(item => item.info));
+  }
   function resourceNotice(path, kind, blocked = false) {
-    const impact = kind === '버퍼' ? '참조 형상 또는 애니메이션을 읽을 수 없음' : kind === '재질' ? '기본 재질로 표시' : '해당 텍스처 없이 표시';
-    tell(`${filename(path)} · ${kind} ${blocked ? '경로 차단' : '누락 또는 읽기 실패'} · ${impact}`);
+    const impact = kind === 'buffer' ? $t('could_not_load_referenced_geometry_or_animation') :
+      kind === 'material' ? $t('showing_with_the_default_material') : $t('showing_without_this_texture');
+    tell($t('model_resource_notice', {p1: filename(path), p2: $t(kind), p3: $t(blocked ? 'path_blocked' : 'missing_or_unreadable'), p4: impact}));
   }
   const manager = new T.LoadingManager();
   const bad = new Map();
@@ -100,16 +172,19 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
   }
   manager.setURLModifier(candidate => {
     if (bad.has(candidate) || /^data:/i.test(candidate) || localBlob(candidate)) return candidate;
-    return localURL(candidate, folder) ?? reject(candidate, '텍스처');
+    return localURL(candidate, folder) ?? reject(candidate, "texture");
   });
   manager.onError = candidate => {
     if (bad.has(candidate) || signal.aborted) return;
     const key = candidate.split('?')[0];
-    resourceNotice(candidate, role.get(key) ?? (/\.bin$/i.test(key) ? '버퍼' : /\.mtl$/i.test(key) ? '재질' : '텍스처'));
+    resourceNotice(candidate, role.get(key) ?? (/\.bin$/i.test(key) ? "buffer" : /\.mtl$/i.test(key) ? "material" : "texture"));
   };
   async function fetchFile(ref, text = false) {
     const response = await fetch(ref, {signal});
-    if (!response.ok) throw new Error(`${filename(ref)} 읽기 실패 (${response.status})`);
+    if (!response.ok) {
+      const failure = file.preview_url && ref === url ? await response.json().catch(() => null) : null;
+      throw new $MessageError(message(failure?.error) || $t('could_not_load', {p1: filename(ref), p2: String(response.status)}));
+    }
     return text ? response.text() : response.arrayBuffer();
   }
   if (ext === '.glb' || ext === '.gltf') {
@@ -118,32 +193,32 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
     const json = binary ? glbJSON(source) : JSON.parse(source);
     const required = json.extensionsRequired ?? [];
     const unavailable = [...new Set([...(json.extensionsUsed ?? []), ...required])].filter(name => !gltfSupport.has(name));
-    if (unavailable.length) tell(`미지원 glTF 확장: ${unavailable.join(', ')} · 호환 GLB로 다시 내보내세요.`);
+    if (unavailable.length) tell($t('unsupported_gltf_extensions_export_again_as_a', {p1: unavailable.join(', ')}));
     // Required extensions without a decoder cannot be presented as a successful preview.
-    if (required.some(name => !gltfSupport.has(name))) throw new Error(`필수 glTF 확장 미지원: ${required.filter(name => !gltfSupport.has(name)).join(', ')}. 압축/구형 확장 없는 GLB로 다시 내보내세요.`);
+    if (required.some(name => !gltfSupport.has(name))) throw new $MessageError($t('unsupported_required_gltf_extensions_export_again_as', {p1: required.filter(name => !gltfSupport.has(name)).join(', ')}));
     let changed = false;
     const missing = new Set(), probes = new Map();
     await Promise.all((json.buffers ?? []).map(async (buffer, index) => {
       if (typeof buffer.uri !== 'string' || /^data:/i.test(buffer.uri)) return;
       const resolved = sidecar(buffer.uri, folder);
-      if (!resolved) { missing.add(index); resourceNotice(buffer.uri, '버퍼', true); return; }
-      role.set(resolved.split('?')[0], '버퍼');
+      if (!resolved) { missing.add(index); resourceNotice(buffer.uri, "buffer", true); return; }
+      role.set(resolved.split('?')[0], "buffer");
       if (!probes.has(resolved)) probes.set(resolved, fetch(resolved, {method: 'HEAD', signal}).catch(() => null));
       const response = await probes.get(resolved);
       if (signal.aborted) return;
       if (!response?.ok || Number(response.headers.get('Content-Length')) < buffer.byteLength) {
-        missing.add(index); resourceNotice(resolved, '버퍼');
+        missing.add(index); resourceNotice(resolved, "buffer");
       }
     }));
     signal.throwIfAborted();
     for (const image of json.images ?? []) if (typeof image.uri === 'string') {
       const resolved = sidecar(image.uri, folder);
       if (!resolved) {
-        image.uri = reject(image.uri, '텍스처'); changed = true;
-      } else role.set(resolved.split('?')[0], '텍스처');
+        image.uri = reject(image.uri, "texture"); changed = true;
+      } else role.set(resolved.split('?')[0], "texture");
     }
     if (missing.size) {
-      discardMissingBuffers(json, missing, name => reject(name, '텍스처'));
+      discardMissingBuffers(json, missing, name => reject(name, "texture"));
       changed = true;
     }
     try {
@@ -151,9 +226,22 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
       // Alternate scenes can share resources with the displayed scene. Keep only the actual scene visible.
       const group = new T.Group(); group.add(result.scene);
       for (const other of result.scenes) if (other !== result.scene) { other.visible = false; group.add(other); }
-      return {object: group, root: result.scene, clips: result.animations, metres: 1};
+      fixMissingMaps(group, material => {
+        const index = result.parser.associations.get(material)?.materials;
+        return json.materials?.[index]?.pbrMetallicRoughness?.baseColorTexture !== undefined;
+      });
+      function texturePath(texture) {
+        // ImageBitmap-backed glTF textures have no .src. Follow the loader's texture association instead.
+        const index = result.parser.associations.get(texture)?.textures;
+        const entry = json.textures?.[index];
+        if (!entry) return null;
+        const extension = {'image/webp': 'EXT_texture_webp', 'image/avif': 'EXT_texture_avif'}[texture.userData.mimeType];
+        const image = json.images?.[(extension && entry.extensions?.[extension]?.source) ?? entry.source];
+        return image?.uri ? modelResourcePath(sidecar(image.uri, folder)) : null;
+      }
+      return {object: group, root: result.scene, clips: result.animations, metres: 1, texturePath};
     } catch (error) {
-      if (notices.size) throw new Error([...notices, error.message, '부속 파일을 복구하거나 호환 GLB로 다시 내보내세요.'].join('\n'));
+      if (notices.size) throw new $MessageError(joined([...noticeTexts(), errorText(error), $t('restore_the_supporting_files_or_export_again')], '\n'));
       throw error;
     }
   }
@@ -162,25 +250,41 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
       moduleAt('loaders/FBXLoader'), moduleAt('loaders/TGALoader'), fetchFile(url),
     ]);
     const companion = file.path.replace(/\.fbx$/i, '.fbm/');
-    const files = new Set(asset.files.map(item => item.path));
-    const companionURL = new URL(fileURL(companion), location.href).href;
+    const files = new Map(asset.files.map(item => [item.path, item]));
+    const nearby = new Map();
+    const modelDir = file.path.slice(0, file.path.lastIndexOf('/') + 1);
+    for (const item of asset.files) {
+      const directory = item.path.slice(0, item.path.lastIndexOf('/') + 1);
+      if (directory === companion || directory === modelDir) {
+        const key = item.path.toLowerCase();
+        nearby.set(key, nearby.has(key) ? null : item);
+      }
+    }
+    const textureURL = item => new URL(fileURL(item.path, item.version), location.href).href;
     const fbxLoader = new FBXLoader(manager);
     const blobs = new Set();
     const releaseBlobs = () => { for (const url of blobs) URL.revokeObjectURL(url); blobs.clear(); };
-    manager.onLoad = releaseBlobs;
     signal.addEventListener('abort', releaseBlobs, {once: true});
-    // Resolve the loader's basename requests against .fbm per file, then the FBX directory.
+    // Resolve exact paths first, then accept only an unambiguous basename within this asset.
     function fbxTexture(candidate) {
       if (localBlob(candidate)) { blobs.add(candidate); return candidate; }
       if (/^data:/i.test(candidate)) return candidate;
       const safe = localURL(candidate, folder);
-      if (!safe) { resourceNotice(candidate, '텍스처', true); return null; }
+      if (!safe) { resourceNotice(candidate, "texture", true); return null; }
       const name = filename(safe);
-      if (safe.startsWith(folder) && files.has(companion + name)) return new URL(encodeURIComponent(name), companionURL).href;
-      if (files.has(decodeURIComponent(new URL(safe).pathname.slice(denied.length)))) return safe;
-      if (name === 'undefined') tell('FBX 텍스처에 연결된 이미지가 없음 · 해당 텍스처 없이 표시');
-      else resourceNotice(safe, '텍스처');
-      return null;
+      if (safe.startsWith(folder)) {
+        const path = companion + name;
+        const sidecar = files.get(path) ?? nearby.get(path.toLowerCase());
+        if (sidecar) return textureURL(sidecar);
+      }
+      const localPath = decodeURIComponent(new URL(safe).pathname.slice(denied.length));
+      const local = files.get(localPath) ?? nearby.get(localPath.toLowerCase());
+      if (local) return textureURL(local);
+      const {match, notice} = referencedTexture(asset.files, name);
+      if (!match) { tell(notice); return null; }
+      const relative = match.path.startsWith(`${asset.folder}/`) ? match.path.slice(asset.folder.length + 1) : match.path;
+      tell($t('linked_texture_within_the_same_asset', {p1: name, p2: relative}), true);
+      return textureURL(match);
     }
     // The native loader still needs a URL for a texture with no image.
     const emptyImage = 'data:,';
@@ -192,12 +296,14 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
       path: '', setPath(value) { this.path = value; },
       load(value) {
         const resolved = fbxTexture(this.path ? new URL(String(value), this.path).href : value);
-        return resolved ? tga.load(resolved) : new T.Texture();
+        const texture = resolved ? tga.load(resolved) : new T.Texture();
+        if (resolved) loadedResourcePaths.set(texture, modelResourcePath(resolved));
+        return texture;
       },
     });
     for (const ext of ['tif', 'tiff', 'exr', 'dds', 'hdr', 'ktx2']) manager.addHandler(new RegExp(`\\.${ext}$`, 'i'), {
       setPath() {}, load(value) {
-        tell(`${filename(value || ext)} · FBX 텍스처 .${ext} 미지원 · 텍스처 없이 표시. PNG/JPEG 포함 GLB로 다시 내보내세요.`);
+        tell($t('fbx_texture_is_unsupported_and_wont_be', {p1: filename(value || ext), p2: ext}));
         return new T.Texture();
       },
     });
@@ -208,13 +314,17 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
     try {
       const prepared = prepareFbx(bytes, text);
       ({upAxis, upSign} = prepared);
-      root = fbxLoader.parse(prepared.buffer, folder);
+      root = await parseWithTextures(manager, signal, () => fbxLoader.parse(prepared.buffer, folder), releaseBlobs);
+    } catch (error) {
+      releaseBlobs();
+      throw new $MessageError($t('export_again_as_a_supported_fbx_or', {p1: errorText(error)}));
+    } finally {
+      signal.removeEventListener('abort', releaseBlobs);
     }
-    catch (error) { releaseBlobs(); throw new Error(`${error.message} · 지원되는 FBX 또는 GLB로 다시 내보내세요.`); }
     if (text !== null) {
       const shading = new Set([...text.matchAll(/^\s*ShadingModel:\s*"([^"]+)"/gm)]
         .map(match => match[1]).filter(name => !/^(?:lambert|phong)$/i.test(name)));
-      if (shading.size) tell(`FBX 셰이딩 미지원: ${[...shading].join(', ')} · 대체 재질로 표시됩니다. 정확한 미리보기가 필요하면 GLB로 다시 내보내세요.`);
+      if (shading.size) tell($t('unsupported_fbx_shading_using_a_substitute_material', {p1: [...shading].join(', ')}));
     }
     // FBXLoader can unwrap a single Group, leaving the global settings on its parent.
     const cm = root.userData.unitScaleFactor ?? root.parent?.userData.unitScaleFactor;
@@ -239,17 +349,23 @@ export async function readModel(T, fileURL, file, asset, signal, report) {
   const mtlLoader = new MTLLoader(manager);
   const materials = (await Promise.all(references.map(async reference => {
     const mtl = sidecar(reference, folder);
-    if (!mtl || /^data:/i.test(mtl)) { resourceNotice(reference, '재질', true); return null; }
-    try { return mtlLoader.parse(await fetchFile(mtl, true), new URL('.', mtl).href); }
-    catch { if (!signal.aborted) resourceNotice(mtl, '재질'); return null; }
+    if (!mtl || /^data:/i.test(mtl)) { resourceNotice(reference, "material", true); return null; }
+    try { return {creator: mtlLoader.parse(await fetchFile(mtl, true), new URL('.', mtl).href), path: modelResourcePath(mtl)}; }
+    catch { if (!signal.aborted) resourceNotice(mtl, "material"); return null; }
   }))).filter(Boolean);
   if (materials.length) loader.setMaterials({create(name) {
-    const source = materials.find(creator => Object.hasOwn(creator.materialsInfo, name));
-    if (source) return source.create(name);
-    if (name) tell(`${name} · OBJ 재질 슬롯을 찾을 수 없음 · 기본 재질로 표시`);
+    const source = materials.find(({creator}) => Object.hasOwn(creator.materialsInfo, name));
+    if (source) {
+      const material = source.creator.create(name);
+      loadedResourcePaths.set(material, source.path);
+      return material;
+    }
+    if (name) tell($t('obj_material_slot_not_found_using_the', {p1: name}));
     return null;
   }});
-  const object = loader.parse(source); return {object, root: object, clips: [], metres: null};
+  signal.throwIfAborted();
+  const object = await parseWithTextures(manager, signal, () => loader.parse(source));
+  return {object, root: object, clips: [], metres: null};
 }
 
 export function analyze(T, root, clips = []) {

@@ -1,3 +1,4 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, catalogLabel, errorText} from './i18n.js';
 import {showVideo} from './review-media.js';
 import {showText} from './media-text.js';
 import {imageInspection} from './image-inspect.js';
@@ -12,7 +13,12 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   let current, ticket = 0, viewer, pendingViewer, video, cleanup, request, toggle, resetImage;
   const comparison = compare(() => current?.kind === 'image' ? current : null, candidates);
   function describe(message) { surface.replaceChildren(el('p', 'preview-message', message)); }
-  function warn(message) { warning.textContent = message; warning.hidden = !message; }
+  function warn(message, info = false) {
+    $text(warning, message);
+    warning.classList.toggle('banner', !info);
+    warning.classList.toggle('section-info', info);
+    warning.hidden = !message;
+  }
   function closeModal(focus = false) {
     if (!modal.open) return;
     home.append(frame); viewer?.turntable(false); modal.close();
@@ -22,7 +28,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   function expand(control) {
     if (!current) return;
     if (modal.open) { closeModal(true); return; }
-    toggle = control; $('model-title').textContent = current.name; $('model-stage').append(frame); modal.showModal();
+    toggle = control; $text($('model-title'), current.name); $('model-stage').append(frame); modal.showModal();
   }
   $('model-close').onclick = () => closeModal(true);
   modal.oncancel = event => { event.preventDefault(); closeModal(true); };
@@ -43,21 +49,21 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   function common(file, withExpand = true) {
     if (withExpand) {
       const actions = el('div', 'overlay-buttons');
-      const enlarge = setIconButton(button(''), 'expand', '크게 보기', '크게 보기 (F)');
+      const enlarge = setIconButton(button(''), 'expand', $t('enlarge'), $t('enlarge_f'));
       bind(enlarge, 'large', {expand: grow}); actions.append(enlarge); overlay.append(actions);
     }
     if (file.ext && file.kind !== 'image') tools.append(el('span', 'format-pill', file.ext.toUpperCase()));
   }
   function image(file) {
     common(file);
-    const sketch = setIconButton(button('', () => openImage(file, true), 'primary'), 'pencil', '스케치');
-    const channel = el('select'); channel.setAttribute('aria-label', '이미지 채널');
+    const sketch = setIconButton(button('', () => openImage(file, true), 'primary'), 'pencil', $t('sketch'));
+    const channel = el('select'); $attr(channel, 'aria-label', $t('image_channel'));
     channel.append(...['RGB', 'R', 'G', 'B', 'A', 'Flip G'].map(value => new Option(value)));
-    const fit = setIconButton(button('', () => resetImage?.()), 'fit', '화면에 맞춤');
+    const fit = setIconButton(button('', () => resetImage?.()), 'fit', $t('fit_to_view_2'));
     comparison.sync();
     tools.append(sketch, channel, fit, comparison.element);
     surface.classList.add('image-surface'); surface.tabIndex = 0;
-    const sheet = el('div', 'inspect-sheet'), img = el('img'); img.alt = file.name; img.draggable = false;
+    const sheet = el('div', 'inspect-sheet'), img = el('img'); $prop(img, 'alt', file.name); img.draggable = false;
     const zoomReadout = el('small', 'image-stage-info'), feedback = el('small', 'image-stage-info'), pixel = el('small', 'image-stage-info');
     tools.append(zoomReadout, feedback); overlay.append(pixel);
     sheet.append(img); surface.replaceChildren(sheet);
@@ -72,7 +78,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
         transform: `translate(calc(-50% + ${x}px),calc(-50% + ${y}px)) scale(${scale})`});
       inspect.zoom(scale, false);
       fit.setAttribute('aria-pressed', String(zoom === 1 && x === 0 && y === 0));
-      zoomReadout.textContent = `${Number((scale * 100).toPrecision(3))}%`;
+      $text(zoomReadout, `${Number((scale * 100).toPrecision(3))}%`);
     }
     resetImage = () => { zoom = 1; x = y = 0; layout(); };
     const resize = new ResizeObserver(layout); resize.observe(surface);
@@ -98,7 +104,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       inspect.update(state, file); layout();
     };
     img.onload = () => { layout(); inspect.update(state, file); onImage(file, img.naturalWidth, img.naturalHeight); };
-    img.onerror = () => describe('이미지를 읽을 수 없습니다.');
+    img.onerror = () => describe($t('could_not_load_the_image'));
     img.src = file.media_url ?? fileURL(file.path, file.version);
     cleanup = () => { img.onload = img.onerror = null; listeners.abort(); resize.disconnect(); inspect.clear(); surface.removeAttribute('tabindex'); };
   }
@@ -110,11 +116,11 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
         sketch.disabled = true;
         try {
           const blob = await viewer.png({scale: 1, includeBackground: true, includeHelpers: true});
-          if (valid()) openSketch(blob, file, '3d_sketch', '3D 스케치');
-        } catch (error) { if (valid()) notify(error.message, true); }
+          if (valid()) openSketch(blob, file, '3d_sketch', $t('3d_sketch'));
+        } catch (error) { if (valid()) notify(errorText(error), true); }
         finally { sketch.disabled = false; }
       };
-      const sketch = setIconButton(button('', captureSketch, 'primary'), 'pencil', '이 각도 스케치');
+      const sketch = setIconButton(button('', captureSketch, 'primary'), 'pencil', $t('sketch_from_this_angle'));
       tools.prepend(sketch);
     }
     if (blend) tools.prepend(blenderButton(blend));
@@ -122,18 +128,18 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   function blenderButton(file) {
     const control = button('', () => action('blender', file.path), 'primary icon-label');
     control.append(hubIcon('external'), 'Blender');
-    control.title = 'Blender에서 열기';
+    $prop(control, 'title', $t('open_in_blender'));
     return control;
   }
   async function show(file, folder, local, detail) {
     stop(file?.kind === 'audio'); current = file;
     const id = ticket, valid = () => id === ticket;
-    if (!file) { describe(folder ? `${folder.name} · ${folder.file_count} 파일` : '폴더나 파일을 선택하세요.'); return; }
+    if (!file) { describe(folder ? $t('files_3', {p1: catalogLabel(folder.name), p2: folder.file_count}) : $t('select_a_folder_or_file')); return; }
     frame.dataset.kind = file.kind;
     if (file.kind === 'image') { image(file); return; }
     if (file.kind === 'audio') {
       common(file); surface.replaceChildren(audio.element); audio.select(file);
-      tools.prepend(button('비교 데크 A', () => audio.assign('a', file)), button('비교 데크 B', () => audio.assign('b', file))); return;
+      tools.prepend(button($t('comparison_deck_a'), () => audio.assign('a', file)), button($t('comparison_deck_b'), () => audio.assign('b', file))); return;
     }
     if (file.kind === 'video') {
       common(file); surface.classList.add('preview-content');
@@ -147,7 +153,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       const siblings = local?.path === file.folder ? local : await modelContext(file, local);
       if (!valid()) return;
       const sibling = siblings.files.find(item => item.path.slice(0, item.path.lastIndexOf('/')) === file.folder && /\.(fbx|glb)$/i.test(item.name));
-      describe('Blender 3D 미리보기를 준비하고 있습니다… (첫 열기는 약 2초 걸립니다)');
+      describe($t('preparing_blender_3d_preview_the_first_preview'));
       try {
         pendingViewer ??= import('./viewer.js').then(module => module.createViewer(fileURL)).catch(error => { pendingViewer = null; throw error; });
         const [engine, data] = await Promise.all([pendingViewer, detail.then(data => data ?? modelContext(file, local))]);
@@ -164,11 +170,11 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
           modelTools(file, file, valid);
         }
         return;
-      } catch {
+      } catch (error) {
         if (!valid()) return;
         viewer?.close(); tools.replaceChildren(); overlay.replaceChildren();
         delete surface.dataset.viewer; delete tools.dataset.viewer; delete overlay.dataset.viewer;
-        common(file);
+        common(file); warn(errorText(error));
         if (sibling) tools.prepend(button(sibling.name, () => jump(file.asset_id, sibling.path)));
         tools.prepend(blenderButton(file));
       }
@@ -176,14 +182,14 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       try {
         const response = await fetch(file.thumb_url, {signal});
         if (!valid()) return;
-        if (response.status !== 200) { describe('3D/내장 미리보기를 만들지 못했습니다. Blender에서 원본을 확인하세요.'); return; }
-        const img = el('img', 'blend-preview'); img.alt = file.name; img.src = file.thumb_url;
+        if (response.status !== 200) { describe($t('could_not_create_a_3d_or_embedded')); return; }
+        const img = el('img', 'blend-preview'); $prop(img, 'alt', file.name); img.src = file.thumb_url;
         surface.replaceChildren(img);
-      } catch { if (valid()) describe('Blender 미리보기를 읽을 수 없습니다.'); }
+      } catch { if (valid()) describe($t('could_not_load_the_blender_preview')); }
       return;
     }
     if (file.kind === 'model') {
-      describe('3D 미리보기를 여는 중…');
+      describe($t('opening_3d_preview'));
       try {
         pendingViewer ??= import('./viewer.js').then(module => module.createViewer(fileURL)).catch(error => { pendingViewer = null; throw error; });
         const [engine, data] = await Promise.all([pendingViewer, detail.then(data => data ?? modelContext(file, local))]);
@@ -203,12 +209,12 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
       } catch (error) {
         if (!valid()) return;
         viewer?.close(); tools.replaceChildren(); overlay.replaceChildren();
-        describe('3D 미리보기를 열 수 없습니다.'); warn(error.message);
+        describe($t('could_not_open_the_3d_preview')); warn(errorText(error));
       }
       return;
     }
     common(file, false);
-    describe('이 파일은 브라우저 미리보기를 지원하지 않습니다.');
+    describe($t('this_file_does_not_support_previewing_in'));
   }
   window.addEventListener('pagehide', event => {
     if (!event.persisted) { stop(); pendingViewer?.then(engine => engine.dispose(), () => {}); }

@@ -1,6 +1,7 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
 
-export const attachmentKinds = {reference: '레퍼런스', photo: '사진', image_markup: '그림 마크업', '3d_sketch': '3D 스케치'};
+export const attachmentKinds = {reference: $t('reference'), photo: $t('photo'), image_markup: $t('image_markup'), '3d_sketch': $t('3d_sketch')};
 const types = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'};
 const maxSize = 40 * 1024 ** 2;
 const $ = id => document.getElementById(id);
@@ -53,16 +54,16 @@ export function caretOf(textarea) {
 // Preview shown above a review note: thumbnail, #N (click inserts it at the caret), × (removes the attachment).
 export function attachmentChip({el, button, fileURL, item, ref, view, insert, remove}) {
   const chip = el('div', 'attachment-chip'), image = el('img');
-  image.src = fileURL(item.path); image.alt = ''; image.loading = 'lazy';
+  image.src = fileURL(item.path); $prop(image, 'alt', ''); image.loading = 'lazy';
   const thumb = button('', view, 'attachment-thumb'); thumb.append(image);
   const tag = button(ref, insert, 'attachment-ref');
-  tag.title = `메모 커서 위치에 ${ref} 끼워넣기`; tag.setAttribute('aria-label', `메모에 ${ref} 끼워넣기`);
-  const drop = setIconButton(button('', remove, 'attachment-remove'), 'trash', `${ref} 첨부 삭제`);
+  $prop(tag, 'title', $t('insert_at_the_note_cursor', {p1: ref})); $attr(tag, 'aria-label', $t('insert_into_note', {p1: ref}));
+  const drop = setIconButton(button('', remove, 'attachment-remove'), 'trash', $t('remove_attachment', {p1: ref}));
   // Keep the caret in the note while clicking the chip controls.
   tag.onmousedown = drop.onmousedown = event => event.preventDefault();
   function name(kind, memo) {
-    thumb.title = `${ref} ${attachmentKinds[kind] ?? '첨부'}${memo ? ` · ${memo}` : ''}`;
-    thumb.setAttribute('aria-label', `${thumb.title} 첨부 이미지 열기`);
+    $prop(thumb, 'title', $live(() => `${ref} ${attachmentKinds[kind] ?? $t('attachment')}${memo ? ` · ${memo}` : ''}`));
+    $attr(thumb, 'aria-label', $t('open_attached_image_2', {p1: thumb.title}));
   }
   name(item.kind, item.note);
   chip.append(thumb, tag, drop);
@@ -87,13 +88,13 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
   function pick(id) { pickerOwner = id; picker.click(); }
   function receive(files, id) {
     if (!files.length || dialog.open) return;
-    if (!id) { notify('사진을 첨부할 애셋을 먼저 선택하세요.', true); return; }
+    if (!id) { notify($t('select_an_asset_before_attaching_photos'), true); return; }
     incoming = filterImageFiles(files);
-    if (!incoming.length) { notify('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)를 선택하세요.', true); return; }
+    if (!incoming.length) { notify($t('choose_png_jpeg_or_webp_images_up'), true); return; }
     assetId = id;
-    $('reference-files').replaceChildren(...incoming.map(file => el('li', '', file.name || '클립보드 이미지')));
-    state.textContent = incoming.length < files.length ? '지원하지 않거나 40 MiB를 초과한 파일은 제외했습니다.' :
-      incoming.length > 1 ? '여러 장은 바로 첨부할 수 있습니다. 스케치는 이미지 한 장을 선택하세요.' : '';
+    $('reference-files').replaceChildren(...incoming.map(file => el('li', '', file.name || $t('clipboard_image'))));
+    $text(state, incoming.length < files.length ? $t('unsupported_files_and_files_above_40_mib') :
+      incoming.length > 1 ? $t('you_can_attach_multiple_images_at_once') : '');
     attach.disabled = close.disabled = false; sketch.disabled = incoming.length !== 1;
     kind.value = 'reference'; dialog.showModal();
   }
@@ -128,14 +129,14 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
       }
       dialog.close();
       onAttached(target, refs);
-      notify(`리뷰에 이미지 ${refs.join(', ')}을 첨부했습니다.`);
-    } catch (error) { state.textContent = error.message; }
+      notify($t('images_attached_to_review', {p1: refs.join(', ')}));
+    } catch (error) { $text(state, errorText(error)); }
     finally { attach.disabled = close.disabled = kind.disabled = false; sketch.disabled = incoming.length !== 1; }
   };
   sketch.onclick = () => {
     const blob = incoming[0], attachment = {kind: kind.value};
     dialog.close();
-    studio.open([{blob, name: blob.name || '클립보드 이미지', attachment}], null, assetId, true, true);
+    studio.open([{blob, name: blob.name || $t('clipboard_image'), attachment}], null, assetId, true, true);
   };
   picker.onchange = () => { receive(picker.files, pickerOwner); picker.value = ''; };
   document.addEventListener('paste', event => {
@@ -159,19 +160,19 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     list.replaceChildren(); strip.replaceChildren();
     if (!entries.length) return;
     const files = entries.map(asImage), manage = el('details', 'attachment-manage');
-    manage.append(el('summary', '', `첨부 관리 · ${entries.length}개`)); manage.open = Boolean(wasOpen);
+    manage.append(el('summary', '', $t('manage_attachments', {p1: entries.length}))); manage.open = Boolean(wasOpen);
     for (const [index, item] of entries.entries()) {
       const ref = `#${index + 1}`;
       const file = files[index], row = el('article', 'attachment-card');
       const insert = () => insertImageRef(note(), ref);
       async function discard(ask) {
-        if (ask && !window.confirm(legacy(item) ? '리뷰에서 첨부를 뺄까요? 이전 보관함의 파일은 그대로 둡니다.' :
-          '리뷰에서 이 첨부와 저장된 사본을 삭제할까요?')) return;
+        if (ask && !window.confirm(String(legacy(item) ? $t('remove_the_attachment_from_the_review_the') :
+          $t('remove_this_attachment_and_its_saved_copy')))) return;
         try {
           await remove(data.id, item);
           onRemoved(data.id, index + 1);
-          notify(`첨부 ${ref}을 삭제했습니다.`);
-        } catch (error) { notify(error.message, true); }
+          notify($t('attachment_removed', {p1: ref}));
+        } catch (error) { notify(errorText(error), true); }
       }
       const preview = attachmentChip({el, button, fileURL, item, ref, insert,
         view: () => studio.open(files, file, data.id), remove: () => discard(false)});
@@ -179,45 +180,45 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
 
       const body = el('div', 'attachment-body'), top = el('div', 'attachment-top'), lead = el('div', 'attachment-lead');
       const tag = button(ref, insert, 'attachment-ref-inline');
-      tag.title = `메모 커서 위치에 ${ref} 끼워넣기`; tag.onmousedown = event => event.preventDefault();
+      $prop(tag, 'title', $t('insert_at_the_note_cursor', {p1: ref})); tag.onmousedown = event => event.preventDefault();
       const badge = attachmentBadge(el, item.kind);
       const actions = el('div', 'actions attachment-actions'), edit = el('div', 'attachment-edit');
-      const type = el('select'); type.setAttribute('aria-label', '첨부 종류');
-      type.append(...Object.entries(attachmentKinds).map(([key, label]) => new Option(label, key))); type.value = item.kind;
+      const type = el('select'); $attr(type, 'aria-label', $t('attachment_type'));
+      type.append(...Object.entries(attachmentKinds).map(([key, label]) => $option(key, label))); type.value = item.kind;
       const memo = el('input'); memo.value = item.note ?? ''; memo.maxLength = 240;
-      memo.placeholder = '한 줄 메모'; memo.setAttribute('aria-label', '첨부 한 줄 메모');
-      const update = button('저장', async () => {
+      $prop(memo, 'placeholder', $t('one_line_note')); $attr(memo, 'aria-label', $t('one_line_attachment_note'));
+      const update = button($t('save'), async () => {
         update.disabled = type.disabled = memo.disabled = true;
         try {
           const result = await change(data.id, () => api('/api/review-attachment', jsonPost({asset_id: data.id,
             path: item.path, kind: type.value, note: memo.value})), false);
           const saved = result.markups.find(entry => entry.path === item.path);
-          badge.dataset.kind = saved.kind; badge.textContent = attachmentKinds[saved.kind];
+          badge.dataset.kind = saved.kind; $text(badge, attachmentKinds[saved.kind]);
           file.attachment.kind = saved.kind; file.attachment.note = memo.value = saved.note;
-          preview.name(saved.kind, saved.note); notify('첨부 종류와 메모를 저장했습니다.');
-        } catch (error) { notify(error.message, true); }
+          preview.name(saved.kind, saved.note); notify($t('attachment_type_and_note_saved'));
+        } catch (error) { notify(errorText(error), true); }
         finally { update.disabled = type.disabled = memo.disabled = false; }
       });
       memo.onkeydown = event => {
         if (event.key === 'Enter' && !event.isComposing && !event.ctrlKey) { event.preventDefault(); update.click(); }
       };
       lead.append(tag, badge); top.append(lead, type); edit.append(memo, update);
-      actions.append(setIconButton(button('', () => studio.open(files, file, data.id, true), 'quiet'), 'pencil', '다시 스케치'),
-        setIconButton(button('', () => action('explorer', item.path), 'quiet'), 'folderOpen', '파일 위치'),
-        setIconButton(button('', () => discard(true), 'quiet studio-danger'), 'trash', '첨부 삭제'));
+      actions.append(setIconButton(button('', () => studio.open(files, file, data.id, true), 'quiet'), 'pencil', $t('sketch_again')),
+        setIconButton(button('', () => action('explorer', item.path), 'quiet'), 'folderOpen', $t('file_location')),
+        setIconButton(button('', () => discard(true), 'quiet studio-danger'), 'trash', $t('remove_attachment_2')));
       body.append(top, edit); row.append(body, actions); manage.append(row);
     }
     list.append(manage);
   }
   function zone(id, openSketch) {
     const node = el('details', 'attachment-drop');
-    const toggle = setIconButton(el('summary'), 'clip', '이미지 첨부',
-      '이미지 첨부 · 끌어오거나 메모에 Ctrl+V로 붙여넣을 수 있습니다.');
+    const toggle = setIconButton(el('summary'), 'clip', $t('attach_image'),
+      $t('attach_image_drag_it_here_or_paste'));
     const choices = el('div', 'actions');
-    choices.append(button('스케치', () => {
+    choices.append(button($t('sketch'), () => {
       node.open = false;
       if (!openSketch()) pick(id);
-    }, 'quiet'), button('사진 · 레퍼런스', () => { node.open = false; pick(id); }, 'quiet'));
+    }, 'quiet'), button($t('photo_reference'), () => { node.open = false; pick(id); }, 'quiet'));
     node.append(toggle, choices);
     dropZone(node, files => receive(files, id));
     return node;

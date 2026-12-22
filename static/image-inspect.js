@@ -1,7 +1,7 @@
+import {t as $t, text as $text, attr as $attr, live as $live, number, joined} from './i18n.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
 import {setIconButton} from './actions-menu.js';
 
-const byteFormat = new Intl.NumberFormat('ko-KR');
 const channels = ['RGBA', 'R', 'G', 'B', 'A'];
 const fileSizes = new WeakMap(), imageHeaders = new WeakMap();
 
@@ -14,22 +14,22 @@ export function imageHeaderLabel(file) {
       .then(data => {
         const header = data?.header;
         if (!header) return '';
-        const colors = {0: '회색조', 2: 'RGB', 3: '인덱스 색상', 4: '회색조 + 알파', 6: 'RGBA'};
-        const extra = header.format === 'PNG' ? ` · ${colors[header.color_type]} (색상 유형 ${header.color_type})` :
-          header.orientation ? ` · EXIF 방향 ${header.orientation}` : '';
-        return `원본 ${header.format} 헤더: ${header.width} × ${header.height} px · ${header.bit_depth} bit${extra}`;
+        const colors = {0: $t('grayscale'), 2: 'RGB', 3: $t('indexed_color'), 4: $t('grayscale_alpha'), 6: 'RGBA'};
+        const extra = header.format === 'PNG' ? $t('color_type', {p1: colors[header.color_type], p2: header.color_type}) :
+          header.orientation ? $t('exif_orientation', {p1: header.orientation}) : '';
+        return $t('original_header_px_bit', {p1: header.format, p2: header.width, p3: header.height, p4: header.bit_depth, p5: extra});
       }).catch(() => ''));
   }
   return imageHeaders.get(file);
 }
 
 export function imageTools(host, change, download) {
-  const channel = document.createElement('select'); channel.setAttribute('aria-label', '이미지 채널');
+  const channel = document.createElement('select'); $attr(channel, 'aria-label', $t('image_channel'));
   channel.append(...channels.map(value => new Option(value)));
   const state = {channel: 'RGBA', tiles: false, solid: false};
   function toggle(label, key, icon) {
     const button = document.createElement('button'); button.type = 'button';
-    if (icon) setIconButton(button, icon, label); else button.textContent = label;
+    if (icon) setIconButton(button, icon, label); else $text(button, label);
     button.setAttribute('aria-pressed', 'false');
     button.onclick = () => {
       state[key] = !state[key]; button.setAttribute('aria-pressed', String(state[key])); change(state);
@@ -37,27 +37,27 @@ export function imageTools(host, change, download) {
     return button;
   }
   channel.onchange = () => { state.channel = channel.value; change(state); };
-  host.append(toggle('단색 배경', 'solid', 'solid'), channel, toggle('타일 (3×3)', 'tiles', 'grid'));
+  host.append(toggle($t('solid_background'), 'solid', 'solid'), channel, toggle($t('tile_3_3'), 'tiles', 'grid'));
   if (download) {
     Object.assign(state, {nearest: true, flip: false, bounds: false, brightness: 100, contrast: 100, padding: 0});
     function slider(key, label, min, max, unit) {
       const field = document.createElement('label'), input = document.createElement('input'), output = document.createElement('output');
       input.type = 'range'; input.min = min; input.max = max; input.value = state[key];
-      function sync() { output.textContent = `${state[key]}${unit}`; }
+      function sync() { $text(output, `${state[key]}${unit}`); }
       input.oninput = () => { state[key] = Number(input.value); sync(); change(state); };
       sync(); field.append(`${label} `, input, output); return field;
     }
-    const nearest = toggle('최근접 픽셀 확대', 'nearest'); nearest.setAttribute('aria-pressed', 'true');
-    const save = setIconButton(document.createElement('button'), 'download', '조정 PNG 다운로드',
-      '조정 PNG 다운로드 · 녹색 반전, 밝기, 대비, 투명 패딩만 적용'); save.type = 'button';
+    const nearest = toggle($t('nearest_neighbor_zoom'), 'nearest'); nearest.setAttribute('aria-pressed', 'true');
+    const save = setIconButton(document.createElement('button'), 'download', $t('download_adjusted_png'),
+      $t('download_adjusted_png_only_green_channel_inversion')); save.type = 'button';
     save.onclick = async () => {
       save.disabled = true;
       try { await download(state); }
       finally { save.disabled = false; }
     };
-    host.append(nearest, toggle('녹색 반전 (Flip G)', 'flip'), toggle('불투명 영역 경계', 'bounds'),
-      slider('brightness', '밝기', 0, 200, '%'), slider('contrast', '대비', 0, 200, '%'),
-      slider('padding', '패딩', 0, 128, ' px'), save);
+    host.append(nearest, toggle($t('invert_green_channel_flip_g'), 'flip'), toggle($t('opaque_bounds'), 'bounds'),
+      slider('brightness', $t('brightness'), 0, 200, '%'), slider('contrast', $t('contrast'), 0, 200, '%'),
+      slider('padding', $t('padding'), 0, 128, ' px'), save);
   }
   return state;
 }
@@ -113,15 +113,18 @@ function gcd(a, b) { while (b) [a, b] = [b, a % b]; return a; }
 function imageMetadata(image, file, size) {
   const w = image.naturalWidth, h = image.naturalHeight, divisor = gcd(w, h);
   const ext = file.ext ?? /\.[^.]+$/.exec(file.name)?.[0] ?? '';
-  return `${w} × ${h} px · ${w / divisor}:${h / divisor} · ${ext.slice(1).toUpperCase()}` +
-    (Number.isFinite(size) ? ` · ${byteFormat.format(size)} bytes` : ' · 파일 크기 미확인');
+  return joined([
+    $live(() => `${number(w)} × ${number(h)} px · ${number(w / divisor)}:${number(h / divisor)}`),
+    ext.slice(1).toUpperCase(),
+    Number.isFinite(size) ? $t('bytes', {p1: size}) : $t('file_size_unknown'),
+  ].filter(Boolean), ' · ');
 }
 
 function describeImage(info, image, file, current) {
   let size = file.size ?? file.blob?.size, suffix = '', header = '';
   function describe(note = suffix) {
     suffix = note;
-    info.textContent = [imageMetadata(image, file, size), header, note].filter(Boolean).join(' · ');
+    $text(info, joined([imageMetadata(image, file, size), header, note].filter(Boolean), ' · '));
   }
   describe();
   imageHeaderLabel(file).then(label => { if (current()) { header = label; describe(); } });
@@ -146,15 +149,15 @@ export function imageInspection(sheet, image, {pixel, info, feedback}) {
   tiled.setAttribute('aria-hidden', 'true'); grid.setAttribute('aria-hidden', 'true');
   tiled.append(preview); sheet.append(tiled, grid, boundsLine, paddingLine);
   let version = 0, idle = 0, job = 0, sampler, lastX = -1, lastY = -1, frame = 0, allocated;
-  const defaultPixel = '1:1 이상에서 픽셀 확인 · 브라우저 디코드 표시 RGBA';
-  function leave() { lastX = lastY = -1; pixel.textContent = ''; }
+  const defaultPixel = $t('inspect_pixels_at_1_1_or_higher');
+  function leave() { lastX = lastY = -1; $text(pixel, ''); }
   function clear() {
     ++version; cancelAnimationFrame(job); cancelAnimationFrame(frame); clearTimeout(idle); frame = 0;
     delete image.dataset.inspectHidden; delete sheet.dataset.solid;
     grid.hidden = tiled.hidden = boundsLine.hidden = paddingLine.hidden = true;
     if (allocated && allocated !== preview) allocated.width = allocated.height = 0;
     preview.width = preview.height = 0; allocated = null;
-    tiled.style.removeProperty('--tile-surface'); output.textContent = ''; leave();
+    tiled.style.removeProperty('--tile-surface'); $text(output, ''); leave();
   }
   function update(state, file, enabled = true) {
     clear();
@@ -162,7 +165,7 @@ export function imageInspection(sheet, image, {pixel, info, feedback}) {
     sheet.dataset.solid = String(state.solid);
     const width = image.naturalWidth, height = image.naturalHeight;
     const ticket = version;
-    const describe = info ? describeImage(info, image, file, () => ticket === version) : note => { output.textContent = note; };
+    const describe = info ? describeImage(info, image, file, () => ticket === version) : note => { $text(output, note); };
     if (state.padding) {
       paddingLine.style.inset = `-${state.padding}px`; paddingLine.hidden = false;
     }
@@ -178,7 +181,7 @@ export function imageInspection(sheet, image, {pixel, info, feedback}) {
     if (!transformed && !state.bounds) return;
     const scale = Math.min(1, Math.sqrt(1_800_000 / (width * height * factor ** 2)), 4096 / (width * factor), 4096 / (height * factor));
     const w = Math.max(1, Math.floor(width * scale)), h = Math.max(1, Math.floor(height * scale));
-    describe('미리보기 계산 중…');
+    describe($t('calculating_preview'));
     job = requestAnimationFrame(() => { idle = setTimeout(() => {
       if (ticket !== version) return;
       try {
@@ -214,20 +217,20 @@ export function imageInspection(sheet, image, {pixel, info, feedback}) {
               tiled.hidden = false; image.dataset.inspectHidden = '';
             } else target.width = target.height = 0;
             allocated = null;
-            let description = scale < 1 ? '축소 표시 (픽셀 확인은 원본 크기)' : '';
+            let description = scale < 1 ? $t('scaled_down_inspect_pixels_at_original_size') : '';
             if (bounds && bounds[2] > 0) {
               const [left, top, right, bottom] = bounds;
               boundsLine.style.inset = `${top / h * 100}% ${(w - right) / w * 100}% ${(h - bottom) / h * 100}% ${left / w * 100}%`;
               boundsLine.hidden = false;
               const padding = [left * width / w, top * height / h, (w - right) * width / w, (h - bottom) * height / h];
-              const note = `투명 여백 (좌/상/우/하): ${padding.map(Math.round).join('/')} px`;
-              description = description ? `${description} · 추정 ${note}` : note;
-            } else if (bounds) description = scale < 1 ? `${description} · 보이는 픽셀 없음` : '완전히 투명한 이미지';
+              const note = $t('transparent_padding_left_top_right_bottom_px', {p1: padding.map(Math.round).join('/')});
+              description = description ? $t('estimate', {p1: description, p2: note}) : note;
+            } else if (bounds) description = scale < 1 ? $t('no_visible_pixels', {p1: description}) : $t('fully_transparent_image');
             describe(description);
-          } catch { describe('미리보기를 표시할 수 없습니다.'); }
+          } catch { describe($t('could_not_display_the_preview')); }
         }
         band();
-      } catch { describe('미리보기를 표시할 수 없습니다.'); }
+      } catch { describe($t('could_not_display_the_preview')); }
     }, 0); });
   }
   function captureLayers(state, ink = null) {
@@ -261,8 +264,8 @@ export function imageInspection(sheet, image, {pixel, info, feedback}) {
         }
         sampler.clearRect(0, 0, 1, 1);
         sampler.drawImage(image, lastX, lastY, 1, 1, 0, 0, 1, 1);
-        pixel.textContent = `X ${lastX} · Y ${lastY} · RGBA ${sampler.getImageData(0, 0, 1, 1).data.join(', ')} · 브라우저 디코드 표시 색`;
-      } catch { pixel.textContent = defaultPixel; }
+        $text(pixel, $t('x_y_rgba_browser_decoded_color', {p1: lastX, p2: lastY, p3: sampler.getImageData(0, 0, 1, 1).data.join(', ')}));
+      } catch { $text(pixel, defaultPixel); }
     });
   }
   return {update, clear, zoom, hover, leave, captureLayers};

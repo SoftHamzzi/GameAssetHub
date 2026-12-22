@@ -17,10 +17,12 @@ PNG = b'\x89PNG\r\n\x1a\n'
 GLB = b'glTF'
 CACHE_NAME = re.compile(r'[0-9a-f]{40}\.png\Z')
 CACHE_GLB_NAME = re.compile(r'[0-9a-f]{40}\.glb\Z')
+BLEND_THUMB_RENDERER = 1
 
 
-def thumb_key(ref, size, mtime_ns):
-    return blake2b(f'{ref}\0{size}\0{mtime_ns}'.encode('utf-8', 'surrogatepass'), digest_size=20).hexdigest() + '.png'
+def thumb_key(ref, size, mtime_ns, ctime_ns=0):
+    recipe = f'blend-{BLEND_THUMB_RENDERER}:{ctime_ns}\0' if ref.lower().endswith('.blend') else 'model-missing-texture-v2\0'
+    return blake2b(f'{recipe}{ref}\0{size}\0{mtime_ns}'.encode('utf-8', 'surrogatepass'), digest_size=20).hexdigest() + '.png'
 
 
 def glb_key(ref, size, mtime_ns):
@@ -65,7 +67,7 @@ def extract_blend_preview(source):
                 return read_preview(stream)
         source.seek(0)
         return read_preview(source)
-    except (OSError, EOFError, ValueError, zlib.error):
+    except (gzip.BadGzipFile, EOFError, ValueError, zlib.error):
         return None
 
 

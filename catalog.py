@@ -1,7 +1,7 @@
-"""Folder inventory, export dimensions and read-only Unreal package links."""
+"""Folder inventory, export dimensions and read-only game engine links."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import blake2b
 from heapq import nlargest
 from itertools import chain
@@ -13,6 +13,7 @@ import re
 import stat
 from urllib.parse import quote, urlencode
 
+from hub_i18n import korean, msg
 from review_rounds import public_review, round_state
 from thumbnails import thumb_key
 
@@ -30,10 +31,14 @@ FILES = INGEST | TEXT | IMAGE_SOURCES
 BROWSE_KINDS = {'blend': 'model', 'manifest': 'text'}
 # Text sources are sent as downloads; the bounded JSON endpoint serves inline text.
 BROWSER_MEDIA = IMAGES | AUDIO | VIDEO_TYPES.keys() | MODELS | MESH_SUPPORT
-STAGES = ('concept', 'tripo', 'blender', 'render', 'audio', 'ue')
+ENGINE_STAGE = 'engine'
+STAGES = ('concept', 'tripo', 'blender', 'render', 'audio', ENGINE_STAGE)
+AI_GENERATORS = ('tripo', 'meshy')
+AI_INBOX_DIR = '_Tripo'
+AI_INBOX_LABEL = msg('ai_generation_inbox')
 ART_CATEGORIES = frozenset(('Props', 'Monsters', 'Character', 'Environment', 'UI', 'Concept', 'Fx'))
 SKIP = frozenset(('_assethub', '_shared', 'tools', '__pycache__', 'node_modules'))
-PACKAGE = re.compile(r'/Game(?:/[\w-]+)+(?:\.[\w-]+)?\Z')
+UNREAL_PACKAGE = re.compile(r'/Game(?:/[\w-]+)+(?:\.[\w-]+)?\Z')
 MESH_NAME = re.compile(r'(?:SM|SK)_[\w-]+\Z')
 MANIFEST_NAME = re.compile(r'manifest|export[_. -]?report', re.I)
 SIDECARS = (re.compile(r'licen[cs]e|copying|notice', re.I), re.compile(r'readme', re.I), MANIFEST_NAME)
@@ -44,6 +49,69 @@ FILE_KINDS = {ext: kind for kind, extensions in (
     ('text', TEXT), ('archive', ('.zip', '.7z')),
 ) for ext in extensions}
 PHYSICAL_KINDS = frozenset(FILE_KINDS.values()) | {'other'}
+
+
+@dataclass(frozen=True, slots=True)
+class EngineAdapter:
+    name: str
+    extensions: frozenset[str] | None
+    prefix: str = ''
+    package_paths: bool = False
+    project_marker: str = ''
+    unreal_registry: bool = False
+
+    def path_root(self, content, repo):
+        if not self.project_marker:
+            return content
+        for folder in chain((content,), content.parents):
+            if not folder.is_relative_to(repo):
+                break
+            if (folder / self.project_marker).is_file():
+                return folder
+        return None
+
+    def display_path(self, relative):
+        if self.package_paths:
+            relative = relative.with_suffix('')
+        return self.prefix + relative.as_posix()
+
+
+ENGINE_ADAPTERS = {
+    'unreal': EngineAdapter('Unreal Engine', frozenset(('.uasset', '.umap')), '/Game/',
+                            package_paths=True, unreal_registry=True),
+    'unity': EngineAdapter('Unity', frozenset((
+        '.unity .prefab .asset .mat .anim .controller .fbx .obj .blend .dae '
+        '.png .jpg .jpeg .tga .tif .tiff .bmp .gif .psd .exr .hdr .wav .ogg .mp3 .flac .mp4 .mov .webm'
+    ).split()), 'Assets/'),
+    'godot': EngineAdapter('Godot', frozenset((
+        '.tscn .scn .tres .res .glb .gltf .fbx .obj .blend '
+        '.png .jpg .jpeg .webp .svg .bmp .tga .exr .hdr .wav .ogg .mp3'
+    ).split()), 'res://', project_marker='project.godot'),
+    'custom': EngineAdapter('Custom', None),
+}
+
+
+def configure_engine(config):
+    engine = config.get('engine', 'unreal' if 'content' in config or 'qa' in config else None)
+    if engine is not None and (not isinstance(engine, str) or engine not in ENGINE_ADAPTERS):
+        raise ValueError('engine must be one of ' + ', '.join(ENGINE_ADAPTERS) + ', or null.')
+    adapter = ENGINE_ADAPTERS.get(engine)
+    if adapter and adapter.extensions is None:
+        extensions = config.get('engine_extensions')
+        prefix = config.get('engine_prefix', '')
+        if (not isinstance(extensions, list) or not extensions or
+                any(not isinstance(ext, str) or not re.fullmatch(r'\.[a-zA-Z0-9_-]+', ext) for ext in extensions)):
+            raise ValueError('engine_extensions must be a non-empty list of extensions starting with a dot.')
+        if not isinstance(prefix, str) or any(ord(c) < 32 or c == '\\' for c in prefix):
+            raise ValueError('engine_prefix must be one line with forward slashes.')
+        if prefix and not prefix.endswith('/'):
+            prefix += '/'
+        adapter = replace(adapter, extensions=frozenset(ext.lower() for ext in extensions), prefix=prefix)
+    elif config.keys() & {'engine_extensions', 'engine_prefix'}:
+        raise ValueError('engine_extensions and engine_prefix are only for the custom engine.')
+    if adapter and 'content' not in config and not (adapter.unreal_registry and 'qa' in config):
+        raise ValueError('Configure content when selecting an engine.')
+    return engine, adapter
 
 
 def is_text(path):
@@ -58,15 +126,19 @@ class HubError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+        self.message = message
+
+    def __str__(self):
+        return korean(self.message)
 
 
 def relative_parts(value):
     if not isinstance(value, str) or not value or '\\' in value or ':' in value:
-        raise HubError(403, '프로젝트 상대 경로만 사용할 수 있습니다.')
+        raise HubError(403, msg('only_project_relative_paths_are_allowed'))
     parts = value.split('/')
     if any(not part or part in ('.', '..') or part.endswith(('.', ' ')) or
            any(ord(c) < 32 or c in '<>"|?*' for c in part) for part in parts):
-        raise HubError(403, '허용되지 않은 경로입니다.')
+        raise HubError(403, msg('this_path_is_not_allowed'))
     return parts
 
 
@@ -75,7 +147,7 @@ class Paths:
         self.repo = Path(repo).resolve()
         config = {} if config is None else config
         if not isinstance(config, dict) or config.keys() - (LEGACY_LIBRARIES.keys() | {
-                'roots', 'qa', 'content', 'title', 'state_dir', 'ai_dispatch'}):
+                'roots', 'qa', 'content', 'engine', 'engine_extensions', 'engine_prefix', 'title', 'state_dir', 'ai_dispatch'}):
             raise ValueError('Invalid hub_config.json keys.')
         legacy = config.keys() & LEGACY_LIBRARIES.keys()
         if 'roots' in config and legacy:
@@ -98,9 +170,9 @@ class Paths:
                               if key in legacy}
         self.art_root = self.libraries['source_art'][1] if not self.generic and 'source_art' in legacy else None
         self.audio_root = self.libraries['source_audio'][1] if not self.generic and 'source_audio' in legacy else None
-        self.qa_root = self.project_root(config['qa']) if 'qa' in config else None
-        self.content_root = self.project_root(config['content']) if 'content' in config else None
-        self.ue_enabled = self.qa_root is not None or self.content_root is not None
+        self.engine, self.adapter = configure_engine(config)
+        self.qa_root = self.project_root(config['qa']) if self.adapter and self.adapter.unreal_registry and 'qa' in config else None
+        self.content_root = self.project_root(config['content']) if self.adapter and 'content' in config else None
         self.edit_roots = tuple(root for _, root in self.libraries.values())
         optional = tuple(root for root in (self.qa_root, self.content_root) if root is not None)
         all_roots = (*self.edit_roots, *optional)
@@ -128,12 +200,12 @@ class Paths:
         self.markup_prefix = (self.rel(self.markup_dir) if self.state_dir.is_relative_to(self.repo)
                               else '.assethub/markups') + '/'
         relative_parts(self.markup_prefix[:-1])
-        self.inbox = source / '_Tripo' / 'Inbox'
+        self.inbox = source / AI_INBOX_DIR / 'Inbox'
 
     def project_root(self, value):
         location = self.repo if value == '.' else self.repo.joinpath(*relative_parts(value))
         if location != location.resolve() or (value != '.' and not visible_ref(value)):
-            raise HubError(403, '루트는 저장소 내부의 실제 폴더여야 합니다.')
+            raise HubError(403, msg('the_root_must_be_a_real_folder'))
         return location
 
     def rel(self, path):
@@ -152,12 +224,12 @@ class Paths:
         try:
             target = raw.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
-            raise HubError(403, '경로를 확인할 수 없습니다.') from exc
+            raise HubError(403, msg('could_not_verify_the_path')) from exc
         if (raw != target or not any(target.is_relative_to(root) for root in roots) or
                 (roots == self.read_roots and not visible_ref(value)) or
                 (target.is_relative_to(self.state_dir) and self.markup_dir not in roots) or
                 (target.is_relative_to(self.legacy_review_dir) and self.legacy_markup_dir not in roots)):
-            raise HubError(403, '허용된 프로젝트 폴더 밖의 경로입니다.')
+            raise HubError(403, msg('the_path_is_outside_the_allowed_project'))
         return target
 
     def attachment_root(self, value):
@@ -178,10 +250,10 @@ class Paths:
         if is_text(path):
             if (not visible_ref(value) or not any(path.is_relative_to(root) for root in self.edit_roots)
                     and not (path.suffix.lower() == '.json' and self.qa_root and path.is_relative_to(self.qa_root))):
-                raise HubError(403, '이 문서는 미리보기를 허용하지 않습니다.')
+                raise HubError(403, msg('this_document_cannot_be_previewed'))
         return path
 
-    def content_exists(self, package, kind):
+    def unreal_package_exists(self, package, kind):
         root = self.content_root
         if root is None:
             return False
@@ -190,7 +262,7 @@ class Paths:
             if kind == 'directory':
                 return self.resolve(self.rel(root / name), (root,)).is_dir()
             return any(self.resolve(self.rel(root / (name + suffix)), (root,)).is_file()
-                       for suffix in ('.uasset', '.umap'))
+                       for suffix in sorted(self.adapter.extensions))
         except (HubError, OSError):
             return False
 
@@ -237,69 +309,260 @@ def primary_dimensions(node):
     return dimensions(size)
 
 
-def visible_entries(directory, state_dir):
-    """Use DirEntry's cached metadata and reject links and Windows junctions."""
-    if os.fspath(directory) == state_dir:
-        return
+def redirected(info):
+    return stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def visible_entries(directory, excluded_name):
+    """Use DirEntry metadata without following symlinks or Windows reparse points."""
     try:
         with os.scandir(directory) as listing:
             for entry in listing:
-                if entry.name.startswith('.') or entry.name.casefold() in SKIP or entry.path == state_dir:
+                name = entry.name
+                if name.startswith('.'):
+                    continue
+                if name.casefold() in SKIP or (excluded_name is not None and os.path.normcase(name) == excluded_name):
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                        yield entry, info
                 except FileNotFoundError:
                     continue
+                if not redirected(info):
+                    yield name, info
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return
 
 
-def entries(directory, paths):
-    for entry, info in visible_entries(directory, os.fspath(paths.state_dir)):
-        yield Path(entry.path), info
+def live_entries(path, paths):
+    state = paths.state_dir
+    excluded = os.path.normcase(state.name) if path == state.parent else None
+    for name, info in visible_entries(os.fspath(path), excluded):
+        yield path / name, info
 
 
-def directory_tree(paths):
-    """Cold tree requests only need names and counts, not manifests or browse metadata."""
-    def visit(directory, library, name, ref):
-        children = []
-        direct = 0
-        for entry, info in visible_entries(directory, os.fspath(paths.state_dir)):
-            if stat.S_ISDIR(info.st_mode):
-                children.append(visit(entry.path, library, entry.name, f'{ref}/{entry.name}' if ref != '.' else entry.name))
-            elif stat.S_ISREG(info.st_mode):
-                direct += 1
-        children.sort(key=lambda node: node['name'].casefold())
-        return dict(id=ref, name=name, path=ref, library=library,
-                    file_count=direct + sum(child['file_count'] for child in children),
-                    direct_files=direct, children=children)
-
-    return [visit(root, library, name, paths.rel(root)) for library, (name, root) in paths.libraries.items()
-            if root.resolve() == root]
+def live_directory(paths, ref):
+    path = paths.resolve(ref, paths.edit_roots)
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return path, None
+    if redirected(info) or not stat.S_ISDIR(info.st_mode):
+        return path, None
+    return path, info
 
 
-def catalog_signature(paths):
-    """Fingerprint watched directory entries, never open or decode asset files."""
-    digest = blake2b(digest_size=16)
-    files = directories = 0
+def directory_label(name, library_child):
+    return AI_INBOX_LABEL if library_child and name == AI_INBOX_DIR else name
 
-    def visit(directory):
-        nonlocal files, directories
-        for path, info in sorted(entries(directory, paths), key=lambda entry: entry[0].name):
-            if stat.S_ISDIR(info.st_mode):
-                directories += 1
-                digest.update(f'd\0{paths.rel(path)}\0{info.st_mtime_ns}\0'.encode('utf-8', 'surrogatepass'))
-                visit(path)
-            elif stat.S_ISREG(info.st_mode):
-                files += 1
-                digest.update(f'f\0{paths.rel(path)}\0{info.st_mtime_ns}\0{info.st_size}\0'.encode('utf-8', 'surrogatepass'))
 
-    for root in paths.edit_roots:
-        if root.resolve() == root:
-            visit(root)
-    return dict(signature=digest.hexdigest(), files=files, directories=directories)
+def legacy_registry_rows(items, devices):
+    if isinstance(items, dict):
+        entries_by_folder = defaultdict(list)
+        if isinstance(declared := items.get('manifest_entries'), list):
+            for ref in declared:
+                if isinstance(ref, str):
+                    entries_by_folder[Path(ref).stem.split('.', 1)[0].casefold()].append(ref)
+        if isinstance(rows := items.get('items'), list):
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get('item'), str):
+                    name = row['item']
+                    yield name, row, 'C3_ItemModels.json', entries_by_folder[name.casefold()]
+    if isinstance(devices, dict) and isinstance(devices.get('devices'), dict):
+        for name, row in devices['devices'].items():
+            if isinstance(row, dict):
+                yield name, row, 'C4_DeviceModels.json', [row.get('report')]
+
+
+class RegistryInputs:
+    """Fingerprint the files that contribute content, not just catalogue metadata."""
+
+    def __init__(self, paths, digest):
+        self.files = {}
+        self.warnings = []
+        self.ref = paths.rel(paths.qa_root / 'ContentPaths.json')
+
+        def capture(ref, *, warn_blocked=False):
+            if ref not in self.files:
+                try:
+                    path = paths.resolve(ref)
+                    data = path.read_bytes()
+                    state = 'present'
+                except FileNotFoundError:
+                    state, data = 'missing', b''
+                except HubError:
+                    state, data = ('invalid' if warn_blocked else 'blocked'), b''
+                except (OSError, ValueError):
+                    state, data = 'invalid', b''
+                self.files[ref] = state, data
+                digest.update(f'{ref}\0{state}\0{len(data)}\0'.encode('utf-8', 'surrogatepass'))
+                digest.update(data)
+
+        capture(self.ref, warn_blocked=True)
+        tables = [paths.rel(paths.qa_root / name) for name in ('C3_ItemModels.json', 'C4_DeviceModels.json')]
+        legacy = []
+        for ref in tables:
+            capture(ref, warn_blocked=True)
+            state, value = self.decode(ref)
+            if state == 'invalid':
+                self.warnings.append(msg('could_not_read', p1=ref))
+            legacy.append(value)
+        self.legacy = [item for item in legacy_registry_rows(*legacy)
+                       if isinstance(folder := item[1].get('folder'), str) and UNREAL_PACKAGE.fullmatch(folder)]
+        for _, _, _, manifests in self.legacy:
+            for ref in manifests:
+                if isinstance(ref, str):
+                    capture(ref)
+
+    def decode(self, ref):
+        state, data = self.files[ref]
+        if state == 'present':
+            try:
+                return state, json.loads(data.decode('utf-8-sig'))
+            except ValueError:
+                state = 'invalid'
+        return state, None
+
+
+class DiskInventory:
+    """One live walk supplies the signature and the inputs for both catalog views."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.roots = {}
+        self.folders = {}
+        self.engine_files = []
+        self.engine_state = None
+        self.address_root = None
+        self.registry = None
+        state_parent = os.path.normcase(paths.state_dir.parent)
+        state_name = os.path.normcase(paths.state_dir.name)
+        sources = {root: paths.rel(root) for root in paths.edit_roots}
+        adapter = paths.adapter
+        config = (paths.generic, [(key, name, sources[root]) for key, (name, root) in paths.libraries.items()],
+                  paths.rel(paths.content_root) if paths.content_root else None,
+                  paths.rel(paths.qa_root) if paths.qa_root else None, paths.engine,
+                  (adapter.prefix, sorted(adapter.extensions)) if adapter else None)
+        layout = blake2b(json.dumps(config, ensure_ascii=True).encode('ascii'), digest_size=16)
+        digest = blake2b(digest_size=16)
+        files = directories = 0
+
+        def add(value):
+            layout.update(value.encode('utf-8', 'surrogatepass'))
+
+        def visit(directory, ref, *, engine=False):
+            nonlocal files, directories
+            slot = os.path.normcase(directory)
+            rows = dict(sorted(visible_entries(directory, state_name if slot == state_parent else None)))
+            if not engine:
+                self.folders[ref] = rows
+            for name, info in rows.items():
+                if stat.S_ISDIR(info.st_mode):
+                    directories += not engine
+                    child = os.path.join(directory, name)
+                    add(f'd{name}\0')
+                    visit(child, name if ref == '.' else f'{ref}/{name}', engine=engine)
+                    layout.update(b'/')
+                elif stat.S_ISREG(info.st_mode):
+                    if engine:
+                        if os.path.splitext(name)[1].lower() in adapter.extensions:
+                            self.engine_files.append(os.path.join(directory, name))
+                            add(f'e{name}\0')
+                    else:
+                        files += 1
+                        add(f'f{name}\0')
+                        digest.update(f'{info.st_mtime_ns}:{info.st_size}:{info.st_ctime_ns}:'
+                                      f'{info.st_dev}:{info.st_ino}:{info.st_mode}\0'.encode('ascii'))
+
+        def root_info(root):
+            if root.resolve() != root:
+                return False, None
+            try:
+                info = root.lstat()
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                return True, None
+            return not redirected(info), info
+
+        for root, ref in sources.items():
+            safe, info = root_info(root)
+            if safe:
+                self.roots[root] = info.st_mtime if info and stat.S_ISDIR(info.st_mode) else 0
+                add(f'r{ref}\0')
+                if info and stat.S_ISDIR(info.st_mode):
+                    visit(os.fspath(root), ref)
+        if paths.qa_root:
+            self.registry = RegistryInputs(paths, layout)
+        elif root := paths.content_root:
+            safe, info = root_info(root)
+            if not safe or not info or not stat.S_ISDIR(info.st_mode):
+                self.engine_state = 'unconfigured' if adapter.unreal_registry else 'missing'
+            else:
+                self.address_root = adapter.path_root(root, paths.repo)
+                if self.address_root is None:
+                    self.engine_state = 'invalid'
+                else:
+                    self.engine_state = 'unconfigured' if adapter.unreal_registry else 'ready'
+                    add(f'a{paths.rel(self.address_root)}\0')
+                    visit(os.fspath(root), paths.rel(root), engine=True)
+            add(self.engine_state + '\0')
+        self.layout = layout.hexdigest()
+        digest.update(layout.digest())
+        self.report = dict(signature=digest.hexdigest(), files=files, directories=directories)
+
+    def folder_entries(self, ref):
+        rows = self.folders.get(ref)
+        if rows is None and os.name == 'nt':
+            directory = self.paths.repo / ref
+            resolved = directory.resolve()
+            if resolved == directory:
+                rows = self.folders.get(self.paths.rel(resolved))
+                if rows is not None:
+                    self.folders[ref] = rows
+        return rows
+
+    def entries(self, directory):
+        rows = self.folder_entries(self.paths.rel(directory))
+        if rows is not None:
+            for name, info in rows.items():
+                yield directory / name, info
+
+    def file_info(self, ref):
+        parent, _, name = ref.rpartition('/')
+        rows = self.folder_entries(parent or '.')
+        info = rows.get(name) if rows is not None else None
+        if info is None or not stat.S_ISREG(info.st_mode):
+            raise KeyError(ref)
+        return info
+
+    def tree(self):
+        def visit(library, name, ref, root=False):
+            children = []
+            direct = 0
+            rows = self.folders.get(ref)
+            for item, info in rows.items() if rows is not None else ():
+                if stat.S_ISDIR(info.st_mode):
+                    child_ref = f'{ref}/{item}' if ref != '.' else item
+                    children.append(visit(library, directory_label(item, root), child_ref))
+                elif stat.S_ISREG(info.st_mode):
+                    direct += 1
+            children.sort(key=lambda node: node['path'].casefold())
+            return dict(id=ref, name=name, path=ref, library=library,
+                        file_count=direct + sum(child['file_count'] for child in children),
+                        direct_files=direct, children=children)
+
+        paths = self.paths
+        return [visit(library, name, paths.rel(root), root=True)
+                for library, (name, root) in paths.libraries.items() if root in self.roots]
+
+
+def match_engine_name(by_stem, by_name, segments):
+    matches = by_stem.get(segments[-1])
+    if matches:
+        return matches
+    for segment in reversed(segments):
+        matches = by_name.get(segment)
+        if matches and len(matches) == 1:
+            return matches
+    return ()
 
 
 @dataclass(slots=True)
@@ -314,33 +577,37 @@ class Asset:
     files: list[dict]
     links: list[dict]
     folders: list[str] = field(default_factory=list)
+    listing: dict = field(init=False, repr=False)
 
-    def summary(self, review):
-        images = [f for f in self.files if f['kind'] == 'image']
-        best = max(images, key=lambda f: (f['rank'], f['mtime'], f['path']), default=None)
+    def prepare_listing(self):
+        best = max((f for f in self.files if f['kind'] == 'image'),
+                   key=lambda f: (f['rank'], f['mtime'], f['path']), default=None)
         stages = {stage for f in self.files for stage in f['stages']}
-        if self.category in ('Concept', 'ArtDocs') and images:
+        if self.category in ('Concept', 'ArtDocs') and best:
             stages.add('concept')
         if self.category == 'Tripo':
             stages.add('tripo')
         if self.links:
-            stages.add('ue')
-        return dict(id=self.id, name=self.name, category=self.category, folder=self.folder_ref, folders=self.folders,
-                    file_count=len(self.files), types=sorted({f['ext'] for f in self.files
-                                                              if f['kind'] != 'support' or f['ext'] in IMAGE_SOURCES}),
-                    thumbnail=best['path'] if best else None, thumbnail_mtime=best['mtime'] if best else None,
-                    thumbnail_version=best['version'] if best else None,
-                    stages=[stage for stage in STAGES if stage in stages], status=review.get('status', 'unreviewed'),
-                    tags=review.get('tags', []), starred=review.get('starred') is True, round_state=round_state(review),
-                    kinds=sorted({'image' if f['ext'] in IMAGE_SOURCES else BROWSE_KINDS.get(f['kind'], f['kind'])
-                                  for f in self.files if f['kind'] != 'support' or f['ext'] in IMAGE_SOURCES}),
-                    total_size=sum(f['size'] for f in self.files), mtime=max(f['mtime'] for f in self.files))
+            stages.add(ENGINE_STAGE)
+        self.listing = dict(id=self.id, name=self.name, category=self.category, folder=self.folder_ref, folders=self.folders,
+                            file_count=len(self.files), types=sorted({f['ext'] for f in self.files
+                                                                      if f['kind'] != 'support' or f['ext'] in IMAGE_SOURCES}),
+                            thumbnail=best['path'] if best else None, thumbnail_mtime=best['mtime'] if best else None,
+                            thumbnail_version=best['version'] if best else None,
+                            stages=[stage for stage in STAGES if stage in stages],
+                            kinds=sorted({'image' if f['ext'] in IMAGE_SOURCES else BROWSE_KINDS.get(f['kind'], f['kind'])
+                                          for f in self.files if f['kind'] != 'support' or f['ext'] in IMAGE_SOURCES}),
+                            total_size=sum(f['size'] for f in self.files), mtime=max(f['mtime'] for f in self.files))
+
+    def summary(self, review):
+        return dict(self.listing, status=review.get('status', 'unreviewed'), tags=review.get('tags', []),
+                    starred=review.get('starred') is True, round_state=round_state(review))
 
 
 @dataclass(slots=True)
 class BrowserFolder:
     id: str
-    name: str
+    name: str | dict
     library: str
     asset_id: str | None
     parent: 'BrowserFolder | None'
@@ -351,10 +618,6 @@ class BrowserFolder:
     size: int = 0
     image: dict | None = None
     hero: dict | None = None
-
-    def tree(self):
-        return dict(id=self.id, name=self.name, path=self.id, library=self.library,
-                    file_count=self.file_count, direct_files=len(self.files), children=[child.tree() for child in self.children])
 
     def walk_files(self):
         yield from self.files
@@ -401,71 +664,122 @@ def hero_score(file):
 class FolderBrowser:
     """Physical folder snapshot, with ownership from the existing review catalogue."""
 
-    def __init__(self, paths, assets):
+    def __init__(self, paths, assets, inventory):
         self.paths = paths
         self.assets = assets
         self.nodes = {}
         self.files = {}
         self.roots = []
-        file_owners = {}
-        folder_owners = {}
+        self.file_owners = {}
+        self.folder_owners = {}
         for asset in assets.values():
             if asset.writable:
-                folder_owners[asset.folder_ref] = asset.id
+                self.folder_owners[asset.folder_ref] = asset.id
             for file in asset.files:
-                file_owners.setdefault(file['path'], (asset.id, file))
+                self.file_owners.setdefault(file['path'], (asset.id, file))
 
-        asset_labels = {asset.id: ' / '.join(asset.tree) for asset in assets.values()}
+        group_index = int(paths.generic and len(paths.libraries) > 1)
 
-        def visit(path, library, name, mtime, parent=None, label=''):
-            ref = paths.rel(path)
-            node = BrowserFolder(ref, name, library, folder_owners.get(ref, parent.asset_id if parent else None), parent, mtime)
-            self.nodes[ref] = node
-            for item, info in sorted(entries(path, paths), key=lambda row: row[0].name.casefold()):
-                if stat.S_ISDIR(info.st_mode):
-                    child_label = f'{label} / {item.name}' if label else item.name
-                    child = visit(item, library, item.name, info.st_mtime, node, child_label)
-                    node.children.append(child)
-                    node.file_count += child.file_count
-                    node.size += child.size
-                elif stat.S_ISREG(info.st_mode):
-                    stamp = str(info.st_mtime_ns)
-                    source = paths.rel(item)
-                    asset_id, old = file_owners.get(source, (node.asset_id, {}))
-                    ext = item.suffix.lower()
-                    kind = FILE_KINDS.get(ext) or ('text' if is_text(item) else 'other')
-                    previewable = kind in ('model', 'blend', 'audio', 'video', 'text', 'image')
-                    version = {'v': stamp, 'size': info.st_size}
-                    media = '/api/file/' + quote(source) + '?' + urlencode(version)
-                    thumb = '/api/thumb?' + urlencode({'path': source, **version}) if kind in ('model', 'blend') else None
-                    asset = assets.get(asset_id)
-                    file = dict(name=item.name, path=source, folder=ref, ext=ext, kind=kind,
-                                size=info.st_size, mtime=info.st_mtime, version=stamp, asset_id=asset_id,
-                                asset_folder=asset.folder_ref if asset else ref, asset_name=asset.name if asset else name,
-                                parent_label=asset_labels.get(asset_id, label or name),
-                                media_url=media if ext in FILES or is_text(item) else None,
-                                thumb_url=media if kind == 'image' else thumb,
-                                previewable=previewable, stages=old.get('stages', []))
-                    if thumb:
-                        file['thumb_key'] = thumb_key(source, info.st_size, info.st_mtime_ns)
-                    node.files.append(file)
-                    node.size += file['size']
-                    self.files[source] = file
-            node.file_count += len(node.files)
-            node.mtime = max(chain((file['mtime'] for file in node.files),
-                                   (child.mtime for child in node.children if child.file_count)), default=mtime)
-            node.image = max(chain((file for file in node.files if file['kind'] == 'image'),
-                                   (child.image for child in node.children if child.image)), key=newest, default=None)
-            node.hero = max(chain((file for file in node.files if file['previewable']),
-                                  (child.hero for child in node.children if child.hero)), key=hero_score, default=None)
-            return node
+        def asset_label(asset):
+            tree = asset.tree
+            if asset.category == 'Tripo':
+                tree = [*tree[:group_index], AI_INBOX_LABEL, *tree[group_index + 1:]]
+            return tree if asset.category == 'Tripo' else ' / '.join(tree)
 
+        self.asset_labels = {asset.id: asset_label(asset) for asset in assets.values()}
         for library, (name, root) in paths.libraries.items():
-            if root.resolve() == root:
-                self.roots.append(visit(root, library, name, root.stat().st_mtime if root.is_dir() else 0))
+            if root in inventory.roots:
+                self.roots.append(self.visit(root, library, name, inventory.roots[root], inventory=inventory))
 
-    def tree(self):
-        return [root.tree() for root in self.roots]
+    def visit(self, path, library, name, mtime, parent=None, label=(), *, inventory=None, recursive=True):
+        paths = self.paths
+        ref = paths.rel(path)
+        node = BrowserFolder(ref, name, library, self.folder_owners.get(ref, parent.asset_id if parent else None),
+                             parent, mtime)
+        if inventory is not None:
+            self.nodes[ref] = node
+        entries = inventory.entries(path) if inventory is not None else live_entries(path, paths)
+        for item, info in sorted(entries, key=lambda row: (row[0].name.casefold(), row[0].name)):
+            if stat.S_ISDIR(info.st_mode):
+                child_name = directory_label(item.name, parent is None)
+                if recursive:
+                    child = self.visit(item, library, child_name, info.st_mtime, node, (*label, child_name),
+                                       inventory=inventory)
+                else:
+                    child_ref = paths.rel(item)
+                    child = self.nodes.get(child_ref)
+                    if child is None:
+                        child = BrowserFolder(child_ref, child_name, library, node.asset_id, node, info.st_mtime)
+                    elif not child.file_count:
+                        child = replace(child, mtime=info.st_mtime)
+                node.children.append(child)
+                node.file_count += child.file_count
+                node.size += child.size
+            elif stat.S_ISREG(info.st_mode):
+                file = self.describe_file(node, label, item, info)
+                node.files.append(file)
+                node.size += file['size']
+                if inventory is not None:
+                    self.files[file['path']] = file
+        node.file_count += len(node.files)
+        node.mtime = max(chain((file['mtime'] for file in node.files),
+                               (child.mtime for child in node.children if child.file_count)), default=mtime)
+        node.image = max(chain((file for file in node.files if file['kind'] == 'image'),
+                               (child.image for child in node.children if child.image)), key=newest, default=None)
+        node.hero = max(chain((file for file in node.files if file['previewable']),
+                              (child.hero for child in node.children if child.hero)), key=hero_score, default=None)
+        return node
+
+    def describe_file(self, node, label, path, info):
+        source = self.paths.rel(path)
+        stamp = str(info.st_mtime_ns)
+        ext = path.suffix.lower()
+        kind = FILE_KINDS.get(ext) or ('text' if is_text(path) else 'other')
+        previewable = kind in ('model', 'blend', 'audio', 'video', 'text', 'image')
+        version = {'v': stamp, 'size': info.st_size}
+        media = '/api/file/' + quote(source) + '?' + urlencode(version)
+        thumb = '/api/thumb?' + urlencode({'path': source, **version}) if kind in ('model', 'blend') else None
+        asset_id, old = self.file_owners.get(source, (node.asset_id, None))
+        asset = self.assets.get(asset_id)
+        if old is None and asset is not None:
+            old = Catalog.file_record(self.paths, asset.folder, path, info)
+        file = dict(name=path.name, path=source, folder=node.id, ext=ext, kind=kind,
+                    size=info.st_size, mtime=info.st_mtime, version=stamp, asset_id=asset_id,
+                    asset_folder=asset.folder_ref if asset else node.id, asset_name=asset.name if asset else node.name,
+                    parent_label=self.asset_labels.get(asset_id, label or node.name),
+                    media_url=media if ext in FILES or is_text(path) else None,
+                    thumb_url=media if kind == 'image' else thumb, previewable=previewable,
+                    stages=old['stages'] if old else [])
+        if thumb:
+            file['thumb_key'] = thumb_key(source, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return file
+
+    def folder_location(self, path):
+        # Newly arrived subfolders might not be present in the last full snapshot.
+        ref = self.paths.rel(path)
+        if (node := self.nodes.get(ref)) is not None:
+            return node
+        for library, (name, root) in self.paths.libraries.items():
+            if path == root:
+                return BrowserFolder(ref, name, library, None, None, 0)
+        parent = self.folder_location(path.parent)
+        return BrowserFolder(ref, directory_label(path.name, parent.parent is None), parent.library,
+                             parent.asset_id, parent, 0)
+
+    def live_folder(self, ref, recursive):
+        if not visible_ref(ref):
+            raise HubError(403, msg('hidden_folders_cannot_be_opened'))
+        target, info = live_directory(self.paths, ref)
+        if info is None:
+            raise HubError(404, msg('folder_not_found_refresh_and_try_again'))
+        location = self.folder_location(target)
+        label = []
+        parent = location
+        while parent.parent is not None:
+            label.append(parent.name)
+            parent = parent.parent
+        return self.visit(target, location.library, location.name, info.st_mtime, location.parent,
+                          tuple(reversed(label)), recursive=recursive)
 
     def rolled_up_reviews(self, reviews):
         result = {}
@@ -481,9 +795,9 @@ class FolderBrowser:
 
     def recent(self, limit, kind, root, reviews, keys):
         if kind is not None and kind not in PHYSICAL_KINDS:
-            raise HubError(400, '파일 종류를 확인하세요.')
+            raise HubError(400, msg('check_the_file_type'))
         if root is not None and root not in self.paths.libraries:
-            raise HubError(400, '보관함을 확인하세요.')
+            raise HubError(400, msg('check_the_library'))
         files = (file for file in self.files.values() if (kind is None or file['kind'] == kind)
                  and (root is None or self.nodes[file['folder']].library == root))
         return dict(files=[file_view(file, reviews, keys) for file in nlargest(limit, files, key=newest)])
@@ -492,12 +806,7 @@ class FolderBrowser:
         if ref in ('', 'all'):
             nodes, node = self.roots, None
         else:
-            target = self.paths.resolve(ref, self.paths.edit_roots)
-            if not visible_ref(ref):
-                raise HubError(403, '숨겨진 폴더는 열 수 없습니다.')
-            node = self.nodes.get(ref)
-            if node is None or not target.is_dir():
-                raise HubError(404, '폴더가 없습니다. 새로고침하세요.')
+            node = self.live_folder(ref, recursive)
             nodes = node.children
         breadcrumbs = []
         head = node
@@ -517,31 +826,24 @@ class Catalog:
     def __init__(self, paths):
         self.paths = paths
         self.assets = {}
-        self.sync_status = 'missing' if paths.qa_root else 'unconfigured' if paths.ue_enabled else 'disabled'
+        self.engine_sync = None
         self.warnings = []
         self.folder_tree = None
         self.signature = None
+        self.layout = None
         self.browser = None
-
-    def optional_json(self, path):
-        try:
-            return read_json(self.paths.resolve(self.paths.rel(path)))
-        except FileNotFoundError:
-            return None
-        except (HubError, OSError, ValueError):
-            self.warnings.append(f'{self.paths.rel(path)} 읽기 실패')
-            return None
 
     def add(self, asset_id, title, category, folder, tree, writable=True):
         asset = Asset(asset_id, title, category, folder, self.paths.rel(folder), tree, writable, [], [])
         self.assets[asset_id] = asset
         return asset
 
-    def add_file(self, asset, path, info):
+    @staticmethod
+    def file_record(paths, folder, path, info):
         ext = path.suffix.lower()
         if ext not in FILES and not is_text(path):
             return
-        parts = tuple(part.casefold() for part in path.relative_to(asset.folder).parts[:-1])
+        parts = tuple(part.casefold() for part in path.relative_to(folder).parts[:-1])
         stem = path.stem.casefold()
         render = any(p.startswith(('render', 'review', '_review')) for p in parts) or any(
             label in stem for label in ('_render', '_compare', '_review'))
@@ -572,47 +874,48 @@ class Catalog:
             kind = 'archive'
         else:
             kind = 'support'
-        if 'tripo' in stem or any('tripo' in p for p in parts):
+        ref = paths.rel(path)
+        folded_ref = ref.casefold()
+        if any(generator in folded_ref for generator in AI_GENERATORS):
             stages.append('tripo')
-        asset.files.append(dict(path=self.paths.rel(path), name=path.name, kind=kind, ext=ext,
-                                size=info.st_size, mtime=info.st_mtime_ns // 1_000_000, version=str(info.st_mtime_ns),
-                                rank=rank, stages=stages))
+        return dict(path=ref, name=path.name, kind=kind, ext=ext,
+                    size=info.st_size, mtime=info.st_mtime_ns // 1_000_000, version=str(info.st_mtime_ns),
+                    rank=rank, stages=stages)
 
-    def collect(self, asset, directory):
-        for path, info in entries(directory, self.paths):
+    def add_file(self, asset, path, info):
+        if record := self.file_record(self.paths, asset.folder, path, info):
+            asset.files.append(record)
+
+    def collect(self, asset, directory, inventory=None):
+        entries = inventory.entries(directory) if inventory is not None else live_entries(directory, self.paths)
+        for path, info in entries:
             if stat.S_ISDIR(info.st_mode):
-                self.collect(asset, path)
+                self.collect(asset, path, inventory)
             elif stat.S_ISREG(info.st_mode):
                 self.add_file(asset, path, info)
 
-    def groups(self, root, category, prefix, tree, loose=False):
-        if root.resolve() != root:
-            return
+    def groups(self, root, category, prefix, tree, inventory, loose=False):
         direct = None
-        for path, info in entries(root, self.paths):
+        for path, info in inventory.entries(root):
             if stat.S_ISDIR(info.st_mode):
                 if loose and path.suffix.casefold() == '.fbm':
                     continue
                 asset = self.add(f'{prefix}/{path.name}', path.name, category, path, tree + [path.name])
-                self.collect(asset, path)
+                self.collect(asset, path, inventory)
             elif stat.S_ISREG(info.st_mode) and (path.suffix.lower() in FILES or is_text(path)):
                 if loose:
                     asset_id = f'{prefix}/@{path.stem}'
                     group = self.assets.get(asset_id) or self.add(asset_id, path.stem, category, root, tree, False)
                     self.add_file(group, path, info)
                     if path.suffix.lower() in MODELS:
-                        companion = path.with_suffix('.fbm')
-                        if companion.resolve() == companion:
-                            self.collect(group, companion)
+                        self.collect(group, path.with_suffix('.fbm'), inventory)
                 else:
                     direct = direct or self.add(prefix, root.name, category, root, tree, False)
                     self.add_file(direct, path, info)
 
-    def scan_art(self, root, name, prefix, parents):
-        if root.resolve() != root:
-            return
+    def scan_art(self, root, name, prefix, parents, inventory):
         direct = None
-        for folder, info in entries(root, self.paths):
+        for folder, info in inventory.entries(root):
             if not stat.S_ISDIR(info.st_mode):
                 if stat.S_ISREG(info.st_mode) and (folder.suffix.lower() in FILES or is_text(folder)):
                     direct = direct or self.add(f'{prefix}@{name}', root.name or name, 'Other', root, parents or ['Other'], False)
@@ -620,47 +923,112 @@ class Catalog:
                 continue
             category = folder.name
             if category in ART_CATEGORIES:
-                self.groups(folder, category, prefix + category, [*parents, category])
-            elif category == '_Tripo':
-                self.groups(folder / 'Inbox', 'Tripo', prefix + '_Tripo/Inbox', [*parents, 'Tripo'], loose=True)
+                self.groups(folder, category, prefix + category, [*parents, category], inventory)
+            elif category == AI_INBOX_DIR:
+                self.groups(folder / 'Inbox', 'Tripo', f'{prefix}{AI_INBOX_DIR}/Inbox', [*parents, 'Tripo'], inventory,
+                            loose=True)
             else:
                 self.collect(self.add(prefix + category, category, 'Other', folder,
-                                      [*parents, 'Other', category]), folder)
+                                      [*parents, 'Other', category]), folder, inventory)
 
-    def scan(self):
+    def scan(self, inventory=None):
+        if inventory is None:
+            inventory = DiskInventory(self.paths)
+        self.signature = inventory.report['signature']
+        self.layout = inventory.layout
         if self.paths.generic:
             multiple = len(self.paths.libraries) > 1
             for name, root in self.paths.libraries.values():
-                self.scan_art(root, name, f'{name}/' if multiple else '', [name] if multiple else [])
+                self.scan_art(root, name, f'{name}/' if multiple else '', [name] if multiple else [], inventory)
         else:
             if self.paths.art_root:
-                self.scan_art(self.paths.art_root, 'SourceArt', '', [])
+                self.scan_art(self.paths.art_root, 'SourceArt', '', [], inventory)
             if self.paths.audio_root:
-                self.groups(self.paths.audio_root, 'SourceAudio', 'SourceAudio', ['SourceAudio'])
+                self.groups(self.paths.audio_root, 'SourceAudio', 'SourceAudio', ['SourceAudio'], inventory)
             if library := self.paths.libraries.get('art_docs'):
                 _, docs = library
-                if docs.resolve() == docs:
-                    direct = None
-                    for folder, info in entries(docs, self.paths):
-                        if stat.S_ISDIR(info.st_mode):
-                            self.groups(folder, 'ArtDocs', f'DOCS/art/{folder.name}', ['ArtDocs', folder.name])
-                        elif stat.S_ISREG(info.st_mode) and (folder.suffix.lower() in FILES or is_text(folder)):
-                            direct = direct or self.add('@ArtDocs', 'ArtDocs', 'ArtDocs', docs, ['ArtDocs'], False)
-                            self.add_file(direct, folder, info)
+                direct = None
+                for folder, info in inventory.entries(docs):
+                    if stat.S_ISDIR(info.st_mode):
+                        self.groups(folder, 'ArtDocs', f'DOCS/art/{folder.name}', ['ArtDocs', folder.name], inventory)
+                    elif stat.S_ISREG(info.st_mode) and (folder.suffix.lower() in FILES or is_text(folder)):
+                        direct = direct or self.add('@ArtDocs', 'ArtDocs', 'ArtDocs', docs, ['ArtDocs'], False)
+                        self.add_file(direct, folder, info)
         self.assets = dict(sorted(((key, asset) for key, asset in self.assets.items() if asset.files),
-                                  key=lambda pair: pair[0].casefold()))
+                                  key=lambda pair: (pair[0].casefold(), pair[0])))
         for asset in self.assets.values():
-            asset.files.sort(key=lambda f: (-f['rank'], -f['mtime'], f['path'].casefold()))
+            self.sort_files(asset)
         self.index_folders()
-        if qa_root := self.paths.qa_root:
-            self.sync(qa_root)
+        if inventory.registry is not None:
+            self.sync_unreal_registry(inventory.registry)
+        elif root := self.paths.content_root:
+            self.link_engine_files(root, inventory)
+        for asset in self.assets.values():
+            asset.prepare_listing()
         return self
+
+    def layout_rows(self):
+        for asset in self.assets.values():
+            prefix_length = 0 if asset.folder_ref == '.' else len(asset.folder_ref) + 1
+            # File order for display also depends on the live mtime; keep row order stable across saves.
+            files = sorted((f['path'][prefix_length:], f['kind'], f['ext'], f['rank'], f['stages']) for f in asset.files)
+            yield asset.id, [asset.name, asset.category, asset.folder_ref, asset.tree, asset.writable, files, asset.links]
+
+    def load_layout(self, inventory, payload):
+        header, rows = payload
+        self.engine_sync, self.warnings, count = header
+        if count != len(rows):
+            raise ValueError('Incomplete cached asset layout')
+        for asset_id, (name, category, parent, tree, writable, files, links) in sorted(
+                rows, key=lambda row: (row[0].casefold(), row[0])):
+            prefix = '' if parent == '.' else f'{parent}/'
+            records = []
+            for local_ref, kind, ext, rank, stages in files:
+                ref = prefix + local_ref
+                info = inventory.file_info(ref)
+                records.append(dict(path=ref, name=local_ref.rpartition('/')[2], kind=kind, ext=ext,
+                                    size=info.st_size, mtime=info.st_mtime_ns // 1_000_000,
+                                    version=str(info.st_mtime_ns), rank=rank, stages=stages))
+            asset = Asset(asset_id, name, category, self.paths.repo / parent, parent, tree, writable, records, links)
+            self.assets[asset_id] = asset
+            self.sort_files(asset)
+        self.signature = inventory.report['signature']
+        self.layout = inventory.layout
+        self.index_folders()
+        for asset in self.assets.values():
+            asset.prepare_listing()
+        return self
+
+    def update_file_versions(self, inventory):
+        catalog = Catalog(self.paths)
+        catalog.signature = inventory.report['signature']
+        catalog.layout = self.layout
+        catalog.engine_sync, catalog.warnings, catalog.folder_tree = self.engine_sync, self.warnings, self.folder_tree
+        for asset_id, asset in self.assets.items():
+            updated = None
+            for index, file in enumerate(asset.files):
+                info = inventory.file_info(file['path'])
+                version = str(info.st_mtime_ns)
+                if info.st_size != file['size'] or version != file['version']:
+                    if updated is None:
+                        updated = asset.files[:index]
+                    updated.append(dict(file, size=info.st_size, mtime=info.st_mtime_ns // 1_000_000, version=version))
+                elif updated is not None:
+                    updated.append(file)
+            if updated is not None:
+                asset = replace(asset, files=updated)
+                self.sort_files(asset)
+                asset.prepare_listing()
+            catalog.assets[asset_id] = asset
+        return catalog
 
     def index_folders(self):
         # Keep review IDs and asset grouping intact. A component folder points to its owning asset.
         root = {'path': '', 'name': '', 'count': len(self.assets), 'children': []}
         nodes = {'': root}
+        group_depth = 2 if self.paths.generic and len(self.paths.libraries) > 1 else 1
         for asset in self.assets.values():
+            inbox_group = '/'.join(asset.tree[:group_depth]) if asset.category == 'Tripo' else None
             folders = set()
             prefix_length = 0 if asset.folder_ref == '.' else len(asset.folder_ref) + 1
             base = '/'.join(asset.tree)
@@ -672,7 +1040,11 @@ class Catalog:
                     path = path.rpartition('/')[0]
             asset.folders = sorted(folders)
             for path in folders:
-                nodes.setdefault(path, {'path': path, 'name': path.rpartition('/')[2], 'count': 0, 'children': []})['count'] += 1
+                if node := nodes.get(path):
+                    node['count'] += 1
+                else:
+                    name = AI_INBOX_LABEL if path == inbox_group else path.rpartition('/')[2]
+                    nodes[path] = {'path': path, 'name': name, 'count': 1, 'children': []}
         for path in sorted(nodes, key=lambda path: (path.casefold(), path)):
             if path:
                 nodes[path.rpartition('/')[0]]['children'].append(nodes[path])
@@ -680,14 +1052,46 @@ class Catalog:
 
     def asset(self, asset_id):
         if not isinstance(asset_id, str) or asset_id not in self.assets:
-            raise HubError(404, '애셋을 찾을 수 없습니다. 보관함을 새로고침하세요.')
+            raise HubError(404, msg('asset_not_found_refresh_the_library'))
         return self.assets[asset_id]
 
     def counts(self):
         return dict(sorted(Counter(a.category for a in self.assets.values()).items()))
 
-    def detail(self, asset_id, review):
-        asset = self.asset(asset_id)
+    @staticmethod
+    def sort_files(asset):
+        asset.files.sort(key=lambda f: (-f['rank'], -f['mtime'], f['path'].casefold(), f['path']))
+
+    def live_asset(self, asset_id):
+        original = self.asset(asset_id)
+        folder, info = live_directory(self.paths, original.folder_ref)
+        if info is None:
+            raise HubError(404, msg('asset_not_found_refresh_the_library'))
+        scoped = Catalog(self.paths)
+        asset = scoped.add(asset_id, original.name, original.category, folder, original.tree, original.writable)
+        if asset.writable:
+            scoped.collect(asset, folder)
+        else:
+            loose = asset.category == 'Tripo'
+            for path, entry in live_entries(folder, self.paths):
+                if not stat.S_ISREG(entry.st_mode) or (loose and path.stem != asset.name):
+                    continue
+                scoped.add_file(asset, path, entry)
+                if loose and path.suffix.lower() in MODELS:
+                    companion = path.with_suffix('.fbm')
+                    _, directory = live_directory(self.paths, self.paths.rel(companion))
+                    if directory is not None:
+                        scoped.collect(asset, companion)
+        if not asset.files:
+            raise HubError(404, msg('asset_not_found_refresh_the_library'))
+        asset.links = original.links  # Cross-library matches are rebuilt with the global list.
+        scoped.sort_files(asset)
+        scoped.index_folders()
+        asset.prepare_listing()
+        return asset
+
+    def detail(self, asset_id, review, *, local=False):
+        asset = self.live_asset(asset_id) if local else self.asset(asset_id)
         files = [dict(f) for f in asset.files]
         models = {f['path']: f for f in files if f['kind'] == 'model'}
         assembled = None
@@ -696,7 +1100,7 @@ class Catalog:
             try:
                 data = read_json(self.paths.resolve(manifest['path']))
             except (HubError, OSError, ValueError):
-                warnings.append(f'{manifest["name"]} 읽기 실패')
+                warnings.append(msg('could_not_read', p1=manifest["name"]))
                 continue
             if isinstance(data, dict) and not assembled and (size := primary_dimensions(data)):
                 assembled = dict(cm=size, source=manifest['path'])
@@ -712,65 +1116,85 @@ class Catalog:
                     if size:
                         file['dimensions'] = dict(cm=size, source=manifest['path'])
         return {**asset.summary(review), 'writable': asset.writable,
-                'files': files, 'review': public_review(review), 'links': asset.links, 'assembly': assembled, 'warnings': warnings}
+                'files': files, 'review': public_review(review), 'links': self.links(asset),
+                'assembly': assembled, 'warnings': warnings}
 
-    def sync(self, qa_root):
-        r3 = qa_root / 'ContentPaths.json'
-        registry = self.optional_json(r3)
-        self.sync_status = 'ready' if isinstance(registry, (dict, list)) else 'invalid' if r3.exists() else 'missing'
-        items = self.optional_json(qa_root / 'C3_ItemModels.json')
-        devices = self.optional_json(qa_root / 'C4_DeviceModels.json')
-        by_name = defaultdict(list)
-        by_mesh = defaultdict(list)
-        by_manifest = {}
+    def links(self, asset):
+        if not self.paths.qa_root:
+            return asset.links
+        # Registry links are derived; their package availability is a disk check, not a cache value.
+        return [dict(link, exists=self.paths.unreal_package_exists(link['path'], link['kind'])) for link in asset.links]
+
+    def link_engine_files(self, root, inventory):
+        adapter = self.paths.adapter
+        self.engine_sync = inventory.engine_state
+        if self.engine_sync == 'missing':
+            self.warnings.append(msg('engine_content_folder_missing'))
+        elif self.engine_sync == 'invalid':
+            self.warnings.append(msg('engine_project_root_missing'))
+        if not inventory.engine_files:
+            return
+        by_name, by_stem = defaultdict(list), defaultdict(list)
         for asset in self.assets.values():
             by_name[asset.name.casefold()].append(asset)
+            for stem in {Path(file['name']).stem.casefold() for file in asset.files}:
+                by_stem[stem].append(asset)
+        seen = set()
+        for path in sorted(inventory.engine_files):
+            file = Path(path)
+            relative = file.relative_to(root)
+            segments = [part.casefold() for part in (*relative.parts[:-1], file.stem)]
+            matches = match_engine_name(by_stem, by_name, segments)
+            if not matches:
+                continue
+            path = adapter.display_path(file.relative_to(inventory.address_root))
+            for asset in matches:
+                key = (asset.id, path)
+                if key not in seen:
+                    seen.add(key)
+                    asset.links.append(dict(path=path, source='content', kind='package' if adapter.package_paths else 'file',
+                                            exists=True))
+
+    def sync_unreal_registry(self, sources):
+        state, registry = sources.decode(sources.ref)
+        self.engine_sync = 'ready' if isinstance(registry, (dict, list)) else 'missing' if state == 'missing' else 'invalid'
+        if self.engine_sync == 'invalid':
+            self.warnings.append(msg('could_not_read_the_linked_projects_file'))
+        elif self.engine_sync == 'missing':
+            self.warnings.append(msg('could_not_find_the_linked_projects_file'))
+        self.warnings.extend(sources.warnings)
+        by_name = defaultdict(list)
+        by_mesh = defaultdict(list)
+        by_manifest, by_ref = {}, defaultdict(dict)
+        for asset in self.assets.values():
+            by_name[asset.name.casefold()].append(asset)
+            by_ref[asset.folder_ref][asset.id] = asset
             for file in asset.files:
+                by_ref[file['path']][asset.id] = asset
                 if file['kind'] in ('manifest', 'text') and file['ext'] == '.json':
                     by_manifest[file['path']] = asset
             for mesh in {Path(f['name']).stem.casefold() for f in asset.files if f['kind'] == 'model'}:
                 by_mesh[mesh].append(asset)
 
         def add(asset, path, source, kind):
-            if not isinstance(path, str) or not PACKAGE.fullmatch(path):
+            if not isinstance(path, str) or not UNREAL_PACKAGE.fullmatch(path):
                 return
             if any(link['path'] == path and link['kind'] == kind for link in asset.links):
                 return
-            exists = self.paths.content_exists(path, kind)
-            asset.links.append(dict(path=path, source=source, kind=kind, exists=exists))
+            asset.links.append(dict(path=path, source=source, kind=kind))
 
-        legacy = []
-        if isinstance(items, dict):
-            declared = items.get('manifest_entries')
-            paths = [p for p in declared if isinstance(p, str)] if isinstance(declared, list) else []
-            entries_by_folder = defaultdict(list)
-            for p in paths:
-                entries_by_folder[Path(p).stem.split('.', 1)[0].casefold()].append(p)
-            rows = items.get('items')
-            if isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and isinstance(row.get('item'), str):
-                        legacy.append((row['item'], row, 'C3_ItemModels.json', entries_by_folder[row['item'].casefold()]))
-        if isinstance(devices, dict) and isinstance(devices.get('devices'), dict):
-            for name, row in devices['devices'].items():
-                if isinstance(row, dict):
-                    legacy.append((name, row, 'C4_DeviceModels.json', [row.get('report')]))
-
-        for name, row, source, manifests in legacy:
-            folder = row.get('folder')
-            if not isinstance(folder, str) or not PACKAGE.fullmatch(folder):
-                continue
+        for name, row, source, manifests in sources.legacy:
+            folder = row['folder']
             candidates = {a.id: a for a in by_name[name.casefold()] if a.category == 'Props'}
             metadata = []
             for ref in manifests:
-                if isinstance(ref, str):
-                    try:
-                        path = self.paths.resolve(ref)
-                    except HubError:
-                        continue
+                if isinstance(ref, str) and sources.files[ref][0] != 'blocked':
                     if asset := by_manifest.get(ref):
                         candidates[asset.id] = asset
-                    if data := self.optional_json(path):
+                    state, data = sources.decode(ref)
+                    if state == 'invalid':
+                        self.warnings.append(msg('could_not_read', p1=ref))
+                    if data:
                         metadata.append(data)
             names = set()
             for data in [row, *metadata]:
@@ -789,7 +1213,7 @@ class Catalog:
         # R3's key/kind/path registry is read-only; explicit source links win over exact-name inference.
         for node in dict_nodes(registry):
             path = node.get('path', node.get('value'))
-            if not isinstance(path, str) or not PACKAGE.fullmatch(path):
+            if not isinstance(path, str) or not UNREAL_PACKAGE.fullmatch(path):
                 continue
             kind = node.get('kind', node.get('type', 'object' if '.' in path else 'package'))
             if kind not in ('directory', 'package', 'object', 'class'):
@@ -800,20 +1224,11 @@ class Catalog:
                 if asset := self.assets.get(source_ref):
                     candidates[asset.id] = asset
                 else:
-                    for asset in self.assets.values():
-                        if source_ref == self.paths.rel(asset.folder) or any(f['path'] == source_ref for f in asset.files):
-                            candidates[asset.id] = asset
+                    candidates = by_ref.get(source_ref, {})
             if not candidates:
                 segments = path.split('.', 1)[0].casefold().split('/')[2:]
-                if segments:
-                    for asset in by_mesh[segments[-1]]:
-                        candidates[asset.id] = asset
-                    if not candidates:
-                        for segment in reversed(segments):
-                            matches = by_name[segment]
-                            if len(matches) == 1:
-                                candidates[matches[0].id] = matches[0]
-                                break
+                for asset in match_engine_name(by_mesh, by_name, segments):
+                    candidates[asset.id] = asset
             for asset in candidates.values():
                 add(asset, path, 'ContentPaths.json', kind)
         for asset in self.assets.values():

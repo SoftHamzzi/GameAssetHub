@@ -1,24 +1,34 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat,
+  nameOrder as $nameOrder, MessageError as $MessageError, catalogLabel, joined, number, numberFormat, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
 import {roundBadge} from './review-round.js';
 
 const $ = id => document.getElementById(id);
-const order = new Intl.Collator('ko', {numeric: true, sensitivity: 'base'});
+const order = $nameOrder({numeric: true, sensitivity: 'base'});
 const statusOrder = ['changes', 'hold', 'unreviewed', 'approved'];
-const fullTime = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'long', timeStyle: 'medium'});
-const fileGroups = ['3D · Blender', '렌더 · 이미지', '기타 · 문서 · 오디오'];
+const fullTime = $dateFormat({dateStyle: 'long', timeStyle: 'medium'});
+const monthDay = $dateFormat({month: 'short', day: 'numeric'});
+const storageSize = numberFormat({minimumFractionDigits: 1, maximumFractionDigits: 1});
+const fileGroups = new Map([
+  ['model', $t('file_group_3d')], ['image', $t('renders_images')], ['text', $t('documents')],
+  ['audio', $t('audio')], ['other', $t('file_group_other')],
+]);
+function fileGroup(file) {
+  return file.kind === 'blend' ? 'model' : fileGroups.has(file.kind) ? file.kind : 'other';
+}
 const defaultSort = 'mtime-desc';
 const tones = {model: 'model', image: 'image', blend: 'blend', audio: 'audio', video: 'video', text: 'text'};
-export const bytes = size => size < 1024 ? `${size} B` : size < 1024 ** 2 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1024 ** 2).toFixed(1)} MB`;
+export const bytes = size => $live(() => size < 1024 ? `${number(size)} B` :
+  size < 1024 ** 2 ? `${storageSize.format(size / 1024)} KB` : `${storageSize.format(size / 1024 ** 2)} MB`);
 
 export function formatRelativeTime(mtime, now = Date.now() / 1000) {
   const elapsed = Math.floor(now - mtime);
-  if (elapsed < 60) return '방금 전';
-  if (elapsed < 3600) return `${Math.floor(elapsed / 60)}분 전`;
-  if (elapsed < 86400) return `${Math.floor(elapsed / 3600)}시간 전`;
-  if (elapsed < 172800) return '어제';
-  if (elapsed < 604800) return `${Math.floor(elapsed / 86400)}일 전`;
-  const date = new Date(mtime * 1000);
-  return `${String(date.getMonth() + 1).padStart(2, '0')}.${String(date.getDate()).padStart(2, '0')}`;
+  if (elapsed < 60) return $t('just_now');
+  if (elapsed < 3600) return $t('min_ago', {p1: Math.floor(elapsed / 60)});
+  if (elapsed < 86400) return $t('h_ago', {p1: Math.floor(elapsed / 3600)});
+  if (elapsed < 172800) return $t('yesterday');
+  if (elapsed < 604800) return $t('d_ago', {p1: Math.floor(elapsed / 86400)});
+  return monthDay.format(mtime * 1000);
 }
 
 export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, matches, narrowed, onSelect, onChange, onParent, watch, modelContext, preference, statuses}) {
@@ -29,7 +39,10 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   sort.value = activeSort;
   const first = new URLSearchParams(location.search), expanded = new Set(), checks = new Map(), index = new Map();
   const folders = new Map();
-  let tree = [], history = [], cursor = -1, current, shown = [], selected = null, sourceFiles = [], anchor;
+  const collapsedKey = 'asset-hub-collapsed-file-groups';
+  const collapsed = new Set((preference(collapsedKey) ?? '').split(',').filter(Boolean));
+  let tree = [], history = [], cursor = -1, current, shown = [], selected = null, selectedGroup, sourceFiles = [], anchor;
+  let groups = new Map(), shownFolders = [];
   let listing, renderer, queueRun, cacheEpoch = '', queued = new Map();
   let filterFiles, filterRequest, matchingFolders;
   const failed = new Set();
@@ -38,14 +51,14 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     for (const {target, isIntersecting} of entries) {
       const job = targets.get(target);
       if (!job) continue;
-      if (isIntersecting) queued.set(target, job); else queued.delete(target);
+      if (isIntersecting && !target.closest('[hidden]')) queued.set(target, job); else queued.delete(target);
     }
     schedule();
   }, {root: grid});
   const targets = new WeakMap();
   function thumbURL(url) { return cacheEpoch && url?.startsWith('/api/thumb?') ? `${url}&cache=${cacheEpoch}` : url; }
   function thumbnail(host, url) {
-    const img = el('img'); img.alt = ''; img.decoding = 'async'; img.loading = 'lazy';
+    const img = el('img'); $prop(img, 'alt', ''); img.decoding = 'async'; img.loading = 'lazy';
     const old = host.querySelector('img');
     img.onload = () => old?.remove();
     img.onerror = () => img.remove(); img.src = thumbURL(url); host.prepend(img);
@@ -77,7 +90,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       if (!blob) { failed.add(file.thumb_url); return; }
       const response = await fetch(file.thumb_url, {method: 'POST', signal,
         headers: {'X-Asset-Hub': '1', 'Content-Type': 'image/png'}, body: blob});
-      if (!response.ok) throw new Error('썸네일을 저장할 수 없습니다.');
+      if (!response.ok) throw new $MessageError($t('could_not_save_the_thumbnail'));
       file.has_thumb = true;
       if (target.isConnected) thumbnail(host, file.thumb_url);
     } catch {
@@ -97,7 +110,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     filterFiles = filterRequest = matchingFolders = undefined;
     function visit(nodes, legacy = '', parent = null) {
       for (const node of nodes) {
-        const label = node.library === 'art_docs' && !legacy ? 'ArtDocs' : node.name;
+        const label = node.library === 'art_docs' && !legacy ? 'ArtDocs' : typeof node.name === 'string' ? node.name : node.path.split('/').at(-1);
         node.legacy = legacy ? `${legacy}/${label}` : label;
         node.parent = parent;
         folders.set(node.path, node); visit(node.children, node.legacy, node.path);
@@ -106,7 +119,8 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     visit(tree);
     for (const root of tree) if (cursor < 0) expanded.add(root.path);
     const menu = $('library-menu');
-    menu.replaceChildren(...[{name: '전체', path: ''}, ...tree].map(({name, path}) => button(name, () => {
+    menu.replaceChildren(button($t('all'), () => { menu.hidePopover(); openFolder(''); }),
+      ...tree.map(({name, path}) => button(catalogLabel(name), () => {
       menu.hidePopover(); openFolder(path);
     })));
   }
@@ -123,7 +137,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
           const toggle = setIconButton(button('', () => {
             if (open) expanded.delete(node.path); else expanded.add(node.path);
             paintTree();
-          }, 'tree-toggle'), open ? 'chevron' : 'forward', `${node.name} 하위 폴더 ${open ? '접기' : '펼치기'}`);
+          }, 'tree-toggle'), open ? 'chevron' : 'forward', $t('subfolders_of', {p1: catalogLabel(node.name), p2: open ? $t('collapse') : $t('expand')}));
           toggle.setAttribute('aria-expanded', String(open));
           toggle.dataset.path = node.path;
           if (focus?.dataset.path === node.path && focus.className === toggle.className) restore = toggle;
@@ -132,9 +146,9 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         const go = button('', () => openFolder(node.path), 'tree-choice');
         go.dataset.path = node.path;
         if (focus?.dataset.path === node.path && focus.className === go.className) restore = go;
-        go.append(el('span', 'folder-mini'), el('span', 'tree-name', node.name), el('small', 'tree-count', node.file_count));
+        go.append(el('span', 'folder-mini'), el('span', 'tree-name', catalogLabel(node.name)), el('small', 'tree-count', number(node.file_count)));
         const active = node.path === current?.path && !current.recent;
-        go.title = node.path; pressed(go, active);
+        $prop(go, 'title', node.path); pressed(go, active);
         if (active) activeFolder = go;
         row.append(go); item.append(row);
         if (open && hasChildren) item.append(group(node.children));
@@ -146,9 +160,10 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     if (reveal) activeFolder?.scrollIntoView({block: 'nearest'});
   }
   function paintNav() {
-    const nav = $('breadcrumb'), label = current.recent ? '최근 수정' : '전체';
-    const name = current.breadcrumbs.at(-1)?.name ?? label;
-    const crumbs = current.breadcrumbs.length ? current.breadcrumbs : [{path: '', name: label}];
+    const nav = $('breadcrumb'), label = current.recent ? $t('recently_modified') : $t('all');
+    const crumbs = current.breadcrumbs.length ? current.breadcrumbs.map(crumb => ({...crumb, name: catalogLabel(crumb.name)})) :
+      [{path: '', name: label}];
+    const name = crumbs.at(-1).name;
     nav.replaceChildren();
     for (const [i, crumb] of crumbs.entries()) {
       if (i) nav.append(el('span', '', '/'));
@@ -156,12 +171,12 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       if (i === crumbs.length - 1) go.setAttribute('aria-current', 'location');
       nav.append(go);
     }
-    $('folder-pill').textContent = crumbs.map(crumb => crumb.name).join(' / ');
+    $text($('folder-pill'), joined(crumbs.map(crumb => crumb.name), ' / '));
     $('folder-pill').disabled = current.parent === null;
-    $('asset-count').textContent = `불러옴 · ${tree.reduce((n, item) => n + item.file_count, 0).toLocaleString('ko-KR')} 파일`;
-    $('search').placeholder = current.recent ? '최근 수정 파일 검색…' : current.searchScope === 'all' ?
-      '전체 파일 검색…' : `${name === '전체' ? '현재 폴더' : name} 검색…`;
-    scope.options[0].textContent = current.path ? `현재 폴더 · ${name}` : '현재 폴더';
+    $text($('asset-count'), $t('loaded_files', {p1: tree.reduce((n, item) => n + item.file_count, 0)}));
+    $prop($('search'), 'placeholder', current.recent ? $t('search_recently_modified_files') : current.searchScope === 'all' ?
+      $t('search_all_files') : $t('search_in', {p1: current.path ? name : $t('current_folder')}));
+    $text(scope.options[0], current.path ? $t('current_folder_2', {p1: name}) : $t('current_folder'));
     scope.disabled = current.recent;
     sort.disabled = current.recent;
     sort.value = current.recent ? defaultSort : activeSort;
@@ -173,6 +188,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   }
   function select(file, folder = null, scroll = false) {
     selected = folder?.path ?? file?.path ?? null;
+    selectedGroup = folder ? 'folder' : file && fileGroup(file);
     const query = new URLSearchParams();
     if (current.recent) query.set('view', 'recent');
     else if (current.path) query.set('folder', current.path);
@@ -208,28 +224,33 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       }
       if (local.hero && !index.has(local.hero.path)) index.set(local.hero.path, local.hero);
       for (const crumb of local.breadcrumbs) expanded.add(crumb.path);
-      paintNav(); paint(moved);
+      paintNav(); paint(moved, choose);
       if (!choose) return;
       const pathToSelect = preferred || (preserve ? selected : null);
-      const folder = local.folders.find(f => f.path === pathToSelect);
-      const file = folder ? folder.hero : index.get(pathToSelect) ??
-        (recent || searchScope !== 'current' || narrowed() || $('search').value.trim() ? shown[0] : local.hero ?? shown[0]);
-      if (file || folder || !preserve) await select(file, folder, Boolean(preferred));
+      const folder = shownFolders.find(f => f.path === pathToSelect);
+      const requested = index.get(pathToSelect);
+      const hero = !recent && searchScope === 'current' && !narrowed() && !$('search').value.trim() &&
+        local.hero && !collapsed.has(fileGroup(local.hero)) ? local.hero : null;
+      const file = folder ? folder.hero : shown.includes(requested) ? requested : hero ?? shown[0];
+      if (file || folder || selected || !preserve) await select(file, folder, Boolean(preferred));
     } catch (error) {
       if (signal.aborted) return;
       if (path && (!current || !folders.has(path))) return navigate('');
-      notify(error.message, true);
-      if (!current) grid.replaceChildren(el('p', 'empty', error.message));
+      notify(errorText(error), true);
+      if (!current) grid.replaceChildren(el('p', 'empty', errorText(error)));
     }
   }
-  function paintSelection() {
-    for (const tile of grid.querySelectorAll('[data-entry]')) {
+  function paintSelection(root = grid) {
+    for (const tile of root.querySelectorAll('[data-entry]')) {
       const path = tile.dataset.entry, checked = checks.has(path);
       pressed(tile.querySelector('.tile-open'), path === selected || checked);
       const checkbox = tile.querySelector('.batch-checkbox'); if (checkbox) checkbox.checked = checked;
     }
+    updateSelectionCount();
+  }
+  function updateSelectionCount() {
     const count = checks.size || Number(Boolean(selected));
-    $('file-count').textContent = `${grid.querySelectorAll('[data-folder]').length} 폴더 · ${shown.length} 파일 · ${count} 선택`;
+    $text($('file-count'), $t('folders_files_selected', {p1: shownFolders.length, p2: shown.length, p3: count}));
     onChange();
   }
   function putCheck(file, event, explicit) {
@@ -258,11 +279,11 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       open.ondblclick = () => openFolder(file.path);
       open.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); openFolder(file.path); } };
     }
-    open.title = file.path;
+    $prop(open, 'title', file.path);
     const media = el('span', 'tile-media'); media.dataset.kind = folder ? 'folder' : tones[file.kind] ?? 'other';
     media.append(el('i', folder ? 'folder-glyph' : 'type-glyph', folder ? undefined : ({model: '◇', blend: '◈', image: '▧', audio: '♫', video: '▷', text: '≡'})[file.kind] ?? '□'));
-    if (!folder) media.append(el('span', 'file-badge', file.ext.slice(1).toUpperCase() || 'FILE'));
-    if (latest) media.append(el('span', 'latest-badge', '최신'));
+    if (!folder) media.append(el('span', 'file-badge', file.ext.slice(1).toUpperCase() || $t('file')));
+    if (latest) media.append(el('span', 'latest-badge', $t('newest')));
     const thumbFile = folder ? file.hero : file;
     const url = folder ? file.preview_url : file.has_thumb ? file.thumb_url : null;
     if (url) thumbnail(media, url);
@@ -270,12 +291,12 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       targets.set(entry, {file: thumbFile, host: media}); observer.observe(entry);
     }
     const info = el('span', 'tile-lines'), meta = el('span', 'tile-meta');
-    meta.append(el('small', '', folder ? `${file.file_count}개` : bytes(file.size)));
+    meta.append(el('small', '', folder ? $t('display_count_2', {p1: file.file_count}) : bytes(file.size)));
     if (folder || grid.dataset.view === 'list' || current.recent) {
       const modified = el('time', '', formatRelativeTime(file.mtime, now)), date = new Date(file.mtime * 1000);
-      modified.dateTime = date.toISOString(); modified.title = fullTime.format(date); meta.append(modified);
+      modified.dateTime = date.toISOString(); $prop(modified, 'title', fullTime.format(date)); meta.append(modified);
     }
-    info.append(el('strong', '', file.name), meta);
+    info.append(el('strong', '', catalogLabel(file.name)), meta);
     if (file.round_state) info.append(roundBadge(el, file.round_state, {compact: true}));
     else if (folder && file.review_status !== 'unreviewed') {
       const review = el('small', 'tile-review', statuses[file.review_status]);
@@ -284,39 +305,107 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     }
     open.append(media, info); entry.append(open);
     if (folder) {
-      const enter = setIconButton(button('', () => openFolder(file.path), 'tile-enter'), 'folderOpen', `${file.name} 폴더 들어가기`);
+      const enter = setIconButton(button('', () => openFolder(file.path), 'tile-enter'), 'folderOpen', $t('open_folder_2', {p1: catalogLabel(file.name)}));
       entry.append(enter);
     } else {
-      const check = el('input', 'batch-checkbox'); check.type = 'checkbox'; check.setAttribute('aria-label', `${file.name} 일괄 선택`);
+      const check = el('input', 'batch-checkbox'); check.type = 'checkbox'; $attr(check, 'aria-label', $t('select_for_batch_actions', {p1: file.name}));
       check.onclick = event => putCheck(file, event, check.checked); entry.append(check);
       if (showParent) {
-        const parent = button(file.parent_label, () => onParent(file.asset_folder), 'tile-parent');
-        parent.title = `소속 물건: ${file.parent_label} · 폴더 들어가기`;
-        parent.setAttribute('aria-label', parent.title); entry.append(parent);
+        const label = catalogLabel(file.parent_label);
+        const parent = button(label, () => onParent(file.asset_folder), 'tile-parent');
+        const action = $t('parent_asset_open_folder', {p1: label});
+        $prop(parent, 'title', action);
+        $attr(parent, 'aria-label', action); entry.append(parent);
       }
     }
-    const menu = setIconButton(button('', null, 'tile-menu'), 'more', `${file.name} 동작`);
+    const menu = setIconButton(button('', null, 'tile-menu'), 'more', $t('actions_for', {p1: file.name}));
     entry.append(menu); watch(open, folder ? {folder: file} : {id: file.asset_id, file}, menu);
     return entry;
   }
-  function paint(reveal = false) {
+  function updateShown() {
+    shown = [];
+    for (const [key, files] of groups) {
+      if (!collapsed.has(key)) for (const file of files) shown.push(file);
+    }
+    if (checks.size || anchor) {
+      const paths = new Set(shown.map(file => file.path));
+      for (const path of checks.keys()) if (!paths.has(path)) checks.delete(path);
+      if (!paths.has(anchor)) anchor = null;
+    }
+  }
+  function groupSection(key, name, entries, options) {
+    const section = el('section', 'file-section');
+    section.dataset.group = key;
+    const heading = el('h3', 'file-group'), body = el('div', 'file-group-items');
+    body.id = `file-group-items-${key}`;
+    function update() {
+      const open = !collapsed.has(key);
+      control.setAttribute('aria-expanded', open);
+      if (!open && body.contains(document.activeElement)) control.focus();
+      body.hidden = !open;
+      if (open && !body.firstChild) {
+        const cards = document.createDocumentFragment();
+        for (const file of entries) cards.append(card(file, {...options, latest: file === options.latest}));
+        body.append(cards);
+      } else if (!open) {
+        for (const tile of queued.keys()) if (body.contains(tile)) queued.delete(tile);
+      }
+    }
+    const control = button('', () => {
+      if (!collapsed.delete(key)) collapsed.add(key);
+      preference(collapsedKey, [...collapsed].join(','));
+      update();
+      if (key === 'folder') shownFolders = body.hidden ? [] : entries;
+      else updateShown();
+      if (!body.hidden) paintSelection(body);
+      else if (selectedGroup === key) select();
+      else updateSelectionCount();
+    }, 'file-group-toggle');
+    control.setAttribute('aria-controls', body.id);
+    const chevron = el('span', 'file-group-chevron');
+    chevron.setAttribute('aria-hidden', 'true');
+    control.append(chevron, el('span', '', name), el('small', '', $t('display_count_2', {p1: entries.length})));
+    heading.append(control);
+    section.append(heading, body);
+    update();
+    return section;
+  }
+  function paint(reveal = false, choosing = false) {
     if (!current) return;
     const focus = grid.contains(document.activeElement) ? document.activeElement : null;
     const focusedPath = focus?.closest('[data-entry]')?.dataset.entry;
+    const focusedGroup = focus?.matches('.file-group-toggle') ? focus.closest('[data-group]').dataset.group : null;
     const terms = $('search').value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     const flatScope = current.recent || current.searchScope !== 'current';
     const showParent = flatScope || terms.length > 0;
-    const grouped = current.path && !showParent && grid.dataset.view === 'grid';
+    const filtering = narrowed() || terms.length > 0;
     const [key, dir] = (current.recent ? defaultSort : activeSort).split('-');
-    const compare = (a, b) => order.compare(a.name, b.name) || order.compare(a.path, b.path);
+    const compare = (a, b) => order.compare(catalogLabel(a.name), catalogLabel(b.name)) || order.compare(a.path, b.path);
     const sortRows = (a, b) => {
       const result = key === 'size' || key === 'mtime' ? a[key] - b[key] : key === 'status' ?
         statusOrder.indexOf(a.review_status) - statusOrder.indexOf(b.review_status) : compare(a, b);
       return (dir === 'desc' ? -result : result) || compare(a, b);
     };
-    shown = sourceFiles.filter(file => matches(file, owner(file.asset_id), terms)).sort(sortRows);
+    groups = new Map([...fileGroups.keys()].map(key => [key, []]));
+    let count = 0;
+    for (const file of sourceFiles) {
+      if (!matches(file, owner(file.asset_id), terms)) continue;
+      groups.get(fileGroup(file)).push(file);
+      count++;
+    }
+    let latest;
+    if (count > 1 && current.path && !showParent && grid.dataset.view === 'grid') {
+      const models = groups.get('model');
+      for (const files of models.length ? [models] : groups.values()) {
+        for (const file of files) {
+          if (!latest || file.mtime > latest.mtime || file.mtime === latest.mtime && compare(file, latest) < 0) latest = file;
+        }
+      }
+    }
+    for (const files of groups.values()) files.sort(sortRows);
+    updateShown();
     matchingFolders = undefined;
-    if (narrowed() || terms.length) {
+    if (filtering) {
       if (filterFiles) {
         matchingFolders = new Set();
         for (const file of filterFiles) {
@@ -333,39 +422,27 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
           filterFiles = files; paint();
         }, error => {
           if (filterRequest !== request) return;
-          filterRequest = undefined; notify(error.message, true);
+          filterRequest = undefined; notify(errorText(error), true);
         });
       }
     }
     paintTree(reveal === true);
-    const visibleFolders = current.recent || flatScope && !matchingFolders ? [] :
+    const matching = current.recent || flatScope && !matchingFolders ? [] :
       current.folders.filter(folder => !matchingFolders || matchingFolders.has(folder.path)).sort(sortRows);
+    shownFolders = collapsed.has('folder') ? [] : matching;
     const fragment = document.createDocumentFragment(), now = Date.now() / 1000;
-    function heading(name, count) {
-      const band = el('h3', 'file-group', name);
-      band.append(el('small', '', `${count}개`)); fragment.append(band);
-    }
     haltThumbs();
-    if (grouped && shown.length && visibleFolders.length) heading('폴더', visibleFolders.length);
-    for (const folder of visibleFolders) fragment.append(card(folder, {folder: true, now}));
-    if (grouped && shown.length) {
-      const groups = [[], [], []];
-      for (const file of shown) groups[file.kind === 'model' || file.kind === 'blend' ? 0 : file.kind === 'image' ? 1 : 2].push(file);
-      const latest = shown.length < 2 ? null : (groups[0].length ? groups[0] : shown).reduce((a, b) =>
-        b.mtime > a.mtime || b.mtime === a.mtime && compare(b, a) < 0 ? b : a);
-      for (const [i, files] of groups.entries()) {
-        if (!files.length) continue;
-        heading(fileGroups[i], files.length);
-        for (const file of files) fragment.append(card(file, {latest: file === latest, now}));
-      }
-      shown = groups.flat();
-    } else {
-      for (const file of shown) fragment.append(card(file, {showParent, now}));
+    if (matching.length) fragment.append(groupSection('folder', $t('folder'), matching, {folder: true, now}));
+    for (const [key, files] of groups) {
+      if (files.length) fragment.append(groupSection(key, fileGroups.get(key), files, {showParent, latest, now}));
     }
-    if (!shown.length && !visibleFolders.length) fragment.append(el('p', 'empty', '표시할 파일이나 폴더가 없습니다.'));
+    if (!fragment.firstChild) fragment.append(el('p', 'empty', $t('no_files_or_folders_to_show')));
     grid.replaceChildren(fragment);
-    paintSelection();
+    if (!choosing && selected && (collapsed.has(selectedGroup) || filtering &&
+        !(selectedGroup === 'folder' ? shownFolders : shown).some(entry => entry.path === selected))) select();
+    else paintSelection();
     if (focusedPath) grid.querySelector(`[data-entry="${CSS.escape(focusedPath)}"] .${focus.classList[0]}`)?.focus({preventScroll: true});
+    if (focusedGroup) grid.querySelector(`[data-group="${CSS.escape(focusedGroup)}"] .file-group-toggle`)?.focus({preventScroll: true});
   }
   const openFolder = path => navigate(path, {searchScope: 'current'});
   const refresh = options => navigate(current.path, {recent: current.recent, searchScope: current.searchScope, ...options});
@@ -388,7 +465,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   sort.onchange = () => { setSort(sort.value); preference('asset-hub-file-sort', activeSort); paint(); };
   const density = $('card-size'); density.value = preference('asset-hub-file-size') || 104;
   function size() {
-    grid.style.setProperty('--tile', `${density.value}px`); $('card-size-value').textContent = `${density.value}px`;
+    grid.style.setProperty('--tile', `${density.value}px`); $text($('card-size-value'), `${density.value}px`);
     preference('asset-hub-file-size', density.value);
   }
   density.oninput = size; size();

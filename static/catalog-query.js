@@ -1,4 +1,5 @@
-const names = new Intl.Collator('ko-KR', {sensitivity: 'base', numeric: true});
+import {nameOrder as $nameOrder} from './i18n.js';
+const names = $nameOrder({sensitivity: 'base', numeric: true});
 const reviewOrder = ['changes', 'unreviewed', 'hold', 'approved'];
 const byName = (a, b) => names.compare(a.name, b.name);
 const order = {

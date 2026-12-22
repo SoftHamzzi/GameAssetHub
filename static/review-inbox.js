@@ -1,11 +1,12 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, errorText, message, joined, bound} from './i18n.js';
 import {attachmentChip, filterImageFiles, insertImageRef, spliceRefs} from './review-attachments.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
-import {lockRound, requestPictures, roundBadge, roundPresentation, sentRound} from './review-round.js';
+import {requestPictures, roundBadge, sentRound} from './review-round.js';
 import {choiceDraft, choiceFields, choiceInput, choiceText, dropChoiceRef, previousReviewNote, reviewChoice, setChoiceText} from './studio-inspector.js';
 
 const $ = id => document.getElementById(id);
-const reviewChoices = [['approved', '승인'], ['changes', '수정요청'], ['hold', '보류']];
-const statusLabels = {unreviewed: '미검토', approved: '승인', changes: '수정요청', hold: '보류'};
+const reviewChoices = [['approved', $t('approved')], ['changes', $t('changes_requested')], ['hold', $t('on_hold')]];
+const statusLabels = {unreviewed: $t('unreviewed'), approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
 
 export function makeInboxPanel({
   api, jsonPost, el, button, pressed, fileURL, copy,
@@ -14,31 +15,25 @@ export function makeInboxPanel({
   getTarget, isOpen, closeDialog, onCounts, feedback,
   showCopyPreview, hideCopyPreview, isWorking, setWorking, syncControls,
 }) {
-  const filters = $('inbox-filters'), cards = $('inbox-cards');
+  const cards = $('inbox-cards'), count = $('inbox-count'), retry = $('inbox-retry');
   const send = $('inbox-send'), copyPrompt = $('inbox-copy-prompt'), mark = $('inbox-mark-sent');
+  send.prepend(hubIcon('send'));
+  copyPrompt.prepend(hubIcon('copy'));
+  mark.prepend(hubIcon('check'));
+  $prop(mark, 'title', $t('move_copied_to_delivery_history'));
 
-  let scope = 'all', waitingCount = 0, reviewedCount = 0, sendableCount = 0;
-  let listRequest = 0, rows = [], copied = null;
+  let readyIds = [], listRequest = 0, copied = null;
   const drafts = new Map();
-  const edits = new Map();
   // Sketches saved outside this dialog: asset id -> refs to put into its note when the card is drawn again.
   const pendingRefs = new Map();
   let focusAsset = null;
 
-  function updateCounts(data) {
-    waitingCount = Number(data.inbox_waiting_count) || 0;
-    reviewedCount = Number(data.inbox_reviewed_count) || 0;
-    sendableCount = Number(data.inbox_sendable_count) || 0;
-    const delivered = Number(data.inbox_delivered_count) || 0;
-    $('inbox-count').textContent = `미확인 ${waitingCount}건 · 검토 완료 ${reviewedCount}건${delivered ? ` · 보냄 ${delivered}건` : ''}`;
-    send.textContent = sendableCount ? `검토한 ${sendableCount}건 AI 전달` : '검토한 항목 AI 전달';
-  }
 
   function updateControls() {
     const busy = isWorking();
     const hasTarget = Boolean(getTarget());
-    send.disabled = busy || !hasTarget || !sendableCount;
-    copyPrompt.disabled = busy || !sendableCount;
+    send.disabled = busy || !hasTarget || !readyIds.length;
+    copyPrompt.disabled = busy || !readyIds.length;
     mark.hidden = !copied;
     mark.disabled = busy;
     for (const btn of cards.querySelectorAll('button')) {
@@ -77,7 +72,7 @@ export function makeInboxPanel({
     return draft;
   }
 
-  async function saveInline(row, draft, andSend = false) {
+  async function saveInline(row, draft, andSend, status) {
     if (isWorking()) return;
     setWorking(true); syncControls();
     try {
@@ -94,37 +89,34 @@ export function makeInboxPanel({
       }), headers => {
         latestCounts = {
           unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
-          pending_count: Number(headers.get('X-Asset-Hub-Pending-Count')),
-          inbox_count: Number(headers.get('X-Asset-Hub-Inbox-Count')),
-          inbox_waiting_count: Number(headers.get('X-Asset-Hub-Inbox-Waiting-Count')),
-          inbox_reviewed_count: Number(headers.get('X-Asset-Hub-Inbox-Reviewed-Count')),
-          inbox_sendable_count: Number(headers.get('X-Asset-Hub-Inbox-Sendable-Count')),
-          inbox_delivered_count: Number(headers.get('X-Asset-Hub-Inbox-Delivered-Count')),
           badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
         };
       });
-      drafts.delete(row.asset_id); edits.delete(row.asset_id);
+      drafts.delete(row.asset_id);
       if (latestCounts) onCounts(latestCounts);
-      await onReviewSaved(row.asset_id, saved, latestCounts);
+      await onReviewSaved(row.asset_id, saved);
       if (andSend) {
+        feedback($t('delivering_saved_review'), false, status);
         const targetId = getTarget();
         const result = await api('/api/ai/send', jsonPost({
-          status: 'inbox_reviewed',
+          status: 'actionable',
           asset_ids: [row.asset_id],
           unsent_only: false,
           ...(targetId ? {target_id: targetId} : {}),
         }));
         onCounts(result);
         if (result.sent_count) await onDelivered();
-        feedback(result.sent_count
-          ? `"${result.target_label}"로 ${row.name} 검토 결과를 바로 전달했어요!`
-          : '저장은 완료했지만 전달할 AI 세션이 없어요.', !result.sent_count);
+        const outcome = result.sent_count
+          ? $t('sent_the_review_for_to', {p1: result.target_label, p2: row.name})
+          : $t('saved_but_no_ai_session_is_available');
+        feedback(saved.warning ? joined([outcome, message(saved.warning)], '\n') : outcome,
+          !result.sent_count || Boolean(saved.warning));
       } else {
-        feedback(`${row.name} · ${statusLabels[saved.status]} 저장 완료`);
+        feedback(saved.warning ? message(saved.warning) : $t('saved_2', {p1: row.name, p2: statusLabels[saved.status]}), Boolean(saved.warning));
       }
       if (isOpen()) await loadList();
     } catch (error) {
-      feedback(error.message, true);
+      feedback(errorText(error), true, status);
     } finally {
       setWorking(false); syncControls();
     }
@@ -137,10 +129,10 @@ export function makeInboxPanel({
       const result = await api('/api/review-inbox/dismiss', jsonPost({asset_ids: [row.asset_id]}));
       drafts.delete(row.asset_id);
       onCounts(result);
-      feedback(`${row.name} 항목을 검토 대기함에서 제외했어요.`);
+      feedback($t('removed_from_the_review_queue', {p1: row.name}));
       if (isOpen()) await loadList();
     } catch (error) {
-      feedback(error.message, true);
+      feedback(errorText(error), true);
     } finally {
       setWorking(false); syncControls();
     }
@@ -157,50 +149,47 @@ export function makeInboxPanel({
       await jumpToAsset(row.asset_id, row.preview_file);
     };
     const thumb = button('', locate, 'inbox-thumb');
-    thumb.title = `${row.name} 썸네일에서 애셋 열기`;
-    thumb.setAttribute('aria-label', thumb.title);
+    $prop(thumb, 'title', $t('open_from_its_thumbnail', {p1: row.name}));
+    $attr(thumb, 'aria-label', bound(thumb, 'title'));
     const picture = el(row.thumbnail ? 'img' : 'span', 'inbox-thumb-picture');
     if (row.thumbnail) {
       picture.src = fileURL(row.thumbnail);
       picture.loading = 'lazy';
-      picture.alt = '';
+      $prop(picture, 'alt', '');
     }
     thumb.append(picture, hubIcon('search'));
     const meta = button('', locate, 'inbox-meta');
-    meta.title = `${row.name} 애셋 열기 · ${row.path}`;
-    meta.setAttribute('aria-label', meta.title);
+    $prop(meta, 'title', $t('open_asset', {p1: row.name, p2: row.path}));
+    $attr(meta, 'aria-label', bound(meta, 'title'));
     const name = el('strong', '', row.name);
-    name.title = row.asset_id;
+    $prop(name, 'title', row.asset_id);
     const sub = el('span', 'inbox-path', row.path);
     meta.append(name, sub);
     ident.append(thumb, meta);
 
     const right = el('div', 'inbox-head-right');
-    const {locked, banner} = roundPresentation(row.round_state, edits.get(row.asset_id) === row.round_state.sent_at);
-    right.append(roundBadge(el, banner));
-    if (row.request_active && !locked) {
-      right.append(setIconButton(button('', () => dismissItem(row), 'quiet inbox-dismiss'), 'close', `${row.name} 검토 대기함에서 제외`));
+    right.append(roundBadge(el, row.round_state));
+    if (row.request_active) {
+      right.append(setIconButton(button('', () => dismissItem(row), 'quiet inbox-dismiss'), 'close', $t('remove_from_the_review_queue', {p1: row.name})));
     }
     head.append(ident, right);
     card.append(head);
 
-    const snapshot = locked ? row.sent_copy : null;
-    const request = snapshot ? snapshot.review_request ?? {} : row.choice ?? {};
-    const draft = locked ? {status: snapshot?.status ?? row.status, notes: snapshot?.notes ?? row.note,
-      ...choiceDraft(snapshot?.choice ?? row.choice, request.recommended, true)} : draftFor(row);
+    const request = row.choice ?? {};
+    const draft = draftFor(row);
     const editor = el('div', 'inbox-editor');
-    const summary = snapshot ? request.summary : row.request_summary;
     const pictures = files => requestPictures({el, button, current: currentPicture, async open(path) {
       const file = await openReviewPicture(row.asset_id, row.preview_file, path, dock);
-      if (!locked && file?.asset_id === row.asset_id) draft.focusedFile = file.path;
+      if (file?.asset_id === row.asset_id) draft.focusedFile = file.path;
     }}, files);
-    const view = pictures(snapshot ? request.files : row.request_files), strip = view.strip();
-    if (strip) card.append(strip);
-    if (summary) card.append(view.text('p', 'inbox-request-note', `AI 요청: ${summary}`));
-    if (locked) card.append(...view.lockedLinks(request));
+    const view = pictures(row.request_files);
+    const requestSection = view.request({...request, summary: row.request_summary});
+    if (requestSection) card.append(requestSection);
+    editor.classList.add('review-answer');
+    editor.append(el('h3', 'review-heading', $t('my_answer')));
     const choices = el('div', 'review-buttons inbox-choices');
     choices.setAttribute('role', 'group');
-    choices.setAttribute('aria-label', `${row.name} 검토 결과`);
+    $attr(choices, 'aria-label', $t('review_result_for', {p1: row.name}));
     function paintChoices() {
       for (const item of choices.children) pressed(item, item.dataset.status === draft.status);
     }
@@ -218,7 +207,7 @@ export function makeInboxPanel({
 
     const chips = el('div', 'attachment-chips inbox-attachments');
     function paintStrip() {
-      const list = snapshot ? snapshot.markups ?? [] : row.attachments ?? [];
+      const list = row.attachments ?? [];
       chips.hidden = !list.length;
       chips.replaceChildren(...list.map((item, index) => {
         const ref = item.ref ?? `#${index + 1}`;
@@ -241,9 +230,9 @@ export function makeInboxPanel({
         await beforeSend();
         applyAttachments(await removeAttachment(row.asset_id, item));
         dropChoiceRef(editor, number);
-        feedback(`${row.name}에서 첨부 #${number}을 삭제했어요.`);
+        feedback($t('removed_attachment_from', {p1: row.name, p2: number}));
       } catch (error) {
-        feedback(error.message, true);
+        feedback(errorText(error), true);
       } finally {
         setWorking(false); syncControls();
       }
@@ -253,7 +242,7 @@ export function makeInboxPanel({
     async function attachImages(fileList, key, caret) {
       const images = filterImageFiles(fileList);
       if (!images.length) {
-        feedback('PNG, JPEG, WebP 이미지(한 장당 40 MiB 이하)만 첨부할 수 있어요.', true);
+        feedback($t('only_png_jpeg_or_webp_images_up'), true);
         return;
       }
       if (isWorking()) return;
@@ -275,85 +264,92 @@ export function makeInboxPanel({
           applyAttachments(lastResult);
         }
       } catch (error) {
-        feedback(error.message, true);
+        feedback(errorText(error), true);
         return;
       } finally {
         setWorking(false); syncControls();
       }
       if (refs.length) {
         insertImageRef(choiceInput(editor, key), refs, caret);
-        feedback(`${row.name}에 사진 ${refs.join(', ')}을 첨부하고 메모에 끼워넣었어요.`);
+        feedback($t('attached_photos_to_and_inserted_in_the', {p1: row.name, p2: refs.join(', ')}));
       }
     }
 
     const saveRow = el('div', 'actions inbox-save-row');
-    const save = () => saveInline(row, draft, false);
-    const saveBtn = button('리뷰 저장', save, 'primary');
-    const saveSendBtn = button('저장 후 바로 전송', () => saveInline(row, draft, true), 'quiet');
+    const saveStatus = el('p', 'ai-action-result'); saveStatus.role = 'status';
+    const save = () => saveInline(row, draft, false, saveStatus);
+    const saveBtn = setIconButton(button('', save, 'primary'), 'save', $t('save_review'));
+    const saveSendBtn = setIconButton(button('', () => saveInline(row, draft, true, saveStatus), 'quiet'), 'send', $t('save_and_send_now'));
     saveSendBtn.dataset.send = '';
     saveRow.append(saveBtn, saveSendBtn);
+    if (row.round_state.deliverable) {
+      const confirm = () => markCopiedSent({[row.asset_id]: row.updated_at});
+      saveRow.append(setIconButton(button('', confirm, 'quiet'), 'check', $t('mark_as_delivered')));
+    }
     const sketch = row.preview_file && ['image', 'model', 'blend'].includes(row.preview_kind) ? async (key, caret) => {
       draft.carry = true; draft.sketch = {key, caret};
       closeDialog();
       await openEditor({...row, preview_file: draft.focusedFile ?? row.preview_file});
     } : null;
     const answer = reviewChoice({el, button, dropZone, upload: attachImages, sketch, save,
-      requestText: locked ? el : view.text, remember() { draft.dirty = true; }},
-      request, draft, {locked});
+      requestText: view.text, remember() { draft.dirty = true; }},
+      request, draft);
     editor.append(choices);
     if (draft.notes) editor.append(previousReviewNote(el, draft.notes));
     editor.append(chips, answer);
-    if (locked) {
-      card.append(lockRound(el, editor, button('답변 고치기', () => {
-        edits.set(row.asset_id, row.round_state.sent_at);
-        const reopened = inboxCard(row);
-        card.replaceWith(reopened); syncControls(); choiceInput(reopened)?.focus();
-      }, 'quiet round-edit')));
-    } else {
-      const delivered = sentRound({el, fileURL, pictures}, row.sent_copy);
-      if (delivered) card.append(delivered);
-      editor.append(saveRow);
-      card.append(editor);
-    }
+    const delivered = sentRound({el, fileURL, pictures}, row.sent_copy);
+    editor.append(saveRow, saveStatus);
+    card.append(editor);
+    if (delivered) card.append(delivered);
     return card;
   }
 
   async function loadList() {
     const request = ++listRequest;
+    const current = () => request === listRequest && isOpen();
+    retry.hidden = true;
+    count.dataset.error = false;
+    $text(count, $t('loading_review_queue'));
+    readyIds = [];
+    cards.replaceChildren();
+    syncControls();
     try {
-      const data = await api(`/api/review-inbox?${new URLSearchParams({scope})}`);
-      if (request !== listRequest || !isOpen()) return;
+      const data = await api('/api/review-queue', {signal: AbortSignal.timeout(10000)});
+      if (!current()) return;
       onCounts(data);
-      rows = data.items;
+      const rows = data.items;
+      readyIds = rows.filter(row => row.round_state.deliverable).map(row => row.asset_id);
+      $text(count, rows.length ? $t('unchecked_reviewed', {p1: rows.length - readyIds.length, p2: readyIds.length})
+        : $t('no_reviews_or_deliveries'));
       cards.replaceChildren(...rows.map(inboxCard));
-      $('inbox-empty').hidden = Boolean(rows.length);
       syncControls();
       const card = focusAsset && [...cards.children].find(node => node.dataset.asset === focusAsset);
       focusAsset = null;
       if (card) { card.scrollIntoView({block: 'nearest'}); choiceInput(card)?.focus(); }
-    } catch (error) {
-      if (request === listRequest && isOpen()) feedback(error.message, true);
+    } catch {
+      if (!current()) return;
+      count.dataset.error = true;
+      $text(count, $t('review_queue_load_failed'));
+      retry.hidden = false;
     }
   }
 
-  function reset(nextScope = 'all') {
-    scope = nextScope;
-    rows = [];
+  function reset() {
+    readyIds = [];
     cards.replaceChildren();
-    $('inbox-count').textContent = '검토 대기 목록 확인 중…';
-    $('inbox-empty').hidden = true;
-    for (const filter of filters.children) pressed(filter, filter.dataset.scope === scope);
     clearCopy();
   }
 
   async function sendReviewed() {
-    if (isWorking() || !sendableCount) return;
+    if (isWorking() || !readyIds.length || !getTarget()) return;
     setWorking(true); syncControls();
+    feedback($t('delivering_reviews'));
     try {
       await beforeSend();
       const targetId = getTarget();
       const result = await api('/api/ai/send', jsonPost({
-        status: 'inbox_reviewed',
+        status: 'actionable',
+        asset_ids: readyIds,
         unsent_only: true,
         ...(targetId ? {target_id: targetId} : {}),
       }));
@@ -361,14 +357,14 @@ export function makeInboxPanel({
       if (result.sent_count) {
         await onDelivered();
         clearCopy();
-        const remain = result.inbox_waiting_count ? ` (미확인 ${result.inbox_waiting_count}건은 유지됨)` : '';
-        feedback(`"${result.target_label}"로 검토한 ${result.sent_count}건만 전달했어요!${remain}`);
+        const remain = result.inbox_waiting_count ? $t('unchecked_items_kept', {p1: result.inbox_waiting_count}) : '';
+        feedback($t('delivered_to_reviews', {p1: result.target_label, p2: result.sent_count, p3: remain}));
         if (isOpen()) await loadList();
       } else {
-        feedback('전달할 검토 완료 항목이 없어요. 먼저 리뷰를 저장하세요.');
+        feedback($t('there_are_no_completed_reviews_to_send'));
       }
     } catch (error) {
-      feedback(error.message, true);
+      feedback(errorText(error), true);
     } finally {
       setWorking(false); syncControls();
     }
@@ -383,42 +379,35 @@ export function makeInboxPanel({
       if (result.sent_count) await onDelivered();
       clearCopy();
       feedback(result.sent_count
-        ? `검토한 ${result.sent_count}건을 전달 완료로 처리했어요.`
-        : '이미 보냈거나 복사한 뒤 리뷰가 바뀌었어요.');
+        ? $t('reviews_marked_as_delivered', {p1: result.sent_count})
+        : $t('the_reviews_have_already_been_sent_or'));
       if (isOpen()) await loadList();
     } catch (error) {
-      feedback(error.message, true);
+      feedback(errorText(error), true);
     } finally {
       setWorking(false); syncControls();
     }
   }
 
-  filters.onclick = event => {
-    const choice = event.target.closest('button[data-scope]');
-    if (!choice || choice.dataset.scope === scope) return;
-    scope = choice.dataset.scope;
-    for (const filter of filters.children) pressed(filter, filter === choice);
-    clearCopy();
-    loadList();
-  };
+  retry.onclick = loadList;
   send.onclick = sendReviewed;
   copyPrompt.onclick = async () => {
-    if (isWorking() || !sendableCount) return;
+    if (isWorking() || !readyIds.length) return;
     setWorking(true); syncControls();
     try {
       await beforeSend();
-      const result = await api('/api/ai/send', jsonPost({status: 'inbox_reviewed', unsent_only: true, dry_run: true}));
+      const result = await api('/api/ai/send', jsonPost({status: 'actionable', asset_ids: readyIds, unsent_only: true, dry_run: true}));
       onCounts(result);
-      if (!result.prompt) { feedback('복사할 검토 완료 항목이 없어요.'); return; }
+      if (!result.prompt) { feedback($t('there_are_no_completed_reviews_to_copy')); return; }
       copied = result.review_versions;
-      if (await copy(result.prompt, `검토한 ${result.queued_count}건의 프롬프트를 복사했어요.`)) {
+      if (await copy(result.prompt, $t('prompt_copied_reviews', {p1: result.queued_count}))) {
         hideCopyPreview();
-        feedback(`검토한 ${result.queued_count}건의 프롬프트를 복사했어요. 붙여넣은 뒤 전달 완료를 누르세요.`);
+        feedback($t('prompt_copied_reviews_after_pasting_mark_them', {p1: result.queued_count}));
       } else {
         showCopyPreview(result.prompt);
       }
     } catch (error) {
-      feedback(error.message, true);
+      feedback(errorText(error), true);
     } finally {
       setWorking(false); syncControls();
     }
@@ -428,7 +417,6 @@ export function makeInboxPanel({
   return {
     reset,
     loadList,
-    updateCounts,
     updateControls,
     clearCopy,
     hasDraft() {

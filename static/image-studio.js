@@ -1,3 +1,4 @@
+import {t as $t, text as $text, prop as $prop, MessageError as $MessageError, errorText} from './i18n.js';
 import {downloadAdjusted, imageInspection, imageTools} from './image-inspect.js';
 import {imageCrop} from './image-crop.js';
 import {setIconButton} from './actions-menu.js';
@@ -86,7 +87,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     const wanted = () => dialog.open && loaded && !drawing && current() === file;
     if (!wanted()) return;
     try { await downloadAdjusted(base, file, state, wanted); }
-    catch (error) { if (wanted()) status(error.message, true); }
+    catch (error) { if (wanted()) status(errorText(error), true); }
   });
   const crop = imageCrop({
     view, image: base, select: $('crop'),
@@ -95,18 +96,18 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     receive(blob) {
       const file = current();
       const attachment = file.attachment ?? {kind: 'image_markup', source: file.path};
-      open([{name: `${file.name} · 영역 스케치`, blob, attachment}], null, assetId, true, true);
+      open([{name: $t('area_sketch', {p1: file.name}), blob, attachment}], null, assetId, true, true);
     },
     error: text => status(text, true),
   });
   const dirty = () => (history[step - 1] ?? null) !== savedCommand;
   const status = (text = '', error = false) => {
-    $('status').textContent = text;
+    $text($('status'), text);
     $('status').dataset.error = error;
   };
   function transform() {
     sheet.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${zoom})`;
-    $('zoom').textContent = loaded ? `${Number((100 * zoom).toPrecision(3))}%` : '';
+    $text($('zoom'), loaded ? `${Number((100 * zoom).toPrecision(3))}%` : '');
     $('fit').setAttribute('aria-pressed', String(loaded && fitted));
     $('actual').setAttribute('aria-pressed', String(loaded && !fitted && zoom === 1));
     inspect.zoom(zoom, inspection.tiles, !drawing, inspection.nearest);
@@ -137,7 +138,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     $('compare').hidden = local;
     $('crop').hidden = !assetId;
     $('note-field').hidden = tool !== 't';
-    $('guide').textContent = drawing ? '휠로 확대 · Space 또는 가운데 버튼을 누르고 이동 · Esc 닫기' : '휠로 확대 · 드래그로 이동 · Esc 닫기';
+    $text($('guide'), drawing ? $t('scroll_to_zoom_hold_space_or_the') : $t('scroll_to_zoom_drag_to_pan_esc'));
     $('close').disabled = saving;
     $('prev').disabled = saving || index === 0;
     $('next').disabled = saving || index >= files.length - 1;
@@ -151,7 +152,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     $('markup').disabled = $('version').disabled = busy;
     const supported = !attachmentOnly && Boolean(overwriteTypes[current()?.ext]);
     $('overwrite').disabled = busy || !supported;
-    $('overwrite').title = supported ? '원본 파일을 직접 교체' : 'PNG, JPEG, WebP 원본만 덮어쓸 수 있습니다.';
+    $prop($('overwrite'), 'title', supported ? $t('replace_the_original_file') : $t('only_png_jpeg_and_webp_originals_can'));
     crop.refresh(); pointerMode();
   }
   function palette() {
@@ -190,7 +191,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     refresh();
   }
   function mayDiscard() {
-    return !saving && (!dirty() || window.confirm('저장하지 않은 그림이 있습니다. 변경을 버릴까요?'));
+    return !saving && (!dirty() || window.confirm(String($t('you_have_an_unsaved_drawing_discard_your'))));
   }
   function resetLayer() {
     crop.reset(); cancelGesture(); inspect.clear();
@@ -200,26 +201,26 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     loaded = false; sheet.hidden = true;
   }
   function load() {
-    resetLayer(); status(); message('이미지를 읽고 있습니다…');
+    resetLayer(); status(); message($t('loading_image'));
     const file = current();
-    $('title').textContent = file.name; $('resolution').textContent = '';
-    $('count').textContent = `${index + 1} / ${files.length}`;
+    $text($('title'), file.name); $text($('resolution'), '');
+    $text($('count'), `${index + 1} / ${files.length}`);
     if (file.blob) objectURL = URL.createObjectURL(file.blob);
-    base.alt = file.name; base.src = objectURL ?? fileURL(file.path, file.version);
+    $prop(base, 'alt', file.name); base.src = objectURL ?? fileURL(file.path, file.version);
     refresh(); transform();
   }
-  function message(text) { $('message').textContent = text; $('message').hidden = !text; }
+  function message(text) { $text($('message'), text); $('message').hidden = !text; }
   base.onload = () => {
     if (!dialog.open) return;
     paint.width = base.naturalWidth; paint.height = base.naturalHeight;
     sheet.style.width = `${paint.width}px`; sheet.style.height = `${paint.height}px`;
-    $('resolution').textContent = `${paint.width} × ${paint.height} px`;
+    $text($('resolution'), `${paint.width} × ${paint.height} px`);
     loaded = true;
     if (drawing) ctx = paint.getContext('2d');
     inspect.update(inspection, current(), !drawing);
     sheet.hidden = false; message(''); refresh(); fit();
   };
-  base.onerror = () => { if (dialog.open) message('이미지를 읽을 수 없습니다.'); };
+  base.onerror = () => { if (dialog.open) message($t('could_not_load_the_image')); };
   function navigate(offset) {
     const next = index + offset;
     if (next < 0 || next >= files.length || !mayDiscard()) return;
@@ -241,7 +242,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
   function inside({x: px, y: py}) { return px >= 0 && py >= 0 && px < paint.width && py < paint.height; }
   function placeText(command) {
     const text = note.value.trim();
-    if (!text) { note.focus(); status('메모를 입력한 뒤 이미지에서 위치를 선택하세요.'); return; }
+    if (!text) { note.focus(); status($t('enter_a_note_then_select_its_position')); return; }
     const h = Math.min(paint.height, Math.max(24, command.size * 1.8));
     const font = `600 ${Math.max(1, Math.floor(h * .62))}px "Malgun Gothic", system-ui, sans-serif`;
     const padding = Math.min(h * .45, paint.width / 4);
@@ -262,9 +263,9 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     sampler.drawImage(base, u, v, 1, 1, 0, 0, 1, 1);
     sampler.drawImage(paint, u, v, 1, 1, 0, 0, 1, 1);
     const [r, g, b, a] = sampler.getImageData(0, 0, 1, 1).data;
-    if (!a) { status('투명한 픽셀입니다.'); return; }
+    if (!a) { status($t('this_pixel_is_transparent')); return; }
     color.value = '#' + [r, g, b].map(n => n.toString(16).padStart(2, '0')).join('');
-    palette(); selectTool('b'); status(`색상 선택 ${color.value}`);
+    palette(); selectTool('b'); status($t('selected_color', {p1: color.value}));
   }
   view.onpointerdown = event => {
     if (!loaded || saving || gesture || ![0, 1].includes(event.button)) return;
@@ -353,8 +354,8 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     const file = current();
     if (mode === 'markup' ? !assetId : file.attachment) return;
     const type = mode === 'overwrite' ? overwriteTypes[file.ext] : 'image/png';
-    if (!type || mode === 'overwrite' && !window.confirm('원본 파일을 직접 덮어씁니다. 계속할까요?')) return;
-    saving = true; status('원본 크기로 저장 중…'); refresh();
+    if (!type || mode === 'overwrite' && !window.confirm(String($t('overwrite_the_original_file_and_continue')))) return;
+    saving = true; status($t('saving_at_original_size')); refresh();
     const output = document.createElement('canvas');
     try {
       output.width = paint.width; output.height = paint.height;
@@ -362,16 +363,16 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
       composite.drawImage(base, 0, 0); composite.drawImage(paint, 0, 0);
       const blob = await new Promise(resolve => output.toBlob(resolve, type, type === 'image/jpeg' ? .95 : 1));
       output.width = output.height = 0;
-      if (!blob || blob.type !== type) throw new Error('이 브라우저에서 지정한 형식으로 저장할 수 없습니다.');
-      if (blob.size > 40 * 1024 ** 2) throw new Error('저장 파일이 40 MiB를 넘습니다.');
+      if (!blob || blob.type !== type) throw new $MessageError($t('this_browser_cannot_save_in_the_selected'));
+      if (blob.size > 40 * 1024 ** 2) throw new $MessageError($t('saved_file_exceeds_40_mib'));
       const result = await save(assetId, file, mode, blob);
       savedCommand = history[step - 1] ?? null;
       const owner = assetId;
       if (mode === 'markup') {
-        status(result.status === 'changes' ? '리뷰에 첨부했습니다.' : '리뷰에 첨부했습니다. AI에 전달하려면 리뷰를 수정요청으로 저장하세요.');
+        status(result.status === 'changes' ? $t('attached_to_the_review') : $t('attached_to_the_review_to_send_it'));
       } else { dialog.close(); resetLayer(); }
       if (await saved(owner, file, mode, result, blob.size) === 'close' && dialog.open) dialog.close();
-    } catch (error) { status(error.message, true); }
+    } catch (error) { status(errorText(error), true); }
     finally { output.width = output.height = 0; saving = false; refresh(); }
   }
   function close() {
@@ -383,11 +384,11 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     if (dialog.open) return;
     resetLayer(); base.removeAttribute('src'); files = []; space = false;
   };
-  setIconButton($('close'), 'close', '이미지 닫기').onclick = close;
+  setIconButton($('close'), 'close', $t('close_image')).onclick = close;
   $('draw').onclick = toggleDraw;
   $('prev').onclick = () => navigate(-1);
   $('next').onclick = () => navigate(1);
-  setIconButton($('fit'), 'fit', '화면에 맞춤').onclick = () => { cancelGesture(); fit(); };
+  setIconButton($('fit'), 'fit', $t('fit_to_view_2')).onclick = () => { cancelGesture(); fit(); };
   $('actual').onclick = () => { cancelGesture(); zoom = 1; x = y = 0; fitted = false; transform(); };
   $('undo').onclick = () => setStep(step - 1);
   $('redo').onclick = () => setStep(step + 1);

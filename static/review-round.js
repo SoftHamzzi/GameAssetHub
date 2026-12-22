@@ -1,7 +1,16 @@
-const dateFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
-const reviewLabels = {approved: '승인', changes: '수정요청', hold: '보류'};
+import {t as $t, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
+import {hubIcon} from './actions-menu.js';
+
+const dateFormat = $dateFormat({dateStyle: 'medium', timeStyle: 'short'});
+const compactTime = $dateFormat({month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+const sentences = new Intl.Segmenter('ko', {granularity: 'sentence'});
+const reviewLabels = {approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
 
 const basename = path => path.split('/').at(-1);
+const fileLabel = path => {
+  const name = basename(path).split('__').at(-1);
+  return name.length > 36 ? `…${name.slice(-35)}` : name;
+};
 const escapePattern = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function pictureReferences(files = []) {
@@ -30,69 +39,128 @@ export function pictureReferences(files = []) {
   };
 }
 
+export function optionRecommendation(el) {
+  const icon = el('span', 'choice-recommended');
+  icon.role = 'img';
+  $prop(icon, 'title', $t('ai_recommendation'));
+  $attr(icon, 'aria-label', bound(icon, 'title'));
+  icon.append(hubIcon('thumbsUp'));
+  return icon;
+}
+
 export function requestPictures({el, button, open, current}, files = []) {
   const references = pictureReferences(files);
+  const byPath = new Map(files.map(({path}, index) => [path, $t('image', {p1: index + 1})]));
   function text(tag, className, value, linkedOnly = false) {
     const parts = [...references(value)];
     if (linkedOnly && !parts.some(part => part.path)) return null;
     const node = el(tag, className);
+    let parent = node;
     for (const part of parts) {
-      if (!part.path) { node.append(part.text); continue; }
-      const link = el('a', 'review-picture-link', part.text);
-      link.title = part.path;
+      if (!part.path) {
+        for (const chunk of part.text.split(/([「」])/)) {
+          if (chunk === '「' && parent === node) {
+            parent = el('span', 'review-quote'); node.append(parent);
+          }
+          parent.append(chunk);
+          if (chunk === '」') parent = node;
+        }
+        continue;
+      }
+      const label = byPath.get(part.path);
+      const link = el('a', label ? 'review-picture-link picture-chip' : 'review-picture-link', label || fileLabel(part.path));
+      $prop(link, 'title', part.path);
       link.href = '/?' + new URLSearchParams({folder: part.path.split('/').slice(0, -1).join('/'), file: part.path});
       link.onclick = event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); open(part.path);
       };
-      node.append(link);
+      parent.append(link);
     }
     return node;
   }
   function strip() {
     if (!files.length) return null;
     const node = el('div', 'request-pictures');
-    node.setAttribute('role', 'group'); node.setAttribute('aria-label', '검토 그림');
+    node.setAttribute('role', 'group'); $attr(node, 'aria-label', $t('review_images'));
     for (const [index, {path, caption}] of files.entries()) {
       const control = button('', () => open(path), 'request-picture');
       control.dataset.reviewPicture = path;
       control.setAttribute('aria-pressed', String(current() === path));
-      control.title = path;
-      control.append(el('b', '', `그림 ${index + 1}`), el('span', '', caption || basename(path)));
+      $prop(control, 'title', path);
+      control.append(el('b', '', $t('image', {p1: index + 1})), el('span', '', caption || basename(path)));
       node.append(control);
     }
     return node;
   }
-  return {text, strip,
-    // Keep sent answer controls inert; only request links remain navigable.
-    lockedLinks({question, options}) {
-      return [question && text('p', 'round-question', question, true),
-        ...(options ?? []).map(({key, label}) => text('p', '', `${key}  ${label}`, true))].filter(Boolean);
+  function prose(value) {
+    const body = el('div', 'review-prose');
+    for (const paragraph of value.split(/\r?\n[ \t]*\r?\n/)) {
+      if (!paragraph.trim()) continue;
+      if (paragraph.length <= 180 || paragraph.includes('\n')) {
+        body.append(text('p', '', paragraph)); continue;
+      }
+      let group = '', quoted = false, count = 0;
+      for (const {segment} of sentences.segment(paragraph)) {
+        group += segment;
+        for (const bracket of segment.matchAll(/[「」]/g)) quoted = bracket[0] === '「';
+        if (++count >= 2 && !quoted) {
+          body.append(text('p', '', group.trim())); group = ''; count = 0;
+        }
+      }
+      if (group.trim()) body.append(text('p', '', group.trim()));
+    }
+    return body;
+  }
+  function request({summary, question}) {
+    if (!summary && !question && !files.length) return null;
+    const section = el('section', 'review-request');
+    section.append(el('h3', 'review-heading', $t('ai_request')));
+    if (summary) section.append(prose(summary));
+    if (question) section.append(text('p', 'round-question', question));
+    const pictures = strip();
+    if (pictures) section.append(pictures);
+    return section;
+  }
+  return {text, request,
+    // Keep links embedded in option labels navigable even when the answer form is inert.
+    lockedLinks(options = []) {
+      return options.map(({label}) => text('p', '', label, true)).filter(Boolean);
     }};
 }
 
 function time(el, stamp, prefix) {
   const date = new Date(stamp);
   if (!stamp || !Number.isFinite(date.getTime())) return null;
-  const node = el('time', '', `${prefix}${dateFormat.format(date)}`);
+  const node = el('time', '', $live(() => `${prefix} ${compactTime.format(date)}`));
   node.dateTime = stamp;
+  $prop(node, 'title', $live(() => `${prefix} ${dateFormat.format(date)}`));
   return node;
 }
 
+const roundLabels = {waiting: 'new_request_awaiting_an_answer', unsent: 'answered_not_sent', sent: 'sent_ai_is_working',
+  acknowledged: 'received_by_ai', handled: 'completed', corrected: 'edited_resend_required'};
+export const roundLabel = info => $t('round', {p1: info.round, p2: $t(roundLabels[info.state])});
+
 export function roundBadge(el, info, {compact = false} = {}) {
   if (!info) return null;
-  const phrase = `판 ${info.round} · ${info.label}`;
+  const phrase = roundLabel(info);
   const node = el(compact ? 'small' : 'div', `round-badge${compact ? ' round-compact' : ''}`);
   node.dataset.roundState = info.state;
   if (compact && !info.editable) node.classList.add('round-locked');
   node.append(el(compact ? 'span' : 'strong', '', phrase));
   const details = [];
-  if (info.requested_at) details.push(time(el, info.requested_at, '도착 '));
-  if (info.sent_at) details.push(time(el, info.sent_at, '보낸 시각 '));
-  if (info.at !== info.sent_at && info.at !== info.requested_at) details.push(time(el, info.at, ''));
-  for (const detail of details.filter(Boolean)) if (!compact) node.append(detail);
+  if (info.requested_at) details.push(time(el, info.requested_at, $t('received')));
+  if (info.sent_at) details.push(time(el, info.sent_at, $t('sent')));
+  if (info.at !== info.sent_at && info.at !== info.requested_at) details.push(time(el, info.at, $t('processed')));
+  const stamps = details.filter(Boolean);
+  if (stamps.length && !compact) {
+    const line = el('div', 'round-times');
+    stamps.forEach((stamp, index) => { if (index) line.append(' · '); line.append(stamp); });
+    node.append(line);
+  }
   if (info.ai_note && !compact) node.append(el('p', '', info.ai_note));
-  node.title = [phrase, ...details.filter(Boolean).map(item => item.textContent), info.ai_note].filter(Boolean).join(' · ');
+  $prop(node, 'title', joined([phrase, ...stamps.map(item => bound(item, 'title')), info.ai_note].filter(Boolean), ' · '));
   return node;
 }
 
@@ -100,18 +168,17 @@ export function roundPresentation(info, reopened) {
   const wasSent = info && !info.editable;
   return {
     locked: Boolean(wasSent && !reopened),
-    banner: wasSent && reopened ? {...info, state: 'corrected', label: '고침, 다시 보내야 함',
-      ai_note: null} : info,
+    banner: wasSent && reopened ? {...info, state: 'corrected', ai_note: null} : info,
   };
 }
 
 export function lockRound(el, form, edit) {
   const region = el('div', 'locked-review');
   region.setAttribute('role', 'group');
-  region.setAttribute('aria-label', '보낸 답변, 읽기 전용');
+  $attr(region, 'aria-label', $t('sent_answer_read_only'));
   form.classList.add('round-locked');
   form.inert = true;
-  region.append(el('strong', 'round-stamp', '보냄'), form, edit);
+  region.append(el('strong', 'round-stamp', $t('sent')), form, edit);
   return region;
 }
 
@@ -119,31 +186,31 @@ export function sentRound({el, fileURL, pictures}, snapshot) {
   if (!snapshot) return null;
   const details = el('details', 'sent-round');
   const header = el('summary');
-  header.append(el('strong', 'round-stamp', '보냄'), document.createTextNode(' 보낸 답변'));
+  header.append(el('strong', 'round-stamp', $t('sent')), labelNode($t('sent_answer')));
   details.append(header);
   const choice = snapshot.choice ?? {}, request = snapshot.review_request ?? {};
   const status = reviewLabels[snapshot.status];
   if (status) details.append(el('strong', '', status));
   const view = pictures(request.files);
-  const strip = view.strip();
-  if (strip) details.append(strip);
-  if (request.question) details.append(view.text('p', 'round-question', request.question));
+  const req = view.request(request);
+  if (req) details.append(req);
   const choices = el('ul', 'sent-options');
   for (const option of request.options ?? []) {
-    const entry = view.text('li', '', `${(choice.picked ?? []).includes(option.key) ? '☑' : '☐'} ${option.key}  ${option.label}`);
+    const entry = view.text('li', '', `${(choice.picked ?? []).includes(option.key) ? '☑' : '☐'} ${option.label}`);
+    if (request.recommended?.includes(option.key)) entry.append(optionRecommendation(el));
     if (choice.option_notes?.[option.key]) entry.append(el('p', '', choice.option_notes[option.key]));
     choices.append(entry);
   }
-  if (choice.other || choice.other_checked) choices.append(el('li', '', `☑ 기타${choice.other ? `: ${choice.other}` : ''}`));
+  if (choice.other || choice.other_checked) choices.append(el('li', '', $t('other_2', {p1: choice.other ? `: ${choice.other}` : ''})));
   if (choices.children.length) details.append(choices);
-  if (choice.reason) details.append(el('p', '', `이유: ${choice.reason}`));
-  if (snapshot.notes) details.append(el('p', '', `메모: ${snapshot.notes}`));
+  if (choice.reason) details.append(el('p', '', $t('reason', {p1: choice.reason})));
+  if (snapshot.notes) details.append(el('p', '', $t('note', {p1: snapshot.notes})));
   if (snapshot.markups?.length) {
     const pictures = el('div', 'attachment-chips');
     snapshot.markups.forEach((item, index) => {
       const ref = el('a', 'attachment-thumb'); ref.href = fileURL(item.path);
-      ref.target = '_blank'; ref.rel = 'noopener'; ref.title = item.note || '보낸 첨부 이미지 열기';
-      const image = el('img'); image.src = ref.href; image.alt = `#${index + 1} ${ref.title}`; image.loading = 'lazy';
+      ref.target = '_blank'; ref.rel = 'noopener'; $prop(ref, 'title', item.note || $t('open_sent_attachment'));
+      const image = el('img'); image.src = ref.href; $prop(image, 'alt', `#${index + 1} ${ref.title}`); image.loading = 'lazy';
       ref.append(image); pictures.append(ref);
     });
     details.append(pictures);

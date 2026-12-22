@@ -6,19 +6,35 @@
 
 게임 애셋을 내 컴퓨터에서 살펴보고 검수하는 도구입니다. 기존 폴더를 열어 모델을 검사하고, 이미지를 비교하고, 수정 의견을 모을 수 있습니다. 원본 파일은 기존 위치에 그대로 두며, 서버는 Python 표준 라이브러리만으로 실행됩니다.
 
-![솔리드와 사각 와이어프레임, 애셋 폴더를 함께 보여 주는 스튜디오](docs/screenshots/wireframe-studio.png)
+![사각 와이어프레임 조절과 애셋 폴더를 함께 보여 주는 스튜디오](docs/screenshots/wireframe-studio.png)
 
 ## 화면 미리보기
 
+갤러리는 영문 UI로 촬영했습니다. 아래 언어 설정 절에는 한국어 화면도 있습니다.
+
 | 3D 모델과 와이어프레임 | 애셋 폴더와 `.blend` 미리보기 |
 | --- | --- |
-| ![사각 모서리와 지오메트리 정보를 표시한 3D 랜턴](docs/screenshots/wireframe-studio.png) | ![Blender 썸네일, 콘셉트 아트, 모델 정보를 보여 주는 캐릭터 폴더](docs/screenshots/asset-hierarchy.png) |
+| ![사각 모서리와 지오메트리 정보를 표시한 3D 랜턴](docs/screenshots/wireframe-studio.png) | ![Blender 내장 썸네일과 모델 정보가 있는 소품 폴더](docs/screenshots/asset-hierarchy.png) |
 | **애니메이션과 뼈대 재생** | **오디오 파형 데크** |
-| ![뼈대를 겹쳐 표시한 기사와 클립 선택, 재생 위치 조절](docs/screenshots/animation-skeleton.png) | ![검 휘두르는 소리의 파형, 재생과 반복 조절](docs/screenshots/audio-deck.png) |
+| ![뼈대를 겹쳐 표시한 신호등과 클립 선택, 재생 위치 조절](docs/screenshots/animation-skeleton.png) | ![검 휘두르는 소리의 파형, 재생과 반복 조절](docs/screenshots/audio-deck.png) |
 | **이미지 스케치와 영역 따기** | **A/B 이미지 비교** |
 | ![화살표, 타원, 텍스트로 검수 의견을 표시한 콘셉트 아트](docs/screenshots/image-sketch-editor.png) | ![슬라이더로 겹쳐 비교하는 캐릭터 콘셉트 두 버전](docs/screenshots/image-compare.png) |
-| **리뷰 패널** | **한 번에 AI 전달 및 MCP 연결** |
-| ![메모 위에 #1 스케치와 #2 레퍼런스가 미리보기로 뜨고 메모가 그 번호를 가리키는 수정요청 리뷰](docs/screenshots/review-inspector.png) | ![추천 AI 대상과 번호 붙은 첨부를 보여 주는 전달함, 설정 메뉴의 MCP 연결 설정](docs/screenshots/ai-delivery-mcp.png) |
+| **리뷰 패널** | **AI 전달 이력** |
+| ![번호 붙은 레퍼런스를 가리키는 수정요청 리뷰](docs/screenshots/review-inspector.png) | ![대상 선택과 전달 동작이 있는 AI 전달함](docs/screenshots/ai-delivery-mcp.png) |
+| **종류별 목록** | **엔진 연동** |
+| ![종류별로 접고 펼칠 수 있는 파일 목록](docs/screenshots/grouped-list.png) | ![엔진 연동 필터와 복사할 수 있는 엔진 경로](docs/screenshots/engine-links.png) |
+| **언어 설정** | |
+| ![언어 선택과 추가 양식이 보이는 영문 설정](docs/screenshots/language-settings.png) | |
+
+## 화면 언어
+
+![한국어 UI의 화면 언어 설정](docs/screenshots/language-settings-ko.png)
+
+**설정 → 화면 → 언어**에서 **시스템 설정 따름**(기본값), **한국어**, **English**, **日本語**, **简体中文** 중 하나를 고릅니다. 기본값은 브라우저의 선호 언어 중 지원되는 첫 언어를 쓰고, 없으면 영어를 씁니다. 변경은 즉시 반영되며 이 브라우저에 저장됩니다. 파일·폴더 이름, 사용자 태그, 리뷰 내용, AI 전달문은 번역하지 않습니다.
+
+**언어 추가**에서 `pt-BR` 같은 코드와 그 언어로 쓴 이름을 입력하면 `state_dir/languages`에 번역 JSON이 생깁니다. 직접 편집하거나 **AI 번역 요청 복사**를 사용하세요. `source`를 참고해 빈 `text`를 채우고 키, 자리표시자, 원문, `source_fingerprint`, 완료된 번역을 보존하세요. 저장하고 설정을 다시 엽니다.
+
+빠졌거나 오래된 번역은 이유와 함께 차단됩니다. **업데이트할 항목 내보내기**는 기존 번역을 보존하면서 다시 작업할 항목의 원문을 갱신합니다. 선택한 언어가 차단되면 시스템 언어를 쓰고 복구되면 기존 선택으로 돌아갑니다. 오른쪽에서 왼쪽으로 쓰는 화면은 지원하지 않습니다.
 
 ## 빠른 시작
 
@@ -30,7 +46,7 @@ https://github.com/SoftHamzzi/GameAssetHub.git 저장소를 클론해서 현재 
 
 ### 방법 2: 터미널에서 직접 실행하기
 
-[릴리스](https://github.com/SoftHamzzi/GameAssetHub/releases/latest)에서 `GameAssetHub.zip`을 받아 풀거나 저장소를 클론한 뒤 해당 폴더에서 터미널을 엽니다. Python 3.11 이상에서 다음 명령을 실행하세요.
+[릴리스](https://github.com/SoftHamzzi/GameAssetHub/releases/latest)에서 `GameAssetHub.zip`을 받아 풀거나 저장소를 클론한 뒤 해당 폴더에서 터미널을 엽니다. 서버는 Python 3.11 이상이 필요하며 별도 패키지는 필요 없습니다. CI는 Windows 3.11–3.14와 Ubuntu 3.12에서 실행합니다.
 
 ```sh
 python server.py --dir "/path/to/my-assets"
@@ -46,7 +62,7 @@ git clone https://github.com/SoftHamzzi/GameAssetHub.git
 
 ## 업데이트
 
-새 버전이 공개되면 화면 위쪽의 **업데이트**에서 변경 내용을 볼 수 있습니다. **지금 업데이트**를 누르거나 **설정 → 자동 업데이트**에서 자동 설치 여부를 바꾸세요. 공식 릴리스 ZIP과 업데이트 가능한 Git 클론은 기본값이 켜짐입니다. 확인해 둔 업데이트는 시작할 때 먼저 설치할 수 있습니다. 아직 없으면 백그라운드에서 확인 결과를 저장하고 열린 탭의 편집이 저장될 때까지 기다립니다. 같은 프로그램 폴더를 쓰는 다른 허브가 실행 중이면 설치 전에 닫아 주세요. 설치 뒤 허브는 같은 주소로 다시 열립니다. 이미 실행 중인 MCP는 새 코드를 사용하려면 다시 연결하세요.
+새 버전이 공개되면 화면 위쪽의 **업데이트**에서 변경 내용을 볼 수 있습니다. **지금 업데이트**를 누르거나 **설정 → 자동 업데이트**에서 자동 설치 여부를 바꾸세요. 공식 릴리스 ZIP과 업데이트 가능한 Git 클론은 기본값이 켜짐입니다. 열린 탭의 편집이 저장되면 허브가 같은 주소로 다시 열립니다. 허브를 다시 시작할지 페이지를 새로고침할지는 알림에 표시됩니다. 실행 중인 MCP는 업데이트 후 다시 연결하세요.
 
 토큰 없이 공개 GitHub 릴리스만 확인합니다. 공식 ZIP으로 설치했다면 SHA-256을 확인한 뒤 프로그램 파일만 바꾸고, 새 버전이 시작되지 않으면 이전 파일로 되돌립니다. Git으로 클론했다면 변경 사항이 없어야 하고, 현재 브랜치의 커밋이 공개 릴리스 태그로 바로 이동할 수 있어야 합니다. 브랜치에 연결된 공식 원격 저장소(없으면 `origin`)에서 태그를 받고 fast-forward만 합니다. 로컬 변경, 브랜치 미선택, 갈라진 기록, 다른 원격 저장소, Git 미설치, 다른 저장소에 포함된 사본은 업데이트를 막고 설정에 해결 방법을 안내합니다. 애셋, 허브 설정, 프로젝트 상태는 바꾸지 않습니다.
 
@@ -80,7 +96,29 @@ git push origin v1.0.0
 
 `state_dir`에는 프로젝트 기준 상대 경로나 절대 경로를 쓸 수 있습니다. 이곳에 `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`이 저장되며 보관함 검색에는 나타나지 않습니다. 리뷰와 첨부, 모음과 필터를 보존하려면 상태 폴더를 백업하세요. 썸네일 캐시는 다시 만들 수 있습니다. 이전 상태 폴더의 `reviews.json`과 `_AssetHub/reviews.json`, `organization.json`은 새 경로에 처음 저장할 때까지 읽기만 하며 원본은 바꾸지 않습니다.
 
-**Unreal Engine 연동은 선택 사항입니다.** 이전 폴더 구조를 쓰려면 `roots` 대신 `source_art`, `source_audio`, `art_docs` 중 필요한 키를 설정합니다. 어느 방식에서든 `qa`(명부 폴더) 또는 `content`(UE Content 폴더)를 추가하면 **리뷰 · UE** 탭을 표시합니다. `ContentPaths.json`, `C3_ItemModels.json`, `C4_DeviceModels.json`은 `qa`가 있을 때만 읽고, `content`는 디스크에 패키지 파일이 있는지 확인하는 데 씁니다. 둘 다 없으면 UE 영역과 동기화 표시를 숨깁니다. 연동은 읽기 전용이며 엔진에서 임포트하거나 로드를 검증하지 않습니다.
+이전 폴더 구조에서는 `roots` 대신 `source_art`, `source_audio`, `art_docs`를 쓸 수 있습니다.
+
+### 애셋 목록 캐시
+
+`state_dir`(기본값 `.assethub/`)의 `index-cache.sqlite3`에는 애셋당 한 행의 목록 데이터와 Blender 내장 썸네일 결과만 들어가며 둘 다 다시 만들 수 있습니다. 파일은 디스크에서 확인합니다. 기존 파일을 저장해도 목록 행은 다시 쓰지 않으며, 파일을 추가·이동·삭제하면 관련 행만 갱신합니다. 클라우드 동기화 폴더나 네트워크 폴더 대신 로컬 디스크에 두세요.
+
+**설정 → 도구 → 썸네일 캐시 비우기**로 두 캐시를 지우거나 허브를 닫고 `index-cache.sqlite3`를 직접 삭제해도 됩니다. 리뷰, 태그, 설정 등 사용자 데이터는 별도로 보존됩니다. 캐시를 사용할 수 없어도 파일을 직접 읽어 탐색할 수 있습니다.
+
+### 게임 엔진
+
+`hub_config.json`에서 `roots`와 같은 수준에 다음 키를 넣습니다. 엔진 폴더와 소스 보관함은 겹치면 안 됩니다. 바꾼 뒤 허브를 다시 시작하고 실행 중인 MCP 클라이언트를 다시 연결하세요.
+
+| 엔진 | 설정 예 | 복사하는 경로 예 |
+| --- | --- | --- |
+| Unreal Engine | `{"engine":"unreal","content":"Game/Content"}` | `/Game/Props/Lamp` |
+| Unity | `{"engine":"unity","content":"Game/Assets"}` | `Assets/Props/Lamp.prefab` |
+| Godot | `{"engine":"godot","content":"Game/assets"}` | `res://assets/Props/Lamp.tscn` |
+| 사용자 지정 | `{"engine":"custom","content":"Game/Data","engine_extensions":[".mesh"],"engine_prefix":"game://"}` | `game://Props/Lamp.mesh` |
+| 연동 안 함 | `{"engine":null}` | 필터와 경로 영역 없음 |
+
+Unity는 `Assets` 폴더, Godot은 `project.godot`이 있는 폴더나 그 하위 폴더를 지정합니다. 사용자 지정에서는 확장자가 필요하고 접두사는 선택 사항입니다. 기존 Unreal 설정은 `engine` 없이 `content` 또는 `qa`를 쓰면 계속 동작합니다. [세부 연결 규칙](README.md#game-engine)을 참고하세요.
+
+허브는 파일 이름이나 경로로 연결을 찾으며 엔진에서 임포트하거나 열지 않습니다. **엔진 연동**으로 필터링하고 **정보 → 엔진 경로**에서 복사하세요.
 
 ## 주요 기능
 
@@ -88,20 +126,21 @@ git push origin v1.0.0
 - **3D 검수:** GLB, glTF, FBX, OBJ를 열고 지오메트리, 경계 크기, 텍스처, 재질, 애니메이션을 확인합니다. 메시가 없는 FBX·GLB·glTF는 뼈대를 표시하고 첫 클립을 자동 재생합니다. 스킨 메시에서는 **뼈대**로 가려진 관절도 볼 수 있습니다. 턴테이블, 조명, 로컬 HDR도 지원합니다. 와이어프레임에서는 **윤곽/사각**과 **Tris 전체**를 고를 수 있고 **X-Ray**를 켜면 가려진 선도 보입니다. 비압축/gzip `.blend`의 썸네일은 Blender 없이 읽습니다. `.blend`를 대화형 3D로 보려면 Blender가 필요하며, 자동으로 찾지 못하면 `BLENDER_EXE`에 실행 파일을 지정하세요. 3D 기능은 처음 사용할 때 `esm.sh`에서 Three.js를 불러오므로 인터넷 연결과 WebGL 2가 필요합니다. Python 서버에는 별도 패키지가 필요 없습니다.
 - **미디어 비교:** 이미지 도구 모음에서 **비교**를 눌러 현재 이미지를 기준 A로 잡습니다. 다른 이미지를 열고 **비교**를 다시 누르면 나란히 보거나 슬라이더로 비교할 수 있습니다. 확대·반복 타일·픽셀과 채널을 확인할 수 있고, 오디오 A/B와 파형, 영상 재생과 프레임 캡처, 용량을 제한한 읽기 전용 텍스트·Markdown 미리보기도 지원합니다. 미디어 재생은 브라우저 코덱에 따릅니다. Windows에서는 **정보 / 리뷰** 탭 오른쪽의 폴더 아이콘으로 원본 위치를 열 수 있습니다.
 - **스케치와 첨부:** **✎ 스케치**로 이미지 전체에 그립니다. 이미지 스튜디오에서 **✂ 영역 따기**를 누르고 드래그하면 선택 영역만 새 스케치로 엽니다. 3D 시점도 캡처해 그릴 수 있습니다. PNG, JPEG, WebP를 선택·붙여넣기·끌어 놓기로 가져와 스케치, 마크업, 레퍼런스, 사진으로 구분합니다. 첨부는 리뷰 메모 위에 번호가 붙은 미리보기로 뜨고, 글에서는 `#1`, `#2`로 가리킵니다. 스케치를 리뷰에 첨부하거나 원본 옆에 새 버전으로 저장할 수 있습니다. 지원되는 정지 이미지의 덮어쓰기는 확인을 거치는 별도 동작입니다.
-- **전달:** 선택 파일이나 모음을 ZIP으로 내보내기 전에 내용을 확인하고, 컨택트 시트를 인쇄하거나 정확히 일치하는 중복 파일을 검사하거나, 리뷰 JSON을 내보낼 수 있습니다. 애셋 폴더와 Tripo 파일함으로 파일을 가져오며 압축 파일은 풀지 않습니다.
+- **보기 조절:** 그리드와 목록 모두 파일 종류별로 묶이며 각 묶음을 접을 수 있습니다. 도구 모음에서 노멀, UV 체크무늬, 환경 프리셋을 바꾸고, 와이어프레임 옆 화살표에서 모서리 표시와 X-Ray를 조절합니다. **상세 3D 설정**에 관련 조절을 모아 값을 표시하며, 기본 제공하는 실내 HDR이나 로컬 Radiance HDR을 고를 수 있습니다. HDR을 끄면 이전 배경과 조명으로 돌아갑니다. 정보 탭에서 텍스처·재질·엔진 경로를 바로 복사합니다.
+- **전달:** 선택 파일이나 모음의 ZIP, 컨택트 시트, 중복 파일 검사, 리뷰 JSON을 이용할 수 있습니다. **설정 → AI 생성 파일 올리기**로 도구에 관계없이 **AI 생성 받은 파일함**에 추가합니다. 압축은 풀지 않으며 Meshy 등 지원하는 도구의 결과는 **AI 생성**으로 필터링할 수 있습니다.
 
 ## AI 리뷰 전달
 
-1. 오른쪽 **리뷰**에서 문제와 기대하는 결과를 적습니다. 미검토 애셋에 메모를 쓰거나 첨부를 저장하면 **수정요청**으로 바뀝니다. 메모에 사진을 붙여넣거나(`Ctrl+V`) 끌어 놓고, **+ 첨부**에서 스케치나 사진·레퍼런스를 넣습니다. 첨부는 바로 저장되어 메모 위에 번호 붙은 미리보기로 뜨고, 커서 위치에 `#1`, `#2`가 들어갑니다. 미리보기의 번호를 누르면 그 번호를 다시 넣고, **×**를 누르면 첨부를 지웁니다. 지우면 메모에서 그 번호가 빠지고 뒤 번호가 하나씩 당겨집니다. 메모와 상태는 **리뷰 저장** 또는 `Ctrl+Enter`로 저장하세요.
+1. **리뷰**에서 판정을 고르고 **이유**나 요청의 선택지 메모에 문제와 기대하는 결과를 적습니다. 작성 칸에 사진을 붙여넣거나 끌어 놓고, 사진이나 스케치 버튼을 이용해도 됩니다. 첨부는 즉시 저장되고 `#1` 같은 번호가 들어갑니다. 번호를 눌러 다시 인용할 수 있으며, 첨부를 지우면 뒤 번호가 당겨집니다. **리뷰 저장** 또는 `Ctrl+Enter`로 답변을 저장하세요.
 2. 빨간 배지는 애셋마다 한 번만 셉니다. 저장한 수정요청·보류 리뷰 중 아직 보내지 않은 것과, AI가 검토해 달라고 올린 애셋을 합친 수입니다. 프로젝트 폴더에서 Tern으로 AI CLI를 열고 네이티브 `tern` 명령이 `PATH`에 있는지 확인하세요.
-3. **AI 전달**을 누르면 대기 중인 리뷰를 확인할 수 있는 창이 열립니다. 창을 여는 것만으로는 전송되지 않습니다. 대상을 확인하고 창 안에서 개별 또는 일괄 전달 버튼을 누르세요. 이 프로젝트에서 검토를 요청한 AI를 먼저 추천하고, 찾지 못하면 프로젝트 폴더나 하위 폴더에서 실행 중인 AI를 추천합니다. 선택한 대상은 브라우저에 기억됩니다. 직접 전달하려면 **프롬프트 복사**로 복사한 내용을 AI 세션에 붙여넣은 뒤 **복사한 리뷰 전달 완료**를 누르세요. 대기 리뷰를 편집하면 다시 배지에 나타납니다.
+3. **AI 전달**에는 미응답 요청과 미전달 리뷰가 있는 **검토 대기**, 애셋별 최근 전달 결과가 보이는 **전달함**이 있습니다. 창을 열기만 하면 전송되지 않습니다. 대상을 선택해 개별 또는 일괄 전달하거나, **검토 결과 복사**로 직접 전달한 뒤 완료로 표시하세요. 수정한 답변은 기존 전달 기록을 바꾸지 않고 다시 대기에 들어갑니다.
 4. 프롬프트에는 저장된 메모, 애셋 상대 경로, 첨부의 **로컬 절대 경로**가 들어갑니다. 첨부 파일 자체는 보내지 않습니다. 첨부는 `[#1] 종류: 경로`로 적히므로 메모의 `#1`이 어느 파일인지 알 수 있습니다. 신뢰하는 대상으로만 보내세요. 전달 완료는 Tern의 붙여넣기와 Enter 또는 웹훅 수신 성공을 뜻하며, AI가 검토를 끝냈다는 뜻은 아닙니다.
 
 Tern이 없어도 수동 복사와 MCP는 사용할 수 있습니다. Tern은 `tern ls`가 선택한 창에서 세션을 찾으며, 다른 프로젝트나 일반 터미널로는 자동 전달하지 않습니다. 설정 예시의 `ai_dispatch: null` 값을 `{"webhook_url":"https://example.com/review-inbox","label":"팀 AI"}`로 바꾸면 직접 선택할 수 있는 웹훅이 추가됩니다. 허브는 리디렉션을 따르지 않고 해당 URL로 `{"text":"..."}` JSON을 보냅니다. HTTPS 주소(로컬 서비스는 루프백 HTTP도 가능)를 사용하고 URL에 인증 정보, 쿼리, 프래그먼트를 넣지 마세요.
 
 ### 검토 대기함
 
-![미확인 상자 카드와, 메모가 #1 스케치를 가리키는 기사 카드가 있는 검토 대기함](docs/screenshots/review-inbox.png)
+![번호 붙은 콘셉트 아트와 추천 선택지가 보이는 검토 대기함](docs/screenshots/review-inbox.png)
 
 AI가 만든 결과를 사람이 찾아다니지 않아도 되도록, AI가 먼저 검토를 요청할 수 있습니다. AI가 MCP 도구 `request_asset_review`(또는 `POST /api/review-inbox`)로 애셋과 짧은 메모를 올리면 **AI 전달 → 검토 대기**에 카드가 생기고 빨간 배지가 뜹니다.
 
@@ -143,15 +182,14 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 ```json
 {
-  "asset_id_or_path": "Environment/HotelKit",
+  "asset_id_or_path": "Props/Lantern",
   "files": [
-    {"path": "SourceArt/Environment/HotelKit/Review/Tee.png", "caption": "옆길에서 본 모습"},
-    {"path": "SourceArt/Environment/HotelKit/Review/Joints.png", "caption": "큰길 이음새"},
-    {"path": "SourceArt/Environment/HotelKit/Review/Lamp.png", "caption": "아래에서 본 등 자리"}
+    {"path": "Assets/Props/Lantern/LanternFront.png", "caption": "호박색 유리가 보이는 정면"},
+    {"path": "Assets/Props/Lantern/LanternSide.png", "caption": "손잡이 받침이 보이는 옆면"}
   ],
-  "summary": "Joints.png를 먼저 봐 주세요. [[image:SourceArt/Environment/Lobby/Review/Arch.png]]와도 비교해 주세요.",
-  "question": "Lamp.png의 등 위치가 자연스러운가요?",
-  "options": [{"key": "A", "label": "Tee.png 그대로"}, {"key": "B", "label": "등을 가운데로 옮기기"}]
+  "summary": "LanternFront.png를 [[image:Assets/Props/Crate/CrateSide.png]]와 같이 봐 주세요.",
+  "question": "옆에서 봤을 때 손잡이가 잘 보이나요?",
+  "options": [{"key": "A", "label": "현재 받침 유지"}, {"key": "B", "label": "받침을 두껍게 변경"}]
 }
 ```
 
@@ -163,7 +201,11 @@ AI는 전달문에 적힌 `asset_id_or_path`(애셋 ID), `round`(판 번호), `a
 
 같은 애셋에 새 요청이 오면 새 검토로 시작하며, 그 요청의 답변을 저장하기 전에는 검토 대기에 남습니다. AI 전달에 옛 상태, 답변이나 사진을 섞지 않습니다. 이전 검토는 미리보기의 **이전 검토**나 MCP `get_asset_review`의 `review.history` (`kind: "round"`)에서 다시 읽을 수 있습니다.
 
-선택, 일부러 비운 선택, 글 답변 가운데 하나가 있는 리뷰를 승인, 수정요청, 보류로 변경해 저장하면 상태 폴더의 `taste_log.jsonl`에 UTF-8 JSON 한 줄이 추가됩니다. 미리 체크된 추천을 그대로 두면 `picked`에 `used_precheck: true`와 함께 저장되고 **선택 (추천 그대로)**로 전달됩니다. 직접 고른 선택에는 추천과 같더라도 이 표시가 붙지 않습니다. 체크를 모두 풀면 `picked: []`로 저장되고 선택지마다 선택하지 않음으로 전달됩니다. 항목별 메모에서 가리킨 사진은 `option_images`에 프로젝트 상대 경로로 쌓이고, 이유나 기타 내용에서 가리킨 사진은 `images`에서 대표 파일 경로 뒤에 들어갑니다. 변경 없이 다시 저장하면 추가하지 않습니다. `get_hub_status`의 `config.taste_log`에서 경로를 확인할 수 있습니다.
+미리 체크된 추천을 그대로 두면 `used_precheck: true`와 함께 저장되고 **선택 (추천 그대로)**로 전달됩니다. 직접 고르면 추천과 같아도 이 표시가 없고, 체크를 모두 풀면 `picked: []`로 저장됩니다.
+
+### 취향 기록
+
+**설정 → 취향 기록 → 리뷰 답변 기록**은 기본으로 꺼져 있습니다. 켜면 그때부터 새로 쓰거나 수정한 답변을 `taste_log.jsonl`과 날짜별 `YYYY-MM-DD.md`에 기록합니다. 저장 위치를 비우면 허브 상태 폴더를 쓰며, 다른 위치는 전체 경로로 지정합니다. Markdown에는 질문, 판정, 선택, 메모, 사진 링크가 들어갑니다. 기록 폴더 밖의 링크는 로컬 파일만 가리킵니다. 끄더라도 기존 기록은 남고, 쓰기 오류가 나도 리뷰 저장은 유지됩니다. `get_hub_status`는 `config.taste_log`와 `config.taste_enabled`를 표시합니다.
 
 ## 단축키
 
@@ -173,6 +215,7 @@ AI는 전달문에 적힌 `asset_id_or_path`(애셋 ID), `round`(판 번호), `a
 | `Ctrl+K` / `Cmd+K`, `Shift+F10` | 동작 찾기, 선택한 파일이나 폴더 동작 |
 | `F`, `Shift+F` | 미리보기 크게 보기, 화면 맞춤 |
 | `Home`, `1`–`7` | 시점 초기화, 3D 뷰어에 초점이 있을 때 축 방향 선택 |
+| `W` / `A` / `S` / `D`, `Q` / `E`, `Shift` | 3D 캔버스에서 앞·왼쪽·뒤·오른쪽, 아래·위로 이동하거나 가속합니다. 이동 중 드래그하면 제자리에서 둘러보고, 이동 키를 놓으면 다시 모델 중심으로 회전합니다. |
 | `Space`, `Esc` | 초점을 둔 미디어 재생/일시정지, 현재 메뉴나 대화상자 닫기 |
 | `Ctrl+Enter` | 현재 리뷰 저장 |
 | `B` / `A` / `R` / `O` / `T` / `I` / `E` / `V` | 그리기 스튜디오의 브러시 / 화살표 / 사각형 / 타원 / 텍스트 / 스포이드 / 지우개 / 화면 이동 |
@@ -180,9 +223,13 @@ AI는 전달문에 적힌 `asset_id_or_path`(애셋 ID), `round`(판 번호), `a
 
 ## 테스트와 출처
 
-소스 폴더에서 `python -B test_asset_hub.py`를 실행합니다. Node.js가 설치되어 있으면 브라우저 모듈의 문법 검사도 실행됩니다. Python Playwright, Microsoft Edge, 인터넷 연결이 있으면 `ASSETHUB_BROWSER_TESTS=1`로 GLB/glTF 재생과 이미지 스케치의 영역 따기도 검사합니다.
+소스 폴더에서 `python -B -m unittest test_asset_hub`를 실행합니다. Node.js가 있으면 브라우저 모듈도 검사합니다. Python Playwright, Microsoft Edge, 인터넷 연결이 있으면 `ASSETHUB_BROWSER_TESTS=1`로 브라우저 시나리오를 실행할 수 있습니다.
+
+개발, 테스트, 풀 리퀘스트는 [기여 안내](CONTRIBUTING.ko.md)를 참고하세요.
 
 스튜디오 화면은 [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager)를 참고했습니다. 3D 뷰어는 [Three.js](https://threejs.org/)를 사용하고, Blender 썸네일은 [Blender의 `.blend` 헤더와 블록 형식](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py)을 읽습니다. 스크린샷에는 절차적으로 만든 예제 애셋을 사용했습니다.
+
+기본 제공하는 실내 HDR은 Poly Haven의 Greg Zaal 작품 [Lebombo](https://polyhaven.com/a/lebombo)이며 [CC0](https://polyhaven.com/license)입니다. 와이어프레임 조절은 Blender의 [뷰포트 음영과 X-Ray](https://docs.blender.org/manual/en/latest/editors/3dview/display/shading.html)를 참고했습니다.
 
 [GameDevHub](https://github.com/SoftHamzzi/GameDevHub)는 이 스튜디오를 게임 제작 워크플로와 ProjectMap 대시보드에 연결합니다.
 

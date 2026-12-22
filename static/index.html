@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,295 +12,334 @@
 <body>
   <header class="chrome">
     <div class="chrome-main">
-      <div class="popover library-switch"><button class="chrome-pill" popovertarget="library-menu" aria-label="보관함 선택"><span class="brand-mark" aria-hidden="true">▦</span> <span id="hub-title">GameAssetHub</span> ▾</button><div id="library-menu" class="popup" popover></div></div>
-      <div class="nav-buttons" aria-label="폴더 이동"><button data-nav="back" title="뒤로" aria-label="뒤로">←</button><button data-nav="forward" title="앞으로" aria-label="앞으로">→</button><button data-nav="up" title="상위 폴더" aria-label="상위 폴더">↑</button></div>
-      <nav id="breadcrumb" class="breadcrumb" aria-label="현재 폴더"></nav>
+      <div class="popover library-switch"><button class="chrome-pill" popovertarget="library-menu" data-msg-aria-label="choose_library"><span class="brand-mark" aria-hidden="true">▦</span> <span id="hub-title">GameAssetHub</span> ▾</button><div id="library-menu" class="popup" popover></div></div>
+      <div class="nav-buttons" data-msg-aria-label="folder_navigation"><button data-nav="back" data-msg-title="back" data-msg-aria-label="back">←</button><button data-nav="forward" data-msg-title="forward" data-msg-aria-label="forward">→</button><button data-nav="up" data-msg-title="parent_folder" data-msg-aria-label="parent_folder">↑</button></div>
+      <nav id="breadcrumb" class="breadcrumb" data-msg-aria-label="current_folder"></nav>
       <div class="chrome-spacer"></div>
       <span id="asset-count" class="loaded-count"></span>
-      <button type="button" id="hub-update" class="chrome-pill" aria-haspopup="dialog" hidden>업데이트</button>
-      <button id="disk-change" class="chrome-icon" title="디스크 변경 감지 · 새로고침" aria-label="디스크 변경 감지 · 새로고침" hidden>●</button>
-      <div class="chrome-actions" role="group" aria-label="작업 공간 도구">
-        <button id="refresh" class="chrome-icon" title="새로고침" aria-label="새로고침">↻</button>
-        <button id="review-return" class="primary" hidden>↩ 리뷰로 돌아가기</button>
-        <button id="star-filter" class="chrome-icon" title="즐겨찾기만 보기" aria-label="즐겨찾기만 보기" aria-pressed="false">♡</button>
-        <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" title="설정" aria-label="설정">⚙</button>
+      <button type="button" id="hub-update" class="chrome-pill" aria-haspopup="dialog" hidden data-msg="update_2"></button>
+      <button id="disk-change" class="chrome-icon" data-msg-title="disk_changes_detected_refresh" data-msg-aria-label="disk_changes_detected_refresh" hidden>●</button>
+      <div class="chrome-actions" role="group" data-msg-aria-label="workspace_tools">
+        <button id="refresh" class="chrome-icon" data-msg-title="refresh" data-msg-aria-label="refresh">↻</button>
+        <button id="review-return" class="primary" hidden data-msg="return_to_review"></button>
+        <button id="star-filter" class="chrome-icon" data-msg-title="show_favorites_only" data-msg-aria-label="show_favorites_only" aria-pressed="false">♡</button>
+        <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" data-msg-title="settings" data-msg-aria-label="settings">⚙</button>
       </div>
       <div class="ai-delivery">
-        <button id="pending" class="primary" aria-controls="pending-dialog" aria-haspopup="dialog" aria-label="AI 전달: 검토 · 전달함 열기" title="AI 전달: 검토 · 전달함 열기">AI 전달</button>
+        <button id="pending" class="primary" aria-controls="pending-dialog" aria-haspopup="dialog" data-msg-aria-label="ai_delivery_open_review_and_delivery" data-msg-title="ai_delivery_open_review_and_delivery" data-msg="ai_delivery"></button>
         <span id="pending-badge" aria-hidden="true" hidden></span>
       </div>
-      <div class="popup" id="settings-menu" popover aria-label="설정">
-        <h3>화면</h3>
-        <label>테마 <select id="theme-select" aria-label="테마"></select></label>
-        <label><input id="auto-refresh" type="checkbox"> 자동 새로고침</label>
-        <h3>버전 <span id="hub-version"></span></h3>
-        <label><input id="hub-update-auto" type="checkbox" disabled> 자동 업데이트</label>
-        <p id="hub-update-state" class="section-info" hidden></p>
-        <h3>도구</h3>
-        <div class="settings-tools" role="group" aria-label="보관함 도구">
-          <button id="quick-open" aria-haspopup="dialog" title="동작 찾기 (Ctrl+K)">동작 찾기</button>
-          <button id="help-shortcuts" aria-haspopup="dialog" title="단축키 (?)">단축키</button>
-          <button id="export-zip" disabled>안전 ZIP 내보내기</button><button id="contact-sheet" disabled>컨택트 시트 인쇄</button>
-          <button id="inbox">Tripo 파일함 업로드</button><button id="clear-thumbs">썸네일 캐시 비우기</button>
-        </div>
-        <button id="find-duplicates" disabled>SHA-256 중복 검사</button>
-        <h3>AI 연결</h3>
-        <details id="mcp-setup"><summary>MCP 연결 설정</summary>
-          <p class="section-info">사용 중인 AI 도구의 설정 파일에 추가하세요. MCP는 저장된 리뷰를 읽고 상태를 업데이트할 수 있어요.</p>
-          <div id="mcp-tabs" class="segmented" role="tablist" aria-label="MCP 클라이언트"></div>
+      <div class="popup" id="settings-menu" popover data-msg-aria-label="settings">
+        <section class="settings-section" aria-labelledby="settings-display">
+          <h3 id="settings-display" data-msg="display"></h3>
+          <label class="settings-row" for="language-select"><span data-msg="language"></span> <select id="language-select" aria-describedby="language-issues"></select></label>
+          <div id="language-issues" class="language-issues" hidden></div>
+          <details id="language-add">
+            <summary data-msg="language_add"></summary>
+            <form id="language-create" class="language-create">
+              <label for="language-code" data-msg="language_code"></label>
+              <input id="language-code" type="text" required maxlength="12" placeholder="pt-BR" autocomplete="off" spellcheck="false">
+              <label for="language-name" data-msg="language_name"></label>
+              <input id="language-name" type="text" required maxlength="64" autocomplete="off">
+              <button type="submit" data-msg="language_create_file"></button>
+            </form>
+          </details>
+          <div id="language-output" class="language-output" hidden>
+            <p class="section-info" data-msg="language_translation_file"></p>
+            <code id="language-path"></code>
+            <div class="actions">
+              <button id="language-open" type="button" data-msg="language_open_folder"></button>
+              <button id="language-copy" type="button" data-msg="language_copy_prompt"></button>
+            </div>
+            <textarea id="language-prompt" rows="3" readonly data-msg-aria-label="language_copy_prompt" hidden></textarea>
+          </div>
+          <p id="language-feedback" class="section-info" role="status" hidden></p>
+          <label class="settings-row" for="theme-select"><span data-msg="theme"></span> <select id="theme-select"></select></label>
+          <label class="settings-row" for="auto-refresh"><span data-msg="auto_refresh"></span> <input id="auto-refresh" type="checkbox"></label>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-version">
+          <h3 id="settings-version" data-msg="version_and_updates"></h3>
+          <div class="settings-row"><span data-msg="current_version"></span><span id="hub-version"></span></div>
+          <label class="settings-row" for="hub-update-auto"><span data-msg="automatic_updates"></span> <input id="hub-update-auto" type="checkbox" aria-describedby="hub-update-state" disabled></label>
+          <p id="hub-update-state" class="section-info settings-help" hidden></p>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-taste">
+          <h3 id="settings-taste" data-msg="preference_log"></h3>
+          <label class="settings-row" for="taste-enabled"><span data-msg="log_review_answers"></span> <input id="taste-enabled" type="checkbox" role="switch" aria-describedby="taste-help" disabled></label>
+          <form id="taste-folder-form" class="settings-row">
+            <label for="taste-folder" data-msg="save_folder"></label>
+            <div class="settings-folder">
+              <input id="taste-folder" type="text" autocomplete="off" spellcheck="false" aria-describedby="taste-feedback" disabled>
+              <button id="taste-folder-save" type="submit" disabled data-msg="save"></button>
+              <button id="taste-folder-open" type="button" disabled data-msg="open"></button>
+            </div>
+          </form>
+          <p id="taste-help" class="section-info settings-help" data-msg="choices_answers_reasons_and_photo_links_are"></p>
+          <p id="taste-feedback" class="section-info settings-help" role="status" hidden></p>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-tools">
+          <h3 id="settings-tools" data-msg="tools"></h3>
+          <div class="settings-row"><span data-msg="library_actions"></span>
+            <div class="settings-tools" role="group" data-msg-aria-label="library_actions">
+              <button id="quick-open" aria-haspopup="dialog" data-msg-title="find_actions_ctrl_k" data-msg="find_actions"></button>
+              <button id="help-shortcuts" aria-haspopup="dialog" data-msg-title="shortcuts" data-msg="shortcuts_2"></button>
+              <button id="export-zip" disabled data-msg="export_zip_safely"></button><button id="contact-sheet" disabled data-msg="print_contact_sheet_2"></button>
+              <button id="inbox" class="icon-label" data-msg-title="upload_ai_generated_files" data-msg="upload_ai_generated_files"></button><button id="clear-thumbs" data-msg="clear_thumbnail_cache"></button>
+              <button id="find-duplicates" disabled data-msg="find_duplicates_sha_256"></button>
+            </div>
+          </div>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-ai">
+          <h3 id="settings-ai" data-msg="ai_connections"></h3>
+        <details id="mcp-setup"><summary data-msg="mcp_connection_settings"></summary>
+          <p class="section-info" data-msg="add_this_to_your_ai_tools_configuration"></p>
+          <div id="mcp-tabs" class="segmented" role="tablist" data-msg-aria-label="mcp_client"></div>
           <div id="mcp-panel" role="tabpanel">
             <p id="mcp-location" class="section-info"></p>
-            <textarea id="mcp-snippet" rows="6" readonly aria-label="MCP 연결 설정"></textarea>
-            <button id="mcp-copy">설정 복사</button>
+            <textarea id="mcp-snippet" rows="6" readonly data-msg-aria-label="mcp_connection_settings"></textarea>
+            <button id="mcp-copy" data-msg="copy_settings"></button>
           </div>
         </details>
-        <label id="settings-markdown-label" hidden>직접 복사할 채팅용 수정 지시<textarea id="settings-markdown" rows="6" readonly></textarea></label>
-        <details id="settings-json"><summary>기계용 JSON 보기 / 복사</summary>
-          <textarea id="settings-json-text" rows="6" readonly aria-label="기계용 리뷰 JSON"></textarea>
-          <button id="settings-json-copy" class="quiet">JSON 복사</button>
+        <label id="settings-markdown-label" hidden><span data-msg="revision_instructions_to_copy_into_chat"></span><textarea id="settings-markdown" rows="6" readonly></textarea></label>
+        <details id="settings-json"><summary data-msg="view_copy_machine_readable_json"></summary>
+          <textarea id="settings-json-text" rows="6" readonly data-msg-aria-label="machine_readable_review_json"></textarea>
+          <button id="settings-json-copy" class="quiet" data-msg="copy_json"></button>
         </details>
-        <p id="settings-feedback" class="section-info" role="status" hidden></p>
+          <p id="settings-feedback" class="section-info" role="status" hidden></p>
+        </section>
       </div>
     </div>
     <div class="chrome-sub">
-      <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="현재 폴더 검색…" aria-label="파일 이름, 경로, 태그 검색" maxlength="512" autocomplete="off"><kbd>/</kbd></label>
-      <select id="search-scope" class="chrome-pill" aria-label="검색 범위"><option value="current">현재 폴더</option><option value="recursive">하위 포함</option><option value="all">전체</option></select>
-      <div class="popover"><button id="filter-button" class="chrome-pill filter-pill" popovertarget="filter-menu">필터 ▾</button>
+      <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" data-msg-placeholder="search_current_folder" data-msg-aria-label="search_file_names_paths_and_tags" maxlength="512" autocomplete="off"><kbd>/</kbd></label>
+      <select id="search-scope" class="chrome-pill" data-msg-aria-label="search_scope"><option value="current" data-msg="current_folder"></option><option value="recursive" data-msg="include_subfolders"></option><option value="all" data-msg="all"></option></select>
+      <div class="popover"><button id="filter-button" class="chrome-pill filter-pill" popovertarget="filter-menu" data-msg="filters_2"></button>
         <div id="filter-menu" class="popup filter-menu" popover>
-          <h3>파일 종류</h3><div class="pills" id="kind-filters"></div>
-          <h3>작업 단계</h3><div class="pills" id="stage-filters"></div>
-          <h3>리뷰 상태</h3><div class="pills" id="review-filters"></div>
-          <select id="category-filter" aria-label="애셋 카테고리"></select>
-          <div class="actions"><button id="clear-filters">초기화</button><button id="select-filtered">결과 파일 모두 선택</button></div>
+          <h3 data-msg="file_type"></h3><div class="pills" id="kind-filters"></div>
+          <h3 data-msg="workflow_stage"></h3><div class="pills" id="stage-filters"></div>
+          <h3 data-msg="review_status"></h3><div class="pills" id="review-filters"></div>
+          <select id="category-filter" data-msg-aria-label="asset_category"></select>
+          <div class="actions"><button id="clear-filters" data-msg="reset"></button><button id="select-filtered" data-msg="select_all_matching_files"></button></div>
         </div>
       </div>
       <div class="chrome-spacer"></div>
-      <select id="catalog-sort" class="chrome-pill" aria-label="정렬">
-        <option value="mtime-desc">수정일 ↓</option><option value="mtime-asc">수정일 ↑</option>
-        <option value="name-asc">이름 ↑</option><option value="name-desc">이름 ↓</option>
-        <option value="size-desc">크기 ↓</option><option value="size-asc">크기 ↑</option><option value="status">리뷰 상태</option>
+      <select id="catalog-sort" class="chrome-pill" data-msg-aria-label="sort">
+        <option value="mtime-desc" data-msg="modified"></option><option value="mtime-asc" data-msg="modified_2"></option>
+        <option value="name-asc" data-msg="name"></option><option value="name-desc" data-msg="name_2"></option>
+        <option value="size-desc" data-msg="size"></option><option value="size-asc" data-msg="size_2"></option><option value="status" data-msg="review_status"></option>
       </select>
       <input type="file" id="inbox-files" multiple hidden>
     </div>
   </header>
   <div class="workspace" id="workspace">
-    <aside id="library-panel" class="library" aria-label="폴더와 모음">
-      <header class="rail-head"><span>폴더</span><div class="segmented" role="group" aria-label="빠른 보기"><button id="all-files" aria-pressed="false" title="모든 라이브러리 파일 보기">전체</button><button id="recent-files" aria-pressed="false" title="최근 수정한 파일 보기">최근 수정</button></div></header>
-      <nav id="categories" class="category-tree" aria-label="폴더 트리"></nav>
+    <aside id="library-panel" class="library" data-msg-aria-label="folders_and_collections">
+      <header class="rail-head"><span data-msg="folder"></span><div class="segmented" role="group" data-msg-aria-label="quick_views"><button id="all-files" aria-pressed="false" data-msg-title="show_all_library_files" data-msg="all"></button><button id="recent-files" aria-pressed="false" data-msg-title="show_recently_modified_files" data-msg="recently_modified"></button></div></header>
+      <nav id="categories" class="category-tree" data-msg-aria-label="folder_tree"></nav>
       <section class="rail-dock">
-        <details class="organization" open><summary>모음</summary>
-          <button id="collection-create" class="collection-create" disabled>＋ 새 모음</button><div id="collection-list" class="organization-list"></div>
-          <details class="collection-admin"><summary>모음 관리</summary>
-            <select id="collection-target" aria-label="모음 관리 대상"></select>
-            <div class="actions"><button id="collection-rename" disabled>이름 변경</button><button id="collection-delete" disabled>모음 삭제</button><button id="collection-add" disabled>선택 추가</button><button id="collection-remove" disabled>선택 제거</button></div>
+        <details class="organization" open><summary data-msg="collections"></summary>
+          <button id="collection-create" class="collection-create" disabled data-msg="new_collection"></button><div id="collection-list" class="organization-list"></div>
+          <details class="collection-admin"><summary data-msg="manage_collections"></summary>
+            <select id="collection-target" data-msg-aria-label="choose_a_collection_to_manage"></select>
+            <div class="actions"><button id="collection-rename" disabled data-msg="rename"></button><button id="collection-delete" disabled data-msg="delete_collection"></button><button id="collection-add" disabled data-msg="add_selected"></button><button id="collection-remove" disabled data-msg="remove_selected"></button></div>
           </details>
         </details>
-        <details><summary>즐겨찾기</summary><div id="favorites-list" class="organization-list"></div></details>
-        <details><summary>최근 항목</summary><div id="recent-list" class="organization-list"></div></details>
-        <details class="organization"><summary>저장 필터</summary><div id="filter-presets" class="organization-list"></div><button id="filter-save" disabled>현재 필터 저장</button></details>
+        <details><summary data-msg="favorites"></summary><div id="favorites-list" class="organization-list"></div></details>
+        <details><summary data-msg="recent_items"></summary><div id="recent-list" class="organization-list"></div></details>
+        <details class="organization"><summary data-msg="saved_filters"></summary><div id="filter-presets" class="organization-list"></div><button id="filter-save" disabled data-msg="save_current_filter"></button></details>
         <small id="organization-warning" role="status"></small>
       </section>
     </aside>
     <div class="panel-divider left-divider">
-      <div id="left-split" class="resizer" role="separator" aria-label="폴더 패널 너비" aria-controls="library-panel" aria-orientation="vertical" tabindex="0"></div>
-      <button id="left-tab" class="edge-tab side-tab" type="button" aria-controls="library-panel" aria-expanded="true"><span aria-hidden="true">←</span><span class="side-tab-label">폴더</span></button>
+      <div id="left-split" class="resizer" role="separator" data-msg-aria-label="folder_panel_width" aria-controls="library-panel" aria-orientation="vertical" tabindex="0"></div>
+      <button id="left-tab" class="edge-tab side-tab" type="button" aria-controls="library-panel" aria-expanded="true"><span aria-hidden="true">←</span><span class="side-tab-label" data-msg="folder"></span></button>
     </div>
     <main class="center" id="catalog">
-      <div id="stage-home" class="stage-home"><section id="stage-frame" class="stage-frame" aria-label="실시간 미리보기">
-        <div id="stage-viewport" class="stage-viewport"><div id="stage-surface" class="preview"><p class="preview-message">폴더나 파일을 선택하세요.</p></div><div id="stage-overlay" class="stage-overlay"></div></div>
+      <div id="stage-home" class="stage-home"><section id="stage-frame" class="stage-frame" data-msg-aria-label="live_preview">
+        <div id="stage-viewport" class="stage-viewport"><div id="stage-surface" class="preview"><p class="preview-message" data-msg="select_a_folder_or_file"></p></div><div id="stage-overlay" class="stage-overlay"></div></div>
         <div id="stage-tools" class="stage-tools"></div><p id="stage-warning" class="viewer-warning banner" role="status" hidden></p>
       </section></div>
       <div class="panel-divider center-divider">
-        <div id="stage-split" class="resizer horizontal" role="separator" aria-label="미리보기 높이" aria-controls="stage-home" aria-orientation="horizontal" tabindex="0"></div>
-        <div class="edge-tab middle-tab" role="group" aria-label="미리보기와 파일 목록 배치">
-          <button id="center-up" type="button" aria-controls="stage-home file-browser">↑ 파일 목록만</button>
-          <button id="center-down" type="button" aria-controls="stage-home file-browser">↓ 미리보기만</button>
+        <div id="stage-split" class="resizer horizontal" role="separator" data-msg-aria-label="preview_height" aria-controls="stage-home" aria-orientation="horizontal" tabindex="0"></div>
+        <div class="edge-tab middle-tab" role="group" data-msg-aria-label="preview_and_file_list_layout">
+          <button id="center-up" type="button" aria-controls="stage-home file-browser" data-msg="files_only"></button>
+          <button id="center-down" type="button" aria-controls="stage-home file-browser" data-msg="preview_only"></button>
         </div>
       </div>
-      <section id="file-browser" class="browser" aria-label="파일 브라우저">
+      <section id="file-browser" class="browser" data-msg-aria-label="file_browser">
         <header class="browser-bar">
-          <output id="file-count"></output><div class="nav-buttons" aria-label="폴더 이동"><button data-nav="back" title="뒤로" aria-label="뒤로">←</button><button data-nav="forward" title="앞으로" aria-label="앞으로">→</button><button data-nav="up" title="상위 폴더" aria-label="상위 폴더">↑</button></div>
-          <button id="folder-pill" class="crumb-pill" title="상위 폴더">전체</button><div class="chrome-spacer"></div>
-          <div id="card-sizes" class="card-sizes"><button id="size-down" aria-label="썸네일 작게">−</button><input id="card-size" type="range" min="76" max="176" step="4" value="104" aria-label="썸네일 크기"><output id="card-size-value" for="card-size">104px</output><button id="size-up" aria-label="썸네일 크게">＋</button></div>
-          <div class="segmented" id="view-modes" role="group" aria-label="파일 보기 방식"><button data-view="grid" aria-pressed="true">그리드</button><button data-view="list" aria-pressed="false">목록</button></div>
+          <output id="file-count"></output><div class="nav-buttons" data-msg-aria-label="folder_navigation"><button data-nav="back" data-msg-title="back" data-msg-aria-label="back">←</button><button data-nav="forward" data-msg-title="forward" data-msg-aria-label="forward">→</button><button data-nav="up" data-msg-title="parent_folder" data-msg-aria-label="parent_folder">↑</button></div>
+          <button id="folder-pill" class="crumb-pill" data-msg-title="parent_folder" data-msg="all"></button><div class="chrome-spacer"></div>
+          <div id="card-sizes" class="card-sizes"><input id="card-size" type="range" min="76" max="176" step="4" value="104" data-msg-aria-label="thumbnail_size"><output id="card-size-value" for="card-size">104px</output><div class="segmented joined-controls" role="group" data-msg-aria-label="adjust_thumbnail_size"><button id="size-down" data-msg-aria-label="smaller_thumbnails" data-msg-title="smaller_thumbnails">−</button><button id="size-up" data-msg-aria-label="larger_thumbnails" data-msg-title="larger_thumbnails">+</button></div></div>
+          <div class="segmented" id="view-modes" role="group" data-msg-aria-label="file_view_mode"><button data-view="grid" aria-pressed="true" data-msg="grid"></button><button data-view="list" aria-pressed="false" data-msg="list"></button></div>
         </header>
-        <div id="batch-bar" class="batch-bar" role="region" aria-label="일괄 작업" hidden>
-          <strong id="batch-count" aria-live="polite"></strong><button id="clear-selection" class="quiet">선택 해제</button>
-          <button id="batch-compare" hidden>비교</button>
-          <select id="batch-status" aria-label="일괄 리뷰 상태"><option value="" selected disabled>상태 변경</option><option value="approved">승인</option><option value="changes">수정 요청</option><option value="hold">보류</option><option value="unreviewed">미검토</option></select>
-          <input type="text" id="batch-tag" maxlength="32" aria-label="일괄 태그" placeholder="태그">
-          <button id="batch-add-tag">태그 추가</button><button id="batch-remove-tag">태그 삭제</button><button id="batch-star">별표 추가</button><button id="batch-unstar">별표 해제</button>
-          <button id="batch-copy">AI용 JSON 복사</button>
+        <div id="batch-bar" class="batch-bar" role="region" data-msg-aria-label="batch_actions" hidden>
+          <strong id="batch-count" aria-live="polite"></strong><button id="clear-selection" class="quiet" data-msg="clear_selection"></button>
+          <button id="batch-compare" hidden data-msg="compare"></button>
+          <select id="batch-status" data-msg-aria-label="batch_review_status"><option value="" selected disabled data-msg="change_status"></option><option value="approved" data-msg="approved"></option><option value="changes" data-msg="changes_requested_2"></option><option value="hold" data-msg="on_hold"></option><option value="unreviewed" data-msg="unreviewed"></option></select>
+          <input type="text" id="batch-tag" maxlength="32" data-msg-aria-label="batch_tags" data-msg-placeholder="tag">
+          <button id="batch-add-tag" data-msg="add_tag_2"></button><button id="batch-remove-tag" data-msg="remove_tag_2"></button><button id="batch-star" data-msg="add_to_favorites"></button><button id="batch-unstar" data-msg="remove_from_favorites"></button>
+          <button id="batch-copy" data-msg="copy_json_for_ai"></button>
         </div>
         <div class="catalog-banner banner" id="catalog-banner" hidden></div>
-        <div id="grid" class="file-grid" data-view="grid" aria-label="파일 및 폴더"><p class="empty">보관함을 읽고 있습니다…</p></div>
+        <div id="grid" class="file-grid" data-view="grid" data-msg-aria-label="files_and_folders"><p class="empty" data-msg="loading_library"></p></div>
       </section>
     </main>
     <div class="panel-divider right-divider">
-      <div id="resizer" class="resizer" role="separator" aria-label="상세 패널 너비" aria-controls="inspector" aria-orientation="vertical" tabindex="0"></div>
-      <button id="right-tab" class="edge-tab side-tab" type="button" aria-controls="inspector" aria-expanded="true"><span aria-hidden="true">→</span><span class="side-tab-label">상세</span></button>
+      <div id="resizer" class="resizer" role="separator" data-msg-aria-label="details_panel_width" aria-controls="inspector" aria-orientation="vertical" tabindex="0"></div>
+      <button id="right-tab" class="edge-tab side-tab" type="button" aria-controls="inspector" aria-expanded="true"><span aria-hidden="true">→</span><span class="side-tab-label" data-msg="details"></span></button>
     </div>
-    <aside id="inspector" class="inspector" aria-label="애셋 상세">
-      <div class="inspector-tabs" role="group" aria-label="정보와 리뷰"><button id="info-tab" aria-pressed="true">정보</button><button id="review-tab" aria-pressed="false">리뷰 <i id="review-dot" class="status-dot" hidden></i></button><button id="inspector-open-folder" hidden>폴더 열기</button></div>
+    <aside id="inspector" class="inspector" data-msg-aria-label="asset_details">
+      <div class="inspector-tabs" role="group" data-msg-aria-label="info_and_review"><button id="info-tab" aria-pressed="true" data-msg="info"></button><button id="review-tab" aria-pressed="false"><span data-msg="review"></span> <i id="review-dot" class="status-dot" hidden></i></button><button id="inspector-open-folder" hidden data-msg="open_folder_3"></button></div>
       <div id="inspector-info" class="inspector-pane"></div><div id="inspector-review" class="inspector-pane" hidden></div>
-      <footer id="inspector-footer" class="inspector-footer"><small id="sync-status" hidden></small></footer>
     </aside>
   </div>
-  <section id="audio-deck" class="audio-deck" aria-label="오디오 비교 데크" tabindex="0" hidden>
-    <div class="deck-title"><span class="eyebrow">오디오 비교</span><strong id="audio-name">선택한 클립 없음</strong></div>
-    <div id="deck-slots" class="deck-slots"><button id="play-a" title="데크 A 듣기 (A)">A <span>비어 있음</span></button><button id="play-b" title="데크 B 듣기 (B)">B <span>비어 있음</span></button></div>
-    <button id="audio-play" class="square primary" aria-label="재생 또는 일시 정지" title="재생 / 일시 정지 (Space)">▶</button>
-    <div class="wave-wrap"><canvas id="wave" width="512" height="44" aria-hidden="true" hidden></canvas><input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="재생 위치" disabled></div>
-    <span class="time" id="audio-time">0:00 / 0:00</span><label class="handoff"><input id="handoff" type="checkbox" checked> 위치 이어 듣기</label><button id="deck-hide" class="quiet square" aria-label="오디오 데크 숨기기">×</button>
+  <section id="audio-deck" class="audio-deck" data-msg-aria-label="audio_comparison_decks" tabindex="0" hidden>
+    <div class="deck-title"><span class="eyebrow" data-msg="audio_comparison"></span><strong id="audio-name" data-msg="no_clip_selected"></strong></div>
+    <div id="deck-slots" class="deck-slots"><button id="play-a" data-msg-title="listen_to_deck_a_a">A <span data-msg="empty"></span></button><button id="play-b" data-msg-title="listen_to_deck_b_b">B <span data-msg="empty"></span></button></div>
+    <button id="audio-play" class="square primary" data-msg-aria-label="play_or_pause" data-msg-title="play_pause_space">▶</button>
+    <div class="wave-wrap"><canvas id="wave" width="512" height="44" aria-hidden="true" hidden></canvas><input id="seek" type="range" min="0" max="1" step="0.001" value="0" data-msg-aria-label="playback_position" disabled></div>
+    <span class="time" id="audio-time">0:00 / 0:00</span><label class="handoff"><input id="handoff" type="checkbox" checked> <span data-msg="keep_playback_position"></span></label><button id="deck-hide" class="quiet square" data-msg-aria-label="hide_audio_decks">×</button>
     <div id="audio-controls" class="actions media-options"></div>
     <div class="audio-metadata"><small id="audio-info"></small> <small id="wave-note" role="status"></small></div>
     <audio id="audio" preload="metadata"></audio>
   </section>
   <dialog id="hub-update-notes" class="hub-update-dialog" aria-labelledby="hub-update-title">
-    <header class="compare-head"><h2 id="hub-update-title">업데이트</h2><button id="hub-update-close" class="quiet square" aria-label="변경 내용 닫기">×</button></header>
-    <p class="section-info">변경 내용</p>
+    <header class="compare-head"><h2 id="hub-update-title" data-msg="update_2"></h2><button id="hub-update-close" class="quiet square" data-msg-aria-label="close_change_notes">×</button></header>
+    <p class="section-info" data-msg="whats_changed"></p>
     <pre id="hub-update-changes"></pre>
     <p id="hub-update-feedback" class="section-info" role="status"></p>
-    <div class="actions"><button type="button" id="hub-update-install" class="primary">지금 업데이트</button></div>
+    <div class="actions"><button type="button" id="hub-update-install" class="primary" data-msg="update_now"></button></div>
   </dialog>
   <dialog id="hub-update-progress" class="hub-update-dialog" aria-labelledby="hub-update-progress-title">
-    <h2 id="hub-update-progress-title">업데이트 중</h2>
-    <p role="status">허브가 다시 열리면 이 탭도 새로고침합니다.</p>
+    <h2 id="hub-update-progress-title" data-msg="updating"></h2>
+    <p role="status" data-msg="this_tab_will_reload_when_the_hub"></p>
   </dialog>
   <dialog id="image-studio" class="studio" aria-labelledby="studio-title">
     <header class="compare-head studio-head">
-      <div class="studio-identity"><span class="eyebrow">이미지 스튜디오</span><h2 id="studio-title"></h2><small id="studio-resolution"></small></div>
-      <div class="actions studio-nav"><button id="studio-prev" class="square" title="이전 이미지 (←)" aria-label="이전 이미지">‹</button><span id="studio-count" class="counter"></span><button id="studio-next" class="square" title="다음 이미지 (→)" aria-label="다음 이미지">›</button></div>
+      <div class="studio-identity"><span class="eyebrow" data-msg="image_studio"></span><h2 id="studio-title"></h2><small id="studio-resolution"></small></div>
+      <div class="actions studio-nav"><span id="studio-count" class="counter"></span><div class="segmented joined-controls" role="group" data-msg-aria-label="image_navigation"><button id="studio-prev" data-msg-title="previous_image" data-msg-aria-label="previous_image_2">‹</button><button id="studio-next" data-msg-title="next_image" data-msg-aria-label="next_image_2">›</button></div></div>
       <div class="actions studio-view-tools">
-        <button id="studio-fit" class="studio-icon-btn" title="화면에 맞춤 (0)" aria-label="화면에 맞춤"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg></button>
-        <button id="studio-actual" title="실제 픽셀 크기 (1)" aria-label="실제 픽셀 크기">1:1</button>
+        <button id="studio-fit" class="studio-icon-btn" data-msg-title="fit_to_view_0" data-msg-aria-label="fit_to_view_2"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg></button>
+        <button id="studio-actual" data-msg-title="actual_pixel_size_1" data-msg-aria-label="actual_pixel_size">1:1</button>
         <span id="studio-zoom" class="counter"></span>
-        <button id="studio-crop" class="studio-icon-btn" title="영역 따기" aria-label="영역 따기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2"/></svg></button>
+        <button id="studio-crop" class="studio-icon-btn" data-msg-title="select_area" data-msg-aria-label="select_area"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2"/></svg></button>
       </div>
-      <div class="actions"><button id="studio-draw" class="primary" aria-pressed="false">그리기 / 수정</button><button id="studio-close" class="quiet square" aria-label="이미지 닫기" autofocus>×</button></div>
+      <div class="actions"><button id="studio-draw" class="primary" aria-pressed="false" data-msg="draw_edit"></button><button id="studio-close" class="quiet square" data-msg-aria-label="close_image" autofocus>×</button></div>
     </header>
     <div class="actions image-options" id="studio-inspect"></div>
     <div class="studio-tools" id="studio-tools" hidden>
       <div class="actions studio-settings">
-        <div class="actions studio-icon-group" id="studio-pens" aria-label="그리기 도구">
-          <button data-tool="v" class="studio-icon-btn" title="보기 / 이동 (V)" aria-label="보기 / 이동"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg></button>
-          <button data-tool="b" class="studio-icon-btn" title="브러시 (B)" aria-label="브러시"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L11 16l-4 1 1-4Z"/><path d="M7 17c-1.5 0-3 1.2-3 3 1.8 0 3.5-.8 4-2"/></svg></button>
-          <button data-tool="a" class="studio-icon-btn" title="화살표 (A) · Shift 직선" aria-label="화살표"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5M11 5h8v8"/></svg></button>
-          <button data-tool="r" class="studio-icon-btn" title="사각형 (R)" aria-label="사각형"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
-          <button data-tool="o" class="studio-icon-btn" title="원 / 타원 (O)" aria-label="원 / 타원"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg></button>
-          <button data-tool="t" class="studio-icon-btn" title="텍스트 메모 (T)" aria-label="텍스트 메모"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
-          <button data-tool="i" class="studio-icon-btn" title="스포이드 (I)" aria-label="스포이드"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5a2.1 2.1 0 0 0-3 0l-2 2-1.5-1.5-1.5 1.5 1.5 1.5-7 7V19h3.5l7-7 1.5 1.5 1.5-1.5L17 10.5l2-2a2.1 2.1 0 0 0 0-3Z"/></svg></button>
-          <button data-tool="e" class="studio-icon-btn" title="지우개 (E)" aria-label="지우개"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20H9l-6-6a2 2 0 0 1 0-2.8l8.5-8.5a2 2 0 0 1 2.8 0l7 7a2 2 0 0 1 0 2.8L13.8 20M8.5 8.5l7 7"/></svg></button>
+        <div class="actions studio-icon-group" id="studio-pens" data-msg-aria-label="drawing_tools">
+          <button data-tool="v" class="studio-icon-btn" data-msg-title="view_pan_v" data-msg-aria-label="view_pan"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg></button>
+          <button data-tool="b" class="studio-icon-btn" data-msg-title="brush_b" data-msg-aria-label="brush"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L11 16l-4 1 1-4Z"/><path d="M7 17c-1.5 0-3 1.2-3 3 1.8 0 3.5-.8 4-2"/></svg></button>
+          <button data-tool="a" class="studio-icon-btn" data-msg-title="arrow_a_shift_for_straight_line" data-msg-aria-label="arrow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5M11 5h8v8"/></svg></button>
+          <button data-tool="r" class="studio-icon-btn" data-msg-title="rectangle_r" data-msg-aria-label="rectangle"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
+          <button data-tool="o" class="studio-icon-btn" data-msg-title="circle_ellipse_o" data-msg-aria-label="circle_ellipse"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg></button>
+          <button data-tool="t" class="studio-icon-btn" data-msg-title="text_note_t" data-msg-aria-label="text_note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
+          <button data-tool="i" class="studio-icon-btn" data-msg-title="eyedropper_i" data-msg-aria-label="eyedropper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5a2.1 2.1 0 0 0-3 0l-2 2-1.5-1.5-1.5 1.5 1.5 1.5-7 7V19h3.5l7-7 1.5 1.5 1.5-1.5L17 10.5l2-2a2.1 2.1 0 0 0 0-3Z"/></svg></button>
+          <button data-tool="e" class="studio-icon-btn" data-msg-title="eraser_e" data-msg-aria-label="eraser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20H9l-6-6a2 2 0 0 1 0-2.8l8.5-8.5a2 2 0 0 1 2.8 0l7 7a2 2 0 0 1 0 2.8L13.8 20M8.5 8.5l7 7"/></svg></button>
         </div>
         <span class="studio-sep" aria-hidden="true"></span>
-        <div id="studio-swatches" class="actions" aria-label="빠른 색상">
-          <button data-color="#ff4757" style="--swatch:#ff4757" aria-label="빨강" title="빨강"></button><button data-color="#ffd43b" style="--swatch:#ffd43b" aria-label="노랑" title="노랑"></button><button data-color="#2ed573" style="--swatch:#2ed573" aria-label="초록" title="초록"></button><button data-color="#1e90ff" style="--swatch:#1e90ff" aria-label="파랑" title="파랑"></button><button data-color="#ffffff" style="--swatch:#ffffff" aria-label="흰색" title="흰색"></button><button data-color="#111318" style="--swatch:#111318" aria-label="검정" title="검정"></button>
+        <div id="studio-swatches" class="actions" data-msg-aria-label="quick_colors">
+          <button data-color="#ff4757" style="--swatch:#ff4757" data-msg-aria-label="red" data-msg-title="red"></button><button data-color="#ffd43b" style="--swatch:#ffd43b" data-msg-aria-label="yellow" data-msg-title="yellow"></button><button data-color="#2ed573" style="--swatch:#2ed573" data-msg-aria-label="green" data-msg-title="green"></button><button data-color="#1e90ff" style="--swatch:#1e90ff" data-msg-aria-label="blue" data-msg-title="blue"></button><button data-color="#ffffff" style="--swatch:#ffffff" data-msg-aria-label="white" data-msg-title="white"></button><button data-color="#111318" style="--swatch:#111318" data-msg-aria-label="black" data-msg-title="black"></button>
         </div>
-        <input id="studio-color" type="color" value="#ff4757" title="사용자 색상" aria-label="사용자 색상">
-        <label>굵기 <input id="studio-size" type="range" min="2" max="64" value="8"><output id="studio-size-value" for="studio-size">8 px</output></label>
-        <label>불투명도 <input id="studio-opacity" type="range" min="10" max="100" value="100"><output id="studio-opacity-value" for="studio-opacity">100%</output></label>
+        <input id="studio-color" type="color" value="#ff4757" data-msg-title="custom_color" data-msg-aria-label="custom_color">
+        <label><span data-msg="thickness"></span> <input id="studio-size" type="range" min="2" max="64" value="8"><output id="studio-size-value" for="studio-size">8 px</output></label>
+        <label><span data-msg="opacity"></span> <input id="studio-opacity" type="range" min="10" max="100" value="100"><output id="studio-opacity-value" for="studio-opacity">100%</output></label>
         <div class="actions studio-history">
-          <button id="studio-undo" class="studio-icon-btn" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
-          <button id="studio-redo" class="studio-icon-btn" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg></button>
-          <button id="studio-clear" class="studio-icon-btn" title="모두 지우기" aria-label="모두 지우기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
+          <button id="studio-undo" class="studio-icon-btn" data-msg-title="undo_ctrl_z" data-msg-aria-label="undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+          <button id="studio-redo" class="studio-icon-btn" data-msg-title="redo_ctrl_y" data-msg-aria-label="redo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg></button>
+          <button id="studio-clear" class="studio-icon-btn" data-msg-title="clear_all" data-msg-aria-label="clear_all"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
         </div>
       </div>
-      <label id="studio-note-field" class="studio-note" hidden>텍스트 메모 <input id="studio-note" maxlength="100" placeholder="메모를 입력한 뒤 이미지 위를 누르세요"></label>
+      <label id="studio-note-field" class="studio-note" hidden><span data-msg="text_note"></span> <input id="studio-note" maxlength="100" data-msg-placeholder="enter_a_note_then_click_the_image"></label>
     </div>
     <div class="studio-viewport" id="studio-viewport" data-pointer="pan" tabindex="-1">
-      <div class="studio-sheet" id="studio-sheet" hidden><img id="studio-base" alt="" draggable="false"><canvas id="studio-paint" aria-label="원본 픽셀 크기의 마크업 레이어"></canvas></div>
+      <div class="studio-sheet" id="studio-sheet" hidden><img id="studio-base" alt="" draggable="false"><canvas id="studio-paint" data-msg-aria-label="markup_layer_at_original_pixel_size"></canvas></div>
       <p id="studio-message" class="studio-message" role="status"></p><span id="studio-cursor" class="studio-cursor" hidden></span>
     </div>
     <footer class="studio-foot">
-      <div class="studio-feedback"><span id="studio-guide">휠로 확대 · 드래그로 이동 · Esc 닫기</span><span id="studio-pixel"></span><span id="studio-inspection-feedback"></span><span id="studio-status" role="status"></span></div>
+      <div class="studio-feedback"><span id="studio-guide" data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="studio-pixel"></span><span id="studio-inspection-feedback"></span><span id="studio-status" role="status"></span></div>
       <div class="actions" id="studio-compare"></div>
-      <div class="actions" id="studio-save" hidden><button id="studio-markup" class="primary" title="원본을 보존하고 리뷰에 첨부">리뷰에 첨부 저장</button><button id="studio-version" title="같은 폴더에 PNG 사본 저장">새 버전으로 저장</button><button id="studio-overwrite" class="studio-danger">원본 덮어쓰기</button></div>
+      <div class="actions" id="studio-save" hidden><button id="studio-markup" class="primary" data-msg-title="keep_original_and_attach_to_review" data-msg="save_as_review_attachment"></button><button id="studio-version" data-msg-title="save_png_copy_in_the_same_folder" data-msg="save_as_new_version"></button><button id="studio-overwrite" class="studio-danger" data-msg="overwrite_original"></button></div>
     </footer>
   </dialog>
   <dialog id="model-dialog" class="model-dialog" aria-labelledby="model-title">
-    <header class="compare-head"><div class="studio-identity"><span class="eyebrow">3D 스튜디오</span><h2 id="model-title"></h2></div><button id="model-close" class="quiet square" aria-label="큰 3D 미리보기 닫기" autofocus>×</button></header>
+    <header class="compare-head"><div class="studio-identity"><span class="eyebrow" data-msg="3d_studio"></span><h2 id="model-title"></h2></div><button id="model-close" class="quiet square" data-msg-aria-label="close_enlarged_3d_preview" autofocus>×</button></header>
     <div id="model-stage" class="model-stage"></div>
   </dialog>
   <dialog id="compare" class="compare" aria-labelledby="compare-title">
-    <div class="compare-head"><div><span class="eyebrow">이미지 리뷰</span><h2 id="compare-title">이미지 비교</h2></div><div class="segmented" id="compare-mode"><button data-mode="side" aria-pressed="true">나란히</button><button data-mode="overlay" aria-pressed="false">슬라이더</button></div><div class="compare-zoom"><button id="zoom-out" class="square" aria-label="축소">−</button><button id="zoom-reset" aria-label="화면에 맞춤">Fit</button><button id="zoom-actual">100%</button><button id="zoom-in" class="square" aria-label="확대">+</button><span id="compare-scale"></span></div><button id="compare-close" class="quiet square" aria-label="비교 닫기">×</button></div>
-    <div class="compare-choices"><label><b>A</b><select id="image-a" aria-label="이미지 A"></select></label><button id="compare-swap" class="square" aria-label="A/B 바꾸기" title="A/B 바꾸기">⇄</button><label><b>B</b><select id="image-b" aria-label="이미지 B"></select></label></div>
+    <div class="compare-head"><div><span class="eyebrow" data-msg="image_review"></span><h2 id="compare-title" data-msg="compare_images"></h2></div><div class="segmented" id="compare-mode"><button data-mode="side" aria-pressed="true" data-msg="side_by_side"></button><button data-mode="overlay" aria-pressed="false" data-msg="slider"></button></div><div class="compare-zoom"><button id="zoom-reset" data-msg-aria-label="fit_to_view_2">Fit</button><button id="zoom-actual">100%</button><span id="compare-scale"></span><div class="segmented joined-controls" role="group" data-msg-aria-label="adjust_comparison_zoom"><button id="zoom-out" data-msg-aria-label="zoom_out">−</button><button id="zoom-in" data-msg-aria-label="zoom_in">+</button></div></div><button id="compare-close" class="quiet square" data-msg-aria-label="close_comparison">×</button></div>
+    <div class="compare-choices"><label><b>A</b><select id="image-a" data-msg-aria-label="image_a"></select></label><button id="compare-swap" class="square" data-msg-aria-label="swap_a_and_b" data-msg-title="swap_a_and_b">⇄</button><label><b>B</b><select id="image-b" data-msg-aria-label="image_b"></select></label></div>
     <div class="actions image-options" id="compare-inspect"><small>A · <span id="compare-info-0"></span></small><small>B · <span id="compare-info-1"></span></small></div>
-    <div class="compare-view" id="compare-view" data-mode="side" tabindex="0"><div class="compare-pane" id="pane-a"><img alt="비교 이미지 A" draggable="false"><span class="pane-label">A · 기준</span></div><div class="compare-pane" id="pane-b"><img alt="비교 이미지 B" draggable="false"><span class="pane-label">B · 비교</span></div><span class="compare-line" aria-hidden="true"></span></div>
-    <footer class="compare-foot"><span>휠로 확대 · 드래그로 이동 · Esc 닫기</span><span id="compare-pixel"></span><label id="overlay-control" hidden>분할 위치 <input id="overlay-range" type="range" min="0" max="100" value="50" aria-label="A/B 분할 위치"></label></footer>
+    <div class="compare-view" id="compare-view" data-mode="side" tabindex="0"><div class="compare-pane" id="pane-a"><img data-msg-alt="comparison_image_a" draggable="false"><span class="pane-label" data-msg="a_reference"></span></div><div class="compare-pane" id="pane-b"><img data-msg-alt="comparison_image_b" draggable="false"><span class="pane-label" data-msg="b_compare"></span></div><span class="compare-line" aria-hidden="true"></span></div>
+    <footer class="compare-foot"><span data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="compare-pixel"></span><label id="overlay-control" hidden><span data-msg="split_position"></span> <input id="overlay-range" type="range" min="0" max="100" value="50" data-msg-aria-label="a_b_split_position"></label></footer>
   </dialog>
   <input type="file" id="review-image-picker" accept="image/png,image/jpeg,image/webp" multiple hidden>
   <dialog id="reference-dialog" class="reference-dialog" aria-labelledby="reference-title">
-    <header class="compare-head"><h2 id="reference-title">사진 · 레퍼런스 첨부</h2><button id="reference-close" class="quiet square" aria-label="첨부 창 닫기">×</button></header>
+    <header class="compare-head"><h2 id="reference-title" data-msg="attach_photos_or_references"></h2><button id="reference-close" class="quiet square" data-msg-aria-label="close_attachments">×</button></header>
     <div class="reference-body">
       <ul id="reference-files"></ul>
-      <label>첨부 종류 <select id="reference-kind"><option value="reference">레퍼런스</option><option value="photo">사진</option></select></label>
+      <label><span data-msg="attachment_type"></span> <select id="reference-kind"><option value="reference" data-msg="reference"></option><option value="photo" data-msg="photo"></option></select></label>
       <p id="reference-status" role="status"></p>
-      <div class="actions"><button id="reference-attach" class="primary">리뷰에 바로 첨부</button><button id="reference-sketch">스케치 후 첨부</button></div>
+      <div class="actions"><button id="reference-attach" class="primary" data-msg="attach_to_review_now"></button><button id="reference-sketch" data-msg="sketch_before_attaching"></button></div>
     </div>
   </dialog>
   <dialog id="pending-dialog" class="pending-dialog" aria-labelledby="pending-title">
-    <header class="compare-head"><h2 id="pending-title">AI 검토 · 전달</h2><button id="pending-close" class="quiet square" aria-label="전달함 닫기" autofocus>×</button></header>
+    <header class="compare-head"><h2 id="pending-title" data-msg="ai_review_and_delivery"></h2><button id="pending-close" class="quiet" autofocus></button></header>
     <div class="handoff-body">
       <div id="pending-queue" class="handoff-queue">
         <div class="ai-connection">
-          <i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i>
-          <select id="ai-target" aria-label="전달할 AI 대상" hidden></select>
-          <p id="ai-connection-message" role="status"></p>
-          <button id="ai-refresh" class="quiet square" title="AI 연결 새로고침" aria-label="AI 연결 새로고침">↻</button>
+          <label for="ai-target"><i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i> <span data-msg="ai_connections"></span></label>
+          <select id="ai-target" data-msg-aria-label="ai_delivery_target" disabled></select>
+          <button id="ai-refresh" class="quiet"></button>
+          <p id="ai-connection-message" role="status" hidden></p>
         </div>
-        <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" aria-label="AI 작업 보기">
-          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="false" tabindex="-1">검토 대기 <span id="ai-tab-inbox-count" class="tab-badge" hidden></span></button>
-          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="true">전달함 <span id="ai-tab-delivery-count" class="tab-badge" hidden></span></button>
+        <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" data-msg-aria-label="ai_task_views">
+          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="true" data-msg="review_queue"></button>
+          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="false" tabindex="-1" data-msg="delivery_box"></button>
         </div>
-        <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox" hidden>
-          <div class="handoff-bar">
-            <div id="inbox-filters" class="segmented" role="group" aria-label="검토 상태 필터">
-              <button data-scope="all" aria-pressed="true">전체</button>
-              <button data-scope="waiting" aria-pressed="false">미확인</button>
-              <button data-scope="reviewed" aria-pressed="false">검토 완료</button>
-            </div>
-            <span id="inbox-count" role="status"></span>
+        <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
+          <div class="ai-list-status">
+            <p id="inbox-count" role="status"></p>
+            <button type="button" id="inbox-retry" class="quiet" hidden data-msg="try_again"></button>
           </div>
-          <p id="inbox-empty" class="muted" hidden>AI가 검토 요청한 애셋이 아직 없어요.</p>
           <div id="inbox-cards" class="handoff-cards inbox-cards"></div>
           <div class="actions ai-deliver-actions">
-            <button id="inbox-send" class="primary">검토한 항목 AI 전달</button>
-            <button id="inbox-copy-prompt">검토 결과 복사</button>
-            <button id="inbox-mark-sent" class="quiet" hidden>복사한 결과 전달 완료</button>
+            <button id="inbox-send" class="primary icon-label" disabled data-msg="send_to_ai"></button>
+            <button id="inbox-copy-prompt" class="icon-label" disabled data-msg="copy_results"></button>
+            <button id="inbox-mark-sent" class="quiet icon-label" hidden data-msg="mark_as_delivered_2"></button>
           </div>
         </section>
-        <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery">
-          <div class="handoff-bar">
-            <div id="pending-filters" class="segmented" role="group" aria-label="리뷰 상태 필터">
-              <button data-status="pending" aria-pressed="true">전달함</button><button data-status="changes" aria-pressed="false">수정요청</button>
-              <button data-status="hold" aria-pressed="false">보류</button><button data-status="all" aria-pressed="false">전체 리뷰</button>
-            </div>
-            <span id="pending-count" role="status"></span>
+        <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery" hidden>
+          <div class="ai-list-status">
+            <p id="pending-count" role="status"></p>
+            <button type="button" id="delivery-retry" class="quiet" hidden data-msg="try_again"></button>
           </div>
-          <p id="pending-empty" class="muted" hidden>이 보기에 저장된 리뷰가 없어요.</p>
           <div id="pending-cards" class="handoff-cards"></div>
-          <div class="actions ai-deliver-actions">
-            <button id="pending-send" class="primary">지금 바로 AI에 전달</button>
-            <button id="pending-markdown-copy">프롬프트 복사</button>
-            <button id="pending-mark-sent" class="quiet" hidden>복사한 리뷰 전달 완료</button>
-          </div>
         </section>
         <p id="pending-feedback" class="section-info" role="status"></p>
       </div>
-      <textarea id="pending-preview" rows="6" readonly aria-label="직접 복사할 채팅용 수정 지시" hidden></textarea>
+      <textarea id="pending-preview" rows="6" readonly data-msg-aria-label="revision_instructions_to_copy_into_chat" hidden></textarea>
     </div>
   </dialog>
-  <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title">단축키</h2><button class="quiet square" aria-label="단축키 닫기">×</button></header><dl></dl></dialog>
+  <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title" data-msg="shortcuts_2"></h2><button class="quiet square" data-msg-aria-label="close_shortcuts">×</button></header><dl></dl></dialog>
   <dialog id="quick-palette" class="batch-tools-dialog" aria-labelledby="quick-title">
-    <header class="compare-head"><h2 id="quick-title">동작 찾기</h2><button data-close class="quiet square" aria-label="동작 찾기 닫기">×</button></header>
+    <header class="compare-head"><h2 id="quick-title" data-msg="find_actions"></h2><button data-close class="quiet square" data-msg-aria-label="close_action_search">×</button></header>
     <div class="batch-dialog-body">
-      <input id="quick-search" type="search" placeholder="동작, 애셋, 모음, 저장 필터 검색" aria-label="동작 검색" autocomplete="off">
+      <input id="quick-search" type="search" data-msg-placeholder="search_actions_assets_collections_saved_filters" data-msg-aria-label="search_actions" autocomplete="off">
       <p id="quick-count" role="status"></p><div id="quick-results"></div>
     </div>
   </dialog>
   <dialog id="batch-tools-dialog" class="batch-tools-dialog" aria-labelledby="batch-tools-title">
-    <header class="compare-head"><h2 id="batch-tools-title"></h2><button data-close class="quiet square" aria-label="닫기">×</button></header>
+    <header class="compare-head"><h2 id="batch-tools-title"></h2><button data-close class="quiet square" data-msg-aria-label="close">×</button></header>
     <div class="batch-dialog-body"><p id="batch-tools-scope"></p><div id="batch-tools-content"></div></div>
+  </dialog>
+  <dialog id="build-notice" class="batch-tools-dialog" aria-labelledby="build-notice-title" aria-describedby="build-notice-message">
+    <header class="compare-head"><h2 id="build-notice-title"></h2></header>
+    <div class="batch-dialog-body">
+      <p id="build-notice-message"></p>
+      <div class="actions"><button id="build-reload" class="primary" autofocus data-msg="refresh"></button></div>
+    </div>
   </dialog>
   <div id="toast" class="toast" aria-hidden="true" hidden></div>
   <div id="announcement" class="screen-reader" role="status" aria-live="polite" aria-atomic="true"></div>

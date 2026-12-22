@@ -8,12 +8,13 @@ import re
 import sys
 
 from ai_bridge import BLOCK_ID
-from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, catalog_signature, read_json, relative_parts
+from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, read_json, relative_parts
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
+from hub_i18n import korean
 from hub_update import version
 from review_rounds import public_review
 from server import (Hub, MAX_CAPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
-                    STATUSES, choice_for, review_counts, review_fields)
+                    STATUSES, TASTE_LOG, choice_for, review_counts, review_fields, taste_folder)
 
 VERSIONS = ('2025-03-26', '2024-11-05')
 REVIEW_STATUSES = list(STATUSES)
@@ -61,7 +62,7 @@ TOOLS = [
         'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; inbox/inbox_reviewed inspect AI review requests; all includes every saved status.'),
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
-    tool('get_asset_review', 'Read asset metadata, current review round and delivery state, sent copy, history, and local attachments.',
+    tool('get_asset_review', 'Read asset metadata, linked game engine paths, current review round and delivery state, sent copy, history, and local attachments.',
          {'asset_id_or_path': ASSET_REF}, ('asset_id_or_path',)),
     tool('update_review_status', 'Set a review status and optionally replace or append its note.', {
         'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
@@ -124,10 +125,7 @@ class Tools:
         self.hub = hub
 
     def catalog(self):
-        hub = self.hub
-        if hub.snapshot is not None and hub.snapshot.signature == catalog_signature(hub.paths)['signature']:
-            return hub.snapshot
-        return hub.catalog(refresh=True)
+        return self.hub.catalog(fresh=True)
 
     def relative_ref(self, ref):
         path = Path(ref)
@@ -167,8 +165,11 @@ class Tools:
 
     def update_review_status(self, asset_id_or_path, status, note=None, append_note=False):
         asset_id = self.asset_id(self.catalog(), asset_id_or_path)
-        record = self.hub.update_review_status(asset_id, status, note, append_note)
-        return dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
+        record, warning = self.hub.update_review_status(asset_id, status, note, append_note)
+        result = dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
+        if warning:
+            result['warning'] = korean(warning)
+        return result
 
     def acknowledge_review(self, asset_id_or_path, round, answer_version, state, note):
         asset_id = self.asset_id(self.catalog(), asset_id_or_path)
@@ -250,11 +251,13 @@ class Tools:
     def get_hub_status(self):
         hub = self.hub
         paths, catalog = hub.paths, self.catalog()
+        taste = hub.taste_settings()
         return dict(root=str(paths.repo), roots={name: str(root) for name, root in paths.libraries.values()},
                     asset_count=len(catalog.assets), counts=catalog.counts(), **review_counts(hub.reviews()),
                     config={**hub.config(), 'config_path': str(hub.config_path) if hub.config_path else None,
                             'state_dir': str(paths.state_dir), 'review_store': str(hub.review_path(read=True)),
-                            'taste_log': str(hub.taste_log_path()),
+                            'taste_log': str(taste_folder(taste['folder'], paths.state_dir) / TASTE_LOG),
+                            'taste_enabled': taste['enabled'],
                             'custom_dispatch': bool(paths.ai_dispatch)})
 
 

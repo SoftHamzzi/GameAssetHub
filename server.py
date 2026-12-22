@@ -2,8 +2,10 @@
 
 import argparse
 import codecs
-from contextlib import contextmanager
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from hashlib import blake2b
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -25,23 +27,29 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
 from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt, choice_lines
-from batch_tools import FileTools, Organization, checked_location, checked_path, open_record
-from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, INGEST, MODELS, VIDEO_TYPES,
-                     LEGACY_LIBRARIES, Catalog, FolderBrowser, HubError, Paths, catalog_signature, directory_tree, is_text, read_json,
+from batch_tools import FileTools, Organization, checked_location, checked_path, open_record, version as file_version
+from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
+                     LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
                      relative_parts, visible_ref)
 from hub_config import cli_overrides, mcp_snippets
-from hub_update import UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, supervise, version, write_object
+from hub_i18n import LOCALES, msg
+from hub_update import CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, supervise, update_issue, version, write_object
 from image_headers import PNG_COLORS, image_header
-from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, answer_time, answered_after_request, attachment_snapshots,
+from index_cache import IndexCache, MISS
+from language_packs import LanguagePacks
+from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, answer_time, answered_after_request, attachment_snapshots,
                            last_sent, public_review, public_sent, request_files, request_focus, round_state, sent_snapshot)
-from thumbnails import (MAX_THUMB, ThumbnailCache, ThumbnailLocationError, extract_blend_preview,
-                        glb_key, thumb_key)
+from thumbnails import (BLEND_THUMB_RENDERER, MAX_THUMB, ThumbnailCache, ThumbnailLocationError,
+                        extract_blend_preview, glb_key, thumb_key)
 
 HOME = Path(__file__).resolve().parent
 STATUSES = STATUS_LABELS.keys()
 PENDING_STATUSES = frozenset(('changes', 'hold'))
 REVIEW_FILE = '.asset_hub_reviews.json'
+SETTINGS_FILE = 'settings.json'
 TASTE_LOG = 'taste_log.jsonl'
+TASTE_WRITE_WARNING = msg('the_review_was_saved_but_the_preference')
+TASTE_PICTURE_REF = re.compile(r'\[\[image:([^\]\r\n]+)\]\]')
 CHOICE_FIELDS = ('picked', 'other', 'reason', 'option_notes', 'other_checked', 'used_precheck')
 IMAGE_REF = re.compile(r'(?<![\w#])#([0-9]+)\b')
 REQUEST_CHOICE_FIELDS = ('question', 'options', 'recommended')
@@ -52,6 +60,7 @@ OPTION_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
 STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
+          '/i18n.js': 'i18n.js',
           '/viewer.js': 'viewer.js', '/viewer-controls.js': 'viewer-controls.js', '/model-assets.js': 'model-assets.js',
           '/fbx-animation.js': 'fbx-animation.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
@@ -61,11 +70,14 @@ STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
           '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
-          '/review-inbox.js': 'review-inbox.js', '/updates.js': 'updates.js'}
+          '/review-inbox.js': 'review-inbox.js', '/updates.js': 'updates.js',
+          '/daylight-interior.hdr': 'daylight-interior.hdr',
+          **{f'/locales/{lang}.json': f'locales/{lang}.json' for lang in LOCALES}}
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg',
          '.flac': 'audio/flac', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
          '.obj': 'text/plain', '.mtl': 'text/plain', '.fbx': 'application/octet-stream', '.tga': 'image/x-tga',
-         '.hdr': 'application/octet-stream', **VIDEO_TYPES, **OVERWRITE_TYPES}
+         '.hdr': 'application/octet-stream', '.json': 'application/json; charset=utf-8',
+         **VIDEO_TYPES, **OVERWRITE_TYPES}
 CSP = ("default-src 'self'; script-src 'self' https://esm.sh; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://esm.sh data: blob:; "
        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -73,10 +85,30 @@ CHUNK = 256 * 1024
 MAX_UPLOAD = 2 * 1024**3
 MAX_IMAGE = 40 * 1024**2
 MAX_TEXT = 256 * 1024
+BLEND_PREVIEW_TIMEOUT = 30
 RESERVED = re.compile(r'(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])')
 TARGETS = {'root': '', 'concept': 'Concept', 'work': 'Work', 'render': 'Renders', 'export': 'Export', 'audio': 'Import'}
 TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')
 LOCAL_HOSTNAMES = frozenset(filter(None, ('127.0.0.1', 'localhost', socket.gethostname().lower())))
+
+
+def build_token():
+    # Source checkouts can change without a VERSION bump. Exclude docs and project data.
+    names = {name for name in CORE if name.endswith('.py') or name == 'VERSION'}
+    names.update(file.relative_to(HOME).as_posix() for file in (HOME / 'static').rglob('*')
+                 if file.is_file() and program_file(file.relative_to(HOME).as_posix()))
+    digest = blake2b(digest_size=16)
+    for name in sorted(names):
+        try:
+            content = (HOME / name).read_bytes()
+        except FileNotFoundError:
+            continue
+        digest.update(f'{name}\0{len(content)}\0'.encode())
+        digest.update(content)
+    return digest.hexdigest()
+
+
+STARTED_BUILD = build_token()
 
 
 def _allowed_host(host_header, port):
@@ -106,12 +138,12 @@ def _allowed_host(host_header, port):
 def safe_name(name):
     if (not isinstance(name, str) or not name or '/' in name or '\\' in name or ':' in name or
             name in ('.', '..') or any(ord(c) < 32 for c in name)):
-        raise HubError(403, '업로드 이름에 경로를 넣을 수 없습니다.')
+        raise HubError(403, msg('an_upload_name_cannot_include_a_path'))
     name = re.sub(r'[^\w .()\[\]-]', '_', name).strip(' .')
     stem, ext = os.path.splitext(name)
     stem = stem[:100].rstrip(' .')
     if not stem or len(ext) > 12:
-        raise HubError(400, '파일 이름을 확인하세요.')
+        raise HubError(400, msg('check_the_file_name'))
     if RESERVED.fullmatch(stem.split('.', 1)[0]):
         stem = '_' + stem
     return stem + ext
@@ -125,7 +157,7 @@ def blender_executable():
     if os.name != 'nt':
         if file := shutil.which('blender'):
             return Path(file)
-        raise HubError(404, 'Blender를 찾을 수 없습니다. BLENDER_EXE 또는 PATH를 확인하세요.')
+        raise HubError(404, msg('blender_was_not_found_check_blender_exe'))
     base = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Blender Foundation'
     candidates = []
     for folder in base.glob('Blender *'):
@@ -150,7 +182,7 @@ def blender_executable():
                     return lib_exe
     if file := shutil.which('blender.exe'):
         return Path(file)
-    raise HubError(404, 'Blender를 찾을 수 없습니다. 공식/Steam 설치 폴더, BLENDER_EXE 또는 PATH를 확인하세요.')
+    raise HubError(404, msg('blender_was_not_found_check_the_official'))
 
 
 def valid_png(data):
@@ -249,7 +281,7 @@ IMAGE_VALIDATORS = {'image/png': valid_png, 'image/jpeg': valid_jpeg, 'image/web
 def image_upload(body, length, content_type):
     data = body.read(length)
     if len(data) != length or not IMAGE_VALIDATORS[content_type](data):
-        raise HubError(400, '올바른 이미지 파일을 전송하세요.')
+        raise HubError(400, msg('send_a_valid_image_file'))
     return data
 
 
@@ -280,7 +312,7 @@ def numbered_file(temp, folder, names):
         except FileExistsError:
             continue
         return candidate
-    raise HubError(409, '같은 이름의 파일이 너무 많습니다.')
+    raise HubError(409, msg('there_are_too_many_files_with_the'))
 
 
 def text_preview(path):
@@ -296,9 +328,9 @@ def text_preview(path):
     try:
         text = codecs.getincrementaldecoder(encoding)().decode(data[len(bom):MAX_TEXT], final=not truncated)
     except UnicodeDecodeError as exc:
-        raise HubError(415, 'UTF-8 또는 BOM이 있는 UTF-16 문서만 볼 수 있습니다. 폴더에서 원본을 확인하세요.') from exc
+        raise HubError(415, msg('only_utf_8_or_utf_16_documents')) from exc
     if '\0' in text:
-        raise HubError(415, '바이너리 문서는 볼 수 없습니다. 폴더에서 원본을 확인하세요.')
+        raise HubError(415, msg('binary_documents_cannot_be_previewed_open_the'))
     return dict(text=text, encoding=label, truncated=truncated, size=size, limit=MAX_TEXT)
 
 
@@ -355,31 +387,31 @@ def validate_request_files(entry, asset, resolve_ref):
     file, files = entry.get('file'), entry.get('files')
     if file is not None:
         if files is not None:
-            raise HubError(400, 'file과 files 중 하나만 입력하세요.')
+            raise HubError(400, msg('specify_either_file_or_files_not_both'))
         files = [{'path': file, 'caption': ''}]
     if files is None:
         return []
     if not isinstance(files, list) or len(files) > MAX_REQUEST_FILES:
-        raise HubError(400, f'검토 파일은 {MAX_REQUEST_FILES}개까지 입력하세요.')
+        raise HubError(400, msg('specify_no_more_than_review_files', p1=MAX_REQUEST_FILES))
     registered = {os.path.normcase(f['path']): f['path'] for f in asset.files}
     frames, seen = [], set()
     for item in files:
         if not isinstance(item, dict) or item.keys() != {'path', 'caption'}:
-            raise HubError(400, '검토 파일마다 경로와 설명을 입력하세요.')
+            raise HubError(400, msg('enter_a_path_and_description_for_each'))
         path, caption = item['path'], item['caption']
         if not isinstance(path, str) or not path.strip() or len(path) > 4096:
-            raise HubError(400, '검토 파일 경로를 확인하세요.')
+            raise HubError(400, msg('check_the_review_file_path'))
         if not isinstance(caption, str) or len(caption) > MAX_CAPTION or caption and caption.splitlines() != [caption]:
-            raise HubError(400, f'검토 파일 설명은 한 줄, {MAX_CAPTION}자까지 입력하세요.')
+            raise HubError(400, msg('use_one_line_of_up_to_characters', p1=MAX_CAPTION))
         if resolve_ref:
             key = resolve_ref(path)
         else:
             relative_parts(path)
             key = os.path.normcase(path)
         if not (canonical := registered.get(key)):
-            raise HubError(400, f'검토 파일이 애셋 안에 없습니다: {path}')
+            raise HubError(400, msg('the_review_file_is_not_in_the', p1=path))
         if canonical in seen:
-            raise HubError(400, f'같은 검토 파일이 두 번 들어갔습니다: {path}')
+            raise HubError(400, msg('review_file_listed_twice', p1=path))
         seen.add(canonical)
         frames.append(dict(path=canonical, caption=caption.strip()))
     return frames
@@ -389,26 +421,26 @@ def request_choice(data):
     fields = {key: data[key] for key in REQUEST_CHOICE_FIELDS if key in data}
     question = fields.get('question', '')
     if not isinstance(question, str) or len(question) > 2000:
-        raise HubError(400, '검토 질문은 2,000자까지 입력하세요.')
+        raise HubError(400, msg('review_questions_can_be_up_to_2'))
     keys = set()
     if 'options' in fields:
         options = fields['options']
         if not isinstance(options, list) or not 2 <= len(options) <= 8:
-            raise HubError(400, '선택지는 2~8개까지 입력하세요.')
+            raise HubError(400, msg('enter_2_to_8_options'))
         for option in options:
             if not isinstance(option, dict) or option.keys() != {'key', 'label'}:
-                raise HubError(400, '선택지에 키와 이름을 입력하세요.')
+                raise HubError(400, msg('enter_a_key_and_name_for_each'))
             key, label = option['key'], option['label']
             if (not isinstance(key, str) or not OPTION_KEY.fullmatch(key) or key in keys or key == 'other' or
                     not isinstance(label, str) or not label.strip() or len(label) > 500):
-                raise HubError(400, '선택지 키(영문, 숫자, _, -, 최대 16자)와 이름(최대 500자)을 확인하세요. 키는 중복될 수 없습니다.')
+                raise HubError(400, msg('check_option_keys_letters_digits_or_up'))
             keys.add(key)
     if 'recommended' in fields:
         recommended = recommended_keys(fields['recommended'])
         if (not isinstance(recommended, list) or len(recommended) > len(keys) or
                 any(not isinstance(key, str) or key not in keys for key in recommended) or
                 len(set(recommended)) != len(recommended)):
-            raise HubError(400, '추천에는 선택지 키만 중복 없이 넣어야 합니다.')
+            raise HubError(400, msg('recommendations_must_contain_option_keys_only_without'))
         fields['recommended'] = recommended
     return fields
 
@@ -457,17 +489,17 @@ def review_choice_answer(req, saved, data, completing):
     keys = [option['key'] for option in req.get('options', ())]
     if (not isinstance(picked, list) or len(picked) > len(keys) or
             any(not isinstance(key, str) or key not in keys for key in picked) or len(set(picked)) != len(picked)):
-        raise HubError(400, '현재 검토 요청의 선택지를 확인하세요.')
+        raise HubError(400, msg('check_the_options_in_the_current_review'))
     if type(untouched) is not bool or (untouched and (not recommended or set(picked) != set(recommended) or other or other_checked)):
-        raise HubError(400, '추천 그대로인지 선택을 확인하세요.')
+        raise HubError(400, msg('check_whether_the_recommendation_was_accepted_as'))
     # Old split fields could contain more than 500 characters combined; preserve that text on save.
     if not isinstance(other, str) or len(other) > max(500, len(before.get('other', ''))) or not isinstance(reason, str) or len(reason) > 2000:
-        raise HubError(400, '기타(500자)와 이유(2,000자) 길이를 확인하세요.')
+        raise HubError(400, msg('check_the_length_of_other_500_characters'))
     if type(other_checked) is not bool or other_checked and not keys:
-        raise HubError(400, '기타 선택 상태를 확인하세요.')
+        raise HubError(400, msg('check_whether_other_is_selected'))
     if (not isinstance(option_notes, dict) or option_notes.keys() - set(keys) or
             any(not isinstance(text, str) or len(text) > 2000 for text in option_notes.values())):
-        raise HubError(400, '현재 선택지의 메모를 확인하세요. 각 메모는 2,000자까지 입력할 수 있습니다.')
+        raise HubError(400, msg('check_the_notes_for_the_current_options'))
     answer = dict(picked=[key for key in keys if key in picked], other=other, reason=reason)
     if untouched:
         answer['used_precheck'] = True
@@ -506,6 +538,87 @@ def referenced_images(text, attachments, paths):
             except HubError:
                 continue
     return list(images)
+
+
+def taste_output_path(folder, name):
+    path, info = checked_location(folder / name, folder, allow_missing=True)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise HubError(403, msg('the_preference_log_and_settings_must_be'))
+    return path
+
+
+def taste_folder(value, default):
+    if not isinstance(value, str) or any(ord(char) < 32 for char in value):
+        raise HubError(400, msg('check_the_preference_log_folder_path'))
+    if not value.strip():
+        return default
+    try:
+        folder = Path(value.strip()).expanduser()
+        if folder.is_absolute():
+            return folder.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HubError(400, msg('check_the_preference_log_folder_path')) from exc
+    raise HubError(400, msg('enter_the_full_path_to_the_preference'))
+
+
+def taste_markdown(taste, local_time, asset, pictures, folder, paths):
+    def plain(text):
+        # Keep ordinary punctuation and intra-word underscores readable in the raw note.
+        return re.sub(r'\\(?=[!-/:-@\[-`{-~]|$)|[`[]|<(?=[\w!/?])|\*(?=\S)|(?<=\S)\*|'
+                      r'(?<![\w_])_+(?!_)(?=\S)|(?<=\S)(?<!_)_+(?![\w_])|~~+',
+                      lambda match: ''.join('\\' + char for char in match[0]), text)
+
+    lines = [f'## {local_time:%H:%M} · {plain(asset.name)}', '',
+             f'- 애셋 경로: {plain(asset.folder_ref)}', f'- 판정: {STATUS_LABELS[taste["status"]]}', '']
+
+    def text_section(label, value):
+        if not value:
+            return
+        lines.extend((f'**{label}**', ''))
+        paragraphs = value.splitlines()
+        for index, line in enumerate(paragraphs):
+            if not line.strip():
+                lines.append('>')
+                continue
+            content = plain(line)
+            content = re.sub(r'^([ \t]*)(?=>|#{1,6}(?:\s|$)|[-*+](?:\s|$)|[-=]+\s*$)', r'\1\\', content)
+            content = re.sub(r'^([ \t]*[0-9]{1,9})([.)])(?=\s|$)', r'\1\\\2', content)
+            hard_break = index + 1 < len(paragraphs) and paragraphs[index + 1].strip()
+            lines.append(f'> {content}' + ('  ' if hard_break else ''))
+        lines.append('')
+
+    text_section('AI 질문', taste['subject'])
+    if taste['options']:
+        lines.extend(('**선택지**', ''))
+        for option in taste['options']:
+            key = option['key']
+            picked = 'x' if key in taste['picked'] else ' '
+            recommended = ' **(추천)**' if key in taste['recommended'] else ''
+            lines.append(f'- [{picked}] {plain(key)}. {plain(option["label"])}{recommended}')
+        lines.append('')
+    text_section('기타 답변', taste['other'])
+    text_section('이유', taste['reason'])
+    text_section('리뷰 메모', taste['note'])
+    for key, note in taste.get('option_notes', {}).items():
+        text_section(f'선택지 {plain(key)} 메모', note)
+    links = []
+    for ref in dict.fromkeys(pictures):
+        suffix = Path(ref).suffix.lower()
+        if suffix not in IMAGES and suffix not in IMAGE_SOURCES:
+            continue
+        try:
+            path = paths.media(ref)
+        except HubError:
+            continue
+        if not path.is_file():
+            continue
+        target = quote(path.relative_to(folder).as_posix()) if path.is_relative_to(folder) else path.as_uri()
+        ticks = '`' * (1 + max((len(run) for run in re.findall(r'`+', path.name)), default=0))
+        label = f' {path.name} ' if len(ticks) > 1 else path.name
+        links.append(f'- [{ticks}{label}{ticks}]({target})')
+    if links:
+        lines.extend(('**사진**', '', *links, ''))
+    return '\n\n' + '\n'.join(lines) + '\n'
 
 
 def iso_time(value=None):
@@ -591,99 +704,203 @@ class Hub:
     def __init__(self, paths, config_path=None, *, state_override=None, title_override=None):
         self.paths = paths
         self.snapshot = None
+        self.browser_inventory = None
         self.lock = RLock()
+        self.inventory_lock = Lock()
+        self.inventory_pending = None
+        self.cache = IndexCache(paths.state_dir, paths.repo)
         self.organization = Organization(paths)
         self.file_tools = FileTools(paths, self.organization)
         self.thumbs = ThumbnailCache(paths.state_dir / 'thumbs')
-        self.blend_lock = RLock()
+        self.languages = LanguagePacks(paths.state_dir)
+        self.blend_lock = Lock()
+        self.blend_pending = {}
         self.dispatch_lock = Lock()
         self.bridge = AIBridge(paths.repo, paths.ai_dispatch)
         self.config_path = config_path
         self.mcp_configs = mcp_snippets(paths.repo, config_path, state_dir=state_override, title=title_override)
 
     def config(self):
-        return dict(title=self.paths.title, ue_enabled=self.paths.ue_enabled, markup_prefix=self.paths.markup_prefix)
+        engine = dict(id=self.paths.engine, name=self.paths.adapter.name) if self.paths.adapter else None
+        return dict(title=self.paths.title, engine=engine, markup_prefix=self.paths.markup_prefix)
 
 
-    def catalog(self, refresh=False, physical=False):
+    def inventory(self):
+        with self.inventory_lock:
+            pending = self.inventory_pending
+            owner = pending is None
+            if owner:
+                pending = self.inventory_pending = Future()
+        if owner:
+            try:
+                inventory = DiskInventory(self.paths)
+            except BaseException as exc:
+                with self.inventory_lock:
+                    self.inventory_pending = None
+                    pending.set_exception(exc)
+            else:
+                with self.inventory_lock:
+                    self.inventory_pending = None
+                    pending.set_result(inventory)
+        return pending.result()
+
+    def catalog(self, physical=False, *, fresh=False):
+        if not fresh:
+            with self.lock:
+                if self.snapshot is not None:
+                    return self.with_browser(self.snapshot) if physical else self.snapshot
+        inventory = self.inventory()
+        signature = inventory.report['signature']
+        layout = inventory.layout
         with self.lock:
-            if refresh or self.snapshot is None:
-                catalog = Catalog(self.paths)
-                # Sample first so a change during inventory is picked up by the next poll.
-                catalog.signature = catalog_signature(self.paths)['signature']
-                self.snapshot = catalog.scan()
-            if physical and self.snapshot.browser is None:
-                self.snapshot.browser = FolderBrowser(self.paths, self.snapshot.assets)
-            return self.snapshot
+            if self.snapshot is None or self.snapshot.layout != layout:
+                cached = self.cache.load_catalog(layout)
+                if cached is not MISS:
+                    try:
+                        catalog = Catalog(self.paths).load_layout(inventory, cached)
+                    except (TypeError, ValueError, KeyError):
+                        catalog = None
+                else:
+                    catalog = None
+                if catalog is None:
+                    catalog = Catalog(self.paths).scan(inventory)
+                    self.store_catalog(catalog, repair=cached is not MISS)
+                self.snapshot = catalog
+                self.browser_inventory = inventory
+            else:
+                if self.snapshot.signature != signature:
+                    self.snapshot = self.snapshot.update_file_versions(inventory)
+                    self.browser_inventory = inventory
+                if not self.cache.unavailable and ((stamp := self.cache.stamp()) is None or stamp != self.cache.file_stamp):
+                    if self.cache.has_layout(layout) is False:
+                        self.store_catalog(self.snapshot)
+            return self.with_browser(self.snapshot) if physical else self.snapshot
 
-    def browser(self):
-        return self.catalog(physical=True).browser
+    def store_catalog(self, catalog, *, repair=False):
+        header = catalog.engine_sync, catalog.warnings, len(catalog.assets)
+        self.cache.store_catalog(catalog.layout, header, catalog.layout_rows, repair=repair)
 
-    def tree(self):
-        snapshot = self.snapshot
-        browser = snapshot.browser if snapshot else None
-        return browser.tree() if browser else directory_tree(self.paths)
+    def with_browser(self, catalog):
+        if catalog.browser is None:
+            catalog.browser = FolderBrowser(self.paths, catalog.assets, self.browser_inventory)
+            self.browser_inventory = None
+        return catalog
+
+    def browser(self, *, fresh=False):
+        return self.catalog(physical=True, fresh=fresh).browser
+
+    def asset_detail(self, asset_id):
+        catalog = self.catalog()
+        if asset_id and asset_id not in catalog.assets:
+            # A deep link can name an asset created since the last global refresh.
+            catalog = self.catalog(fresh=True)
+        return catalog.detail(asset_id, self.reviews().get(asset_id, {}), local=True)
+
+    def catalog_warnings(self, catalog):
+        warning = [msg('catalog_cache_unavailable')] if self.cache.unavailable else []
+        return [*catalog.warnings, *warning]
+
+    def clear_cache(self):
+        with self.lock:
+            removed = self.thumbs.clear_thumbs()
+            self.cache.clear()
+            self.snapshot = self.browser_inventory = None
+        return removed
 
     def thumb_source(self, ref, requested_version, write=False):
         if not visible_ref(ref):
-            raise HubError(403, '숨겨진 파일은 미리 볼 수 없습니다.')
+            raise HubError(403, msg('hidden_files_cannot_be_previewed'))
         try:
             path, info = checked_path(self.paths, ref, self.paths.edit_roots)
         except FileNotFoundError as exc:
-            raise HubError(404, '원본 파일이 없습니다.') from exc
+            raise HubError(404, msg('original_file_not_found')) from exc
         allowed = MODELS if write else MODELS | {'.blend'}
         if path.suffix.lower() not in allowed or not path.is_file():
-            raise HubError(403, '이 형식은 썸네일을 지원하지 않습니다.')
+            raise HubError(403, msg('this_format_does_not_support_thumbnails'))
         if requested_version is not None and requested_version != str(info.st_mtime_ns):
-            raise HubError(409, '원본이 변경되었습니다. 새로고침하세요.')
-        return path, info, thumb_key(ref, info.st_size, info.st_mtime_ns)
+            raise HubError(409, msg('the_original_changed_refresh_and_try_again'))
+        return path, info, thumb_key(ref, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     def thumbnail(self, ref, requested_version):
         path, info, key = self.thumb_source(ref, requested_version)
-        data = self.thumbs.get_thumb(key)
-        if data is None and path.suffix.lower() == '.blend':
-            with open_record(self.paths, ref, info, self.paths.edit_roots) as source:
+        embedded = path.suffix.lower() == '.blend'
+        if not embedded:
+            with open_record(self.paths, ref, info, self.paths.edit_roots):
+                data = self.thumbs.get_thumb(key)
+            return data
+        name = os.fsencode(ref)
+        with open_record(self.paths, ref, info, self.paths.edit_roots) as source:
+            stamp = str((BLEND_THUMB_RENDERER, file_version(info), file_version(os.fstat(source.fileno()))))
+            cached = self.cache.get('blend-thumb', name, stamp)
+            data = self.thumbs.get_thumb(key) if cached == key else None
+            if data is not None or cached is None:
+                return data
+            try:
                 data = extract_blend_preview(source)
-            if data is not None:
-                self.thumbs.put_thumb(key, data, valid_png)
+            except OSError:
+                return None  # Transient I/O is not evidence that the source has no preview.
+        if data is not None:
+            if self.thumbs.put_thumb(key, data, valid_png):
+                self.cache.put('blend-thumb', name, stamp, key)
+        else:
+            self.cache.put('blend-thumb', name, stamp, None)
         return data
 
     def blend_preview_glb(self, ref, requested_version):
         path, info, _ = self.thumb_source(ref, requested_version)
         if path.suffix.lower() != '.blend':
-            raise HubError(403, '.blend 파일만 3D 미리보기 변환을 지원합니다.')
+            raise HubError(403, msg('only_blend_files_can_be_converted_to'))
         key = glb_key(ref, info.st_size, info.st_mtime_ns)
-        cached = self.thumbs.get_glb_path(key)
-        if cached is not None:
-            return cached
-        exe = blender_executable()
         with self.blend_lock:
             cached = self.thumbs.get_glb_path(key)
             if cached is not None:
                 return cached
-            root = self.thumbs.directory()
-            root.mkdir(parents=True, exist_ok=True)
+            pending = self.blend_pending.get(key)
+            owner = pending is None
+            if owner:
+                pending = self.blend_pending[key] = Future()
+        # Only requests for the same file version share a conversion.
+        if not owner:
+            return pending.result()
+        try:
+            committed = self._convert_blend_preview(path, key)
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        else:
+            pending.set_result(committed)
+            return committed
+        finally:
+            with self.blend_lock:
+                del self.blend_pending[key]
+
+    def _convert_blend_preview(self, path, key):
+        exe = blender_executable()
+        root = self.thumbs.directory()
+        root.mkdir(parents=True, exist_ok=True)
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=root, prefix='.blend-', suffix='.glb', delete=False) as handle:
+                temp = Path(handle.name)
+            expr = f'import bpy; bpy.ops.export_scene.gltf(filepath={str(temp)!r}, export_format="GLB", export_apply=True)'
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+            # Stdin is the supervisor's control pipe. No pipes to drain after killing Blender, either.
+            result = subprocess.run(
+                [str(exe), '--background', '--factory-startup', str(path), '--python-expr', expr],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=BLEND_PREVIEW_TIMEOUT, creationflags=flags)
+            if result.returncode != 0 or not temp.is_file():
+                raise HubError(502, msg('could_not_convert_the_blender_3d_preview'))
+            committed = self.thumbs.commit_glb(key, temp)
+            if committed is None:
+                raise HubError(502, msg('the_converted_3d_preview_is_empty_or'))
             temp = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=root, prefix='.blend-', suffix='.glb', delete=False) as handle:
-                    temp = Path(handle.name)
-                expr = f'import bpy; bpy.ops.export_scene.gltf(filepath={str(temp)!r}, export_format="GLB", export_apply=True)'
-                flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
-                result = subprocess.run(
-                    [str(exe), '--background', '--factory-startup', str(path), '--python-expr', expr],
-                    capture_output=True, text=True, timeout=30, creationflags=flags)
-                if result.returncode != 0 or not temp.is_file():
-                    raise HubError(502, 'Blender 3D 미리보기 변환에 실패했습니다.')
-                committed = self.thumbs.commit_glb(key, temp)
-                if committed is None:
-                    raise HubError(502, '변환된 3D 미리보기 파일이 비어 있거나 너무 큽니다.')
-                temp = None
-                return committed
-            except subprocess.TimeoutExpired as exc:
-                raise HubError(504, 'Blender 3D 미리보기 변환 시간이 초과되었습니다.') from exc
-            finally:
-                if temp is not None:
-                    temp.unlink(missing_ok=True)
+            return committed
+        except subprocess.TimeoutExpired as exc:
+            raise HubError(504, msg('blender_3d_preview_conversion_timed_out')) from exc
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     def review_path(self, *, read=False):
         state = self.paths.state_dir
@@ -696,15 +913,71 @@ class Hub:
                     path, info = old_path, old_info
                     break
         if info is not None and not stat.S_ISREG(info.st_mode):
-            raise HubError(403, '리뷰 저장 위치는 일반 파일이어야 합니다.')
+            raise HubError(403, msg('reviews_must_be_saved_to_a_regular'))
         return path
 
-    def taste_log_path(self):
+    def taste_settings(self):
         state = self.paths.state_dir
-        path, info = checked_location(state / TASTE_LOG, state, allow_missing=True)
-        if info is not None and not stat.S_ISREG(info.st_mode):
-            raise HubError(403, '취향 기록 위치는 일반 파일이어야 합니다.')
-        return path
+        path = taste_output_path(state, SETTINGS_FILE)
+        try:
+            settings = read_json(path)
+        except FileNotFoundError:
+            settings = {}
+        except (ValueError, RecursionError) as exc:
+            raise HubError(409, msg('check_the_server_settings_file_format_settings')) from exc
+        data = settings.get('taste', {}) if isinstance(settings, dict) else None
+        if (not isinstance(data, dict) or type(data.get('enabled', False)) is not bool or
+                not isinstance(data.get('folder', ''), str)):
+            raise HubError(409, msg('check_the_preference_log_setting_in_the'))
+        return dict(enabled=data.get('enabled', False), folder=data.get('folder', ''), default_folder=str(state))
+
+    def save_taste_settings(self, data):
+        if data.keys() - {'enabled', 'folder'} or not data:
+            raise HubError(400, msg('check_the_preference_log_settings'))
+        state = self.paths.state_dir
+        with self.review_transaction(write=True):
+            before = self.taste_settings()
+            enabled = data.get('enabled', before['enabled'])
+            value = data.get('folder', before['folder'])
+            if type(enabled) is not bool:
+                raise HubError(400, msg('choose_whether_to_turn_the_preference_log'))
+            if 'folder' in data or enabled:
+                folder = taste_folder(value, state)
+                try:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryFile(dir=folder, prefix='.taste-write-'):
+                        pass
+                except OSError as exc:
+                    raise HubError(400, msg('could_not_create_or_write_to_the')) from exc
+                value = str(folder) if value.strip() else ''
+            preferences = dict(enabled=enabled, folder=value)
+            write_object(taste_output_path(state, SETTINGS_FILE), {'taste': preferences})
+            return {**preferences, 'default_folder': str(state)}
+
+    def open_taste_folder(self):
+        settings = self.taste_settings()
+        folder = taste_folder(settings['folder'], self.paths.state_dir)
+        if not folder.is_dir():
+            raise HubError(404, msg('the_preference_log_folder_was_not_found'))
+        return self.open_settings_folder(folder, 'could_not_open_the_preference_log_folder')
+
+    def open_language_folder(self):
+        folder, info = self.languages.checked(self.languages.root, missing=True)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            raise HubError(404, msg('language_folder_invalid'))
+        return self.open_settings_folder(folder, 'language_folder_invalid')
+
+    @staticmethod
+    def open_settings_folder(folder, error_id):
+        try:
+            if os.name == 'nt':
+                os.startfile(folder, 'explore')
+            else:
+                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(folder)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            raise HubError(400, msg(error_id)) from exc
+        return {'opened': True}
 
     @contextmanager
     def review_transaction(self, *, write=False):
@@ -717,7 +990,7 @@ class Hub:
                 yield
                 return
             if info is not None and not stat.S_ISREG(info.st_mode):
-                raise HubError(403, '리뷰 잠금 위치는 일반 파일이어야 합니다.')
+                raise HubError(403, msg('the_review_lock_must_be_a_regular'))
             if write:
                 state.mkdir(parents=True, exist_ok=True)
             with path.open('a+b' if write else 'rb') as latch:
@@ -740,9 +1013,9 @@ class Hub:
         except FileNotFoundError:
             return {}
         except ValueError as exc:
-            raise HubError(409, 'reviews.json 형식이 올바르지 않아 덮어쓰지 않았습니다.') from exc
+            raise HubError(409, msg('reviews_json_was_not_overwritten_because_its')) from exc
         if not isinstance(reviews, dict) or not all(isinstance(value, dict) for value in reviews.values()):
-            raise HubError(409, 'reviews.json 형식이 올바르지 않아 덮어쓰지 않았습니다.')
+            raise HubError(409, msg('reviews_json_was_not_overwritten_because_its'))
         for asset_id, record in reviews.items():
             req = record.get('review_request')
             if isinstance(req, dict):
@@ -767,7 +1040,7 @@ class Hub:
                 continue
             markups = record['markups']
             if not isinstance(markups, list):
-                raise HubError(409, '기존 리뷰의 첨부 목록 형식을 확인하세요.')
+                raise HubError(409, msg('check_the_attachment_list_format_in_the'))
             for index, item in enumerate(markups):
                 if isinstance(item, str):
                     created_at = None
@@ -781,7 +1054,7 @@ class Hub:
                       not isinstance(item.get('kind'), str) or item['kind'] not in ATTACHMENT_LABELS or
                       any(item.get(key) is not None and not isinstance(item[key], str)
                           for key in ('note', 'source', 'created_at'))):
-                    raise HubError(409, '기존 리뷰의 첨부 형식을 확인하세요.')
+                    raise HubError(409, msg('check_the_attachment_format_in_the_existing'))
         return reviews
 
     def save_review(self, data):
@@ -792,27 +1065,28 @@ class Hub:
         if (not isinstance(status, str) or status not in STATUSES or not isinstance(notes, str) or len(notes) > 12000 or
                 not isinstance(tags, list) or len(tags) > 16 or
                 any(not valid_tag(tag) for tag in tags)):
-            raise HubError(400, '리뷰 상태, 메모(12,000자) 또는 태그(16개, 각 32자)를 확인하세요.')
+            raise HubError(400, msg('check_the_review_status_note_12_000'))
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             previous = reviews.get(asset.id, {})
             if data.get('base_updated_at') != previous.get('updated_at'):
-                raise HubError(409, '다른 곳에서 리뷰를 저장했습니다. 메모를 복사한 뒤 새로고침하세요.')
+                raise HubError(409, msg('the_review_was_saved_elsewhere_copy_your'))
             if not notes_supplied and any(key in data for key in CHOICE_FIELDS):
                 notes = previous.get('notes', '')
             fields = dict(status=status, notes=notes.strip() if notes_supplied else notes,
                           tags=sorted({tag.strip() for tag in tags}), starred=previous.get('starred') is True)
             req = answer_request(previous)
             if 'base_requested_at' in data and data['base_requested_at'] != req.get('requested_at'):
-                raise HubError(409, '검토 요청이 바뀌었습니다. 작성한 내용을 복사한 뒤 새로고침하세요.')
+                raise HubError(409, msg('the_review_request_changed_copy_your_draft'))
             focus = data.get('focused_file')
             if focus is not None and (not isinstance(focus, str) or not any(f['path'] == focus for f in asset.files)):
-                raise HubError(400, '검토 중인 파일이 애셋 안에 없습니다.')
+                raise HubError(400, msg('the_file_being_reviewed_is_not_in'))
             record, taste = self.answer_review(asset.id, previous, fields, data, focus)
+            warning = None
             if record is not previous:
                 reviews[asset.id] = record
-                self.write_review_answers(reviews, [taste] if taste else [])
-            return record, review_counts(reviews)
+                warning = self.write_review_answers(reviews, (taste,) if taste else ())
+            return record, review_counts(reviews), warning
 
     def answer_review(self, asset_id, previous, fields, data, focus=None, *, complete_request=True):
         req = answer_request(previous)
@@ -832,10 +1106,13 @@ class Hub:
             record['choice'] = answer
             if req.get('requested_at'):
                 record['choice_requested_at'] = req['requested_at']
-        if not changed or not answer_time(record) or answer is None:
+        if not changed or not answer_time(record):
             return record, None
+        return record, (asset_id, record, req, focus or request_focus(req))
+
+    def taste_entry(self, asset_id, record, req, focus):
         at = record['updated_at']
-        focus = focus or request_focus(req)
+        answer = record.get('choice') or dict(picked=[], other='', reason='')
         markups = record.get('markups', [])
         images = list(dict.fromkeys(referenced_images(answer['reason'], markups, self.paths)
                                     + referenced_images(answer['other'], markups, self.paths)))
@@ -845,24 +1122,46 @@ class Hub:
         taste = dict(schema=1, id=f'hub:{asset_id}:{at}', at=at, source='hub', project=self.paths.repo.name,
                      subject=req.get('question') or req.get('summary', ''), asset=asset_id,
                      images=images, question=req.get('question'), options=req.get('options', []),
-                     **logged_answer, note=fields['notes'], status=status, recommended=req.get('recommended', []))
+                     **logged_answer, note=record['notes'], status=record['status'], recommended=req.get('recommended', []))
         option_images = {key: paths for key, text in answer.get('option_notes', {}).items()
                          if (paths := referenced_images(text, markups, self.paths))}
         if option_images:
             taste['option_images'] = option_images
-        return record, taste
+        pictures = [*images, *(item['path'] for item in markups), *(item['path'] for item in request_files(req))]
+        for text in (req.get('summary', ''), req.get('question', ''), *(option['label'] for option in taste['options'])):
+            pictures.extend(match[1] for match in TASTE_PICTURE_REF.finditer(text))
+        return taste, self.catalog().asset(asset_id), pictures
 
     def write_review_answers(self, reviews, tastes):
+        self.write_reviews(reviews)
         if not tastes:
-            self.write_reviews(reviews)
-            return
-        # Validate the log before publishing. HTTP and MCP writers share the review transaction lock.
-        lines = ''.join(json.dumps(taste, ensure_ascii=False) + '\n' for taste in tastes).encode('utf-8')
-        with self.taste_log_path().open('ab') as log:
-            self.write_reviews(reviews)
-            log.write(lines)
-            log.flush()
-            os.fsync(log.fileno())
+            return None
+        try:
+            settings = self.taste_settings()
+            if not settings['enabled']:
+                return None
+            folder = taste_folder(settings['folder'], self.paths.state_dir)
+            if not folder.is_dir():
+                return TASTE_WRITE_WARNING
+            # Both HTTP and MCP writers hold the review transaction lock here.
+            with ExitStack() as stack:
+                log = stack.enter_context(taste_output_path(folder, TASTE_LOG).open('ab'))
+                notes = {}
+                for answer in tastes:
+                    taste, asset, pictures = self.taste_entry(*answer)
+                    local_time = datetime.fromisoformat(taste['at']).astimezone()
+                    day = local_time.date().isoformat()
+                    if day not in notes:
+                        notes[day] = stack.enter_context(taste_output_path(folder, day + '.md').open('ab'))
+                    entry = taste_markdown(taste, local_time, asset, pictures, folder, self.paths).encode('utf-8')
+                    log.write((json.dumps(taste, ensure_ascii=False) + '\n').encode('utf-8'))
+                    notes[day].write(entry)
+                for handle in (log, *notes.values()):
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        except (HubError, OSError, ValueError, RuntimeError):
+            return TASTE_WRITE_WARNING
+        return None
 
     def update_review_status(self, asset_id, status, note=None, append_note=False):
         with self.review_transaction(write=True):
@@ -875,19 +1174,19 @@ class Hub:
                 if append_note:
                     note = '\n'.join(part for part in (fields['notes'], note) if part)
                 if len(note) > 12000:
-                    raise HubError(400, '리뷰 메모는 12,000자까지 저장할 수 있습니다.')
+                    raise HubError(400, msg('review_notes_can_contain_up_to_12'))
                 fields['notes'] = note
             if previous and review_fields(previous) == fields:
-                return previous
+                return previous, None
             record, taste = self.answer_review(asset_id, previous, fields, {}, complete_request=False)
             reviews[asset_id] = record
-            self.write_review_answers(reviews, [taste] if taste else [])
-            return record
+            warning = self.write_review_answers(reviews, (taste,) if taste else ())
+            return record, warning
 
     def review_asset_ids(self, data):
         ids = data.get('asset_ids')
         if not isinstance(ids, list) or not ids or any(not isinstance(item, str) for item in ids):
-            raise HubError(400, '애셋을 하나 이상 선택하세요.')
+            raise HubError(400, msg('select_at_least_one_asset'))
         catalog = self.catalog()
         return [catalog.asset(item).id for item in dict.fromkeys(ids)]
 
@@ -897,7 +1196,7 @@ class Hub:
                 ('status' in fields and (not isinstance(data['status'], str) or data['status'] not in STATUSES)) or
                 ('starred' in fields and type(data['starred']) is not bool) or
                 any(not valid_tag(data[key]) for key in fields & {'add_tag', 'remove_tag'})):
-            raise HubError(400, '일괄 변경할 리뷰 상태, 별표 또는 태그를 확인하세요.')
+            raise HubError(400, msg('check_the_review_status_favorites_or_tags'))
         add_tag = data.get('add_tag', '').strip()
         remove_tag = data.get('remove_tag', '').strip()
         patch = {key: data[key] for key in fields & {'status', 'starred'}}
@@ -913,7 +1212,7 @@ class Hub:
                 after = {**before, **patch}
                 if add_tag or remove_tag:
                     if not isinstance(before['tags'], list) or any(not valid_tag(tag) for tag in before['tags']):
-                        raise HubError(409, '기존 리뷰의 태그 형식을 확인하세요.')
+                        raise HubError(409, msg('check_the_tag_format_in_the_existing'))
                     original_tags = set(before['tags'])
                     tags = original_tags.copy()
                     if remove_tag:
@@ -921,7 +1220,7 @@ class Hub:
                     if add_tag:
                         tags.add(add_tag)
                     if len(tags) > 16:
-                        raise HubError(400, f'{asset_id}: 태그는 16개까지 추가할 수 있습니다.')
+                        raise HubError(400, msg('you_can_add_up_to_16_tags_2', p1=asset_id))
                     if tags != original_tags:
                         after['tags'] = sorted(tags)
                 record, taste = previous, None
@@ -935,23 +1234,26 @@ class Hub:
                 if taste:
                     tastes.append(taste)
                 result[asset_id] = {**record, **after}
-            if updated:
-                self.write_review_answers(reviews, tastes)
-            return {'reviews': {key: public_review(value) for key, value in result.items()}, 'updated': updated, **review_counts(reviews)}
+            warning = self.write_review_answers(reviews, tastes) if updated else None
+            response = {'reviews': {key: public_review(value) for key, value in result.items()},
+                        'updated': updated, **review_counts(reviews)}
+            if warning:
+                response['warning'] = warning
+            return response
 
     def request_reviews(self, items, *, requester_id=None, resolve_ref=None):
         if not isinstance(items, list) or not 1 <= len(items) <= 200:
-            raise HubError(400, '검토 요청 애셋은 1~200개까지 등록할 수 있습니다.')
+            raise HubError(400, msg('a_review_request_can_include_1_to'))
         catalog = self.catalog()
         normalized = []
         seen = set()
         for entry in items:
             if not isinstance(entry, dict):
-                raise HubError(400, '검토 요청 형식을 확인하세요.')
+                raise HubError(400, msg('check_the_review_request_format'))
             asset = catalog.asset(entry.get('asset_id'))
             summary = entry.get('summary', '')
             if not isinstance(summary, str) or len(summary) > 1000:
-                raise HubError(400, '검토 요청 메모는 1,000자까지 입력하세요.')
+                raise HubError(400, msg('review_request_notes_can_contain_up_to'))
             files = validate_request_files(entry, asset, resolve_ref)
             choice = request_choice(entry)
             if asset.id in seen:
@@ -991,15 +1293,20 @@ class Hub:
                 self.write_reviews(reviews)
             return dict(dismissed=dismissed, **review_counts(reviews))
 
-    def review_inbox_rows(self, scope='all', *, catalog=None, reviews=None):
+    def review_inbox_rows(self, scope='all', *, catalog=None, reviews=None, queue=False):
         if scope not in ('all', 'waiting', 'reviewed'):
-            raise HubError(400, '검토 대기함 필터를 확인하세요.')
+            raise HubError(400, msg('check_the_review_queue_filter'))
         catalog = self.catalog() if catalog is None else catalog
         reviews = self.reviews() if reviews is None else reviews
         rows = []
         for asset_id, record in reviews.items():
             lifecycle = round_state(record)
-            if not lifecycle or record.get('review_request', {}).get('dismissed_at'):
+            if not lifecycle:
+                continue
+            dismissed = record.get('review_request', {}).get('dismissed_at')
+            if dismissed and not (queue and lifecycle['deliverable']):
+                continue
+            if queue and not (lifecycle['state'] == 'waiting' or lifecycle['deliverable']):
                 continue
             state = 'waiting' if lifecycle['state'] == 'waiting' else 'reviewed'
             if scope != 'all' and state != scope:
@@ -1045,6 +1352,24 @@ class Hub:
         return sorted(rows, key=lambda row: (row['inbox_state'] == 'waiting', row['round_state']['deliverable'],
                                              row['round_state']['at'] or ''), reverse=True)
 
+    def delivered_reviews(self, reviews):
+        catalog = self.catalog()
+        rows = []
+        for asset_id, record in reviews.items():
+            archived = (item for item in record.get('history', []) if item.get('kind') == 'round')
+            current = last_sent(record)
+            snapshot = max((item for item in (current, *(last_sent(old) for old in archived)) if item),
+                           key=lambda item: item['sent_at'], default=None)
+            if not snapshot:
+                continue
+            asset = catalog.assets.get(asset_id)
+            info = round_state(record)
+            resend = bool(snapshot is current and info and info['state'] in FOLDED)
+            rows.append(dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id,
+                             status=snapshot['status'], note=snapshot.get('notes', ''), choice=choice_for(snapshot),
+                             sent_at=snapshot['sent_at'], attachments=self.review_attachments(snapshot), resend=resend))
+        return sorted(rows, key=lambda row: (row['sent_at'], row['asset_id']), reverse=True)
+
     def export_reviews(self, data):
         ids = self.review_asset_ids(data)
         reviews = self.reviews()
@@ -1075,9 +1400,9 @@ class Hub:
     def attachment_fields(data):
         kind, note = data.get('kind'), data.get('note', '')
         if not isinstance(kind, str) or kind not in ATTACHMENT_LABELS:
-            raise HubError(400, '첨부 종류를 선택하세요.')
+            raise HubError(400, msg('choose_an_attachment_type'))
         if not isinstance(note, str) or len(note) > 240 or ''.join(note.splitlines()) != note or any(ord(c) < 32 for c in note):
-            raise HubError(400, '첨부 메모는 줄바꿈 없이 240자까지 입력하세요.')
+            raise HubError(400, msg('enter_an_attachment_note_of_up_to'))
         return dict(kind=kind, note=note.strip())
 
     def save_attachment(self, query, body, length, content_type):
@@ -1088,12 +1413,12 @@ class Hub:
             relative_parts(source)
             fields['source'] = source
         if content_type not in ATTACHMENT_EXT:
-            raise HubError(415, 'PNG, JPEG, WebP 이미지만 첨부할 수 있습니다.')
+            raise HubError(415, msg('only_png_jpeg_and_webp_images_can'))
         data = image_upload(body, length, content_type)
         with self.review_transaction(write=True):
             folder, info = checked_location(self.paths.markup_dir, self.paths.state_dir, allow_missing=True)
             if info is not None and not stat.S_ISDIR(info.st_mode):
-                raise HubError(403, '첨부 저장 위치는 실제 폴더여야 합니다.')
+                raise HubError(403, msg('attachments_must_be_saved_in_a_real'))
             reviews = self.read_reviews()
             previous = reviews.get(asset.id, {})
             review = review_fields(previous)
@@ -1122,10 +1447,10 @@ class Hub:
         ref = data.get('path')
         root = self.paths.attachment_root(ref)
         if root is None:
-            raise HubError(403, '리뷰 첨부 폴더의 파일만 변경할 수 있습니다.')
+            raise HubError(403, msg('only_files_in_the_review_attachment_folder'))
         detach = data.get('detach') is True and not delete
         if delete and root != self.paths.markup_dir or detach and root != self.paths.legacy_markup_dir:
-            raise HubError(403, '이 위치에서는 첨부 파일을 삭제할 수 없습니다.')
+            raise HubError(403, msg('attachments_cannot_be_deleted_from_this_location'))
         if not (delete or detach):
             fields = self.attachment_fields(data)
         with self.review_transaction(write=True):
@@ -1134,7 +1459,7 @@ class Hub:
             previous = original.get('markups', [])
             entry = next((item for item in previous if item['path'] == ref), None)
             if entry is None:
-                raise HubError(404, '이 애셋의 리뷰 첨부가 아닙니다.')
+                raise HubError(404, msg('this_is_not_a_review_attachment_for'))
             record = original
             if not (delete or detach):
                 if any(entry.get(key) != value for key, value in fields.items()):
@@ -1148,14 +1473,14 @@ class Hub:
                     try:
                         path, info = checked_path(self.paths, ref, (root,))
                     except FileNotFoundError as exc:
-                        raise HubError(404, '첨부 파일이 없습니다.') from exc
+                        raise HubError(404, msg('attachment_file_not_found')) from exc
                     if not stat.S_ISREG(info.st_mode):
-                        raise HubError(403, '실제 첨부 파일만 삭제할 수 있습니다.')
+                        raise HubError(403, msg('only_actual_attachment_files_can_be_deleted'))
                     if any(item['path'] == ref
                            for other_id, current in reviews.items()
                            for other in attachment_snapshots(current, include_current=other_id != asset.id)
                            for item in other.get('markups', [])):
-                        raise HubError(409, '다른 리뷰나 이전 검토에서 사용 중인 첨부 파일입니다.')
+                        raise HubError(409, msg('this_attachment_is_used_by_another_or'))
                 record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
                 record['markups'] = [item for item in previous if item['path'] != ref]
                 if choice := original.get('choice'):
@@ -1193,7 +1518,7 @@ class Hub:
     def review_rows(self, status='pending', include_attachments=True, unsent_only=False, asset_ids=None,
                     *, catalog=None, reviews=None, include_choice=False):
         if status not in (*STATUSES, 'pending', 'all', 'inbox', 'inbox_reviewed', 'actionable'):
-            raise HubError(400, '전달할 리뷰 상태를 확인하세요.')
+            raise HubError(400, msg('check_the_status_of_the_review_to'))
         catalog = self.catalog() if catalog is None else catalog
         reviews = self.reviews() if reviews is None else reviews
         rows = []
@@ -1250,13 +1575,13 @@ class Hub:
 
     def confirm_copied_reviews(self, versions):
         if not self.dispatch_lock.acquire(blocking=False):
-            raise HubError(409, 'AI 전달이 이미 진행 중입니다.')
+            raise HubError(409, msg('delivery_to_ai_is_already_in_progress'))
         try:
             return self.mark_reviews_sent(versions)
         finally:
             self.dispatch_lock.release()
 
-    def mark_reviews_sent(self, versions, snapshots=None):
+    def mark_reviews_sent(self, versions, snapshots=None, *, resend=False):
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             stamp = iso_time()
@@ -1266,11 +1591,12 @@ class Hub:
                 entry = reviews.get(asset_id)
                 source = snapshots.get(asset_id) if snapshots is not None else entry
                 lifecycle = round_state(source or {})
-                if not entry or not lifecycle or not lifecycle['deliverable']:
+                if not entry or not lifecycle or not (lifecycle['deliverable'] or resend):
                     continue
                 number = lifecycle['round']
                 same = number == entry.get('round', 1)
-                matched = same and entry.get('updated_at') == version and (round_state(entry) or {}).get('deliverable')
+                matched = same and entry.get('updated_at') == version and (
+                    resend or (round_state(entry) or {}).get('deliverable'))
                 if not matched and snapshots is None:
                     continue
                 target = entry if same else next((row for row in entry.get('history', [])
@@ -1298,16 +1624,16 @@ class Hub:
 
     def acknowledge_review(self, asset_id, number, answer_version, state, note):
         if not note.strip() or len(note) > 500 or note.splitlines() != [note] or state not in ('received', 'handled'):
-            raise HubError(400, '진행 상황 또는 결과를 한 줄로 적어 주세요.')
+            raise HubError(400, msg('enter_the_progress_or_result_on_one'))
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             entry = reviews.get(asset_id, {})
             info = round_state(entry)
             if (not info or info['round'] != number or info['state'] not in ('sent', 'acknowledged', 'handled')
                     or (last_sent(entry) or {}).get('answered_at') != answer_version):
-                raise HubError(409, '현재 보낸 검토의 판 번호와 답변 버전을 확인해 주세요.')
+                raise HubError(409, msg('check_the_round_number_and_answer_version'))
             if info['state'] == 'handled' and state == 'received':
-                raise HubError(409, '이미 처리가 끝난 검토입니다.')
+                raise HubError(409, msg('this_review_has_already_been_processed'))
             moment = iso_time()
             if state == 'received':
                 entry['acknowledged_at'], entry['acknowledged_note'] = moment, note
@@ -1317,30 +1643,36 @@ class Hub:
             return public_review(entry)
 
     def ai_send(self, data):
-        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
+        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions', 'resend_at'}
+        resend = 'resend_at' in data
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
         unsent_only = data.get('unsent_only', status in ('pending', 'actionable'))
         ids, expected = data.get('asset_ids'), data.get('review_versions')
         if (data.keys() - args or not isinstance(status, str) or status not in (*STATUSES, 'pending', 'all', 'inbox_reviewed', 'actionable')
                 or any(type(flag) is not bool for flag in (dry_run, mark_sent, unsent_only))
+                or (resend and (mark_sent or dry_run or unsent_only or status != 'all'
+                                or not isinstance(ids, list) or len(ids) != 1
+                                or not isinstance(data['resend_at'], str) or not data['resend_at']))
                 or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
                 or ('asset_ids' in data and (not isinstance(ids, list) or not ids
                                             or any(not isinstance(item, str) for item in ids)))
                 or ('review_versions' in data and not mark_sent)
                 or (mark_sent and (dry_run or target_id is not None or not isinstance(expected, dict) or not expected
                                    or any(value is not None and not isinstance(value, str) for value in expected.values())))):
-            raise HubError(400, 'AI 전달 요청을 확인하세요.')
+            raise HubError(400, msg('check_the_ai_delivery_request'))
         if mark_sent:
             stamped, counts = self.confirm_copied_reviews(expected)
             return dict(ok=True, sent_count=stamped, target_label=None, prompt='', mode='mark_sent', **counts)
         if not self.dispatch_lock.acquire(blocking=False):
-            raise HubError(409, '앞선 AI 전달이 끝난 뒤 다시 시도하세요.')
+            raise HubError(409, msg('wait_for_the_current_ai_delivery_to'))
         try:
             reviews = self.reviews()
             rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None,
                                                     reviews=reviews, include_choice=True)
-                    if row['round_state'] and row['round_state']['deliverable']]
+                    if row['round_state'] and (row['round_state']['state'] in FOLDED
+                                               and row['round_state']['sent_at'] == data['resend_at']
+                                               if resend else row['round_state']['deliverable'])]
             versions = {row['asset_id']: row['updated_at'] for row in rows}
             counts_before = review_counts(reviews)
             remaining_inbox = counts_before['inbox_waiting_count'] if status in ('inbox_reviewed', 'actionable') else 0
@@ -1355,7 +1687,7 @@ class Hub:
             if target_id is None:
                 return dict(result, mode='no_target')
             target = self.bridge.send(target_id, prompt)
-            stamped, counts = self.mark_reviews_sent(versions, reviews)
+            stamped, counts = self.mark_reviews_sent(versions, reviews, resend=resend)
             return {**result, **counts, 'sent_count': len(rows), 'stamped_count': stamped,
                     'target_label': target['label'], 'mode': target['provider']}
         finally:
@@ -1363,7 +1695,7 @@ class Hub:
 
     def review_handoff(self, status, asset_id=None):
         if status not in ('changes', 'hold', 'all'):
-            raise HubError(400, '전달할 리뷰 상태를 확인하세요.')
+            raise HubError(400, msg('check_the_status_of_the_review_to'))
         catalog = self.catalog()
         stored = self.reviews()
         if asset_id is not None:
@@ -1405,9 +1737,9 @@ class Hub:
     def save_image(self, query, body, length, content_type):
         source = self.paths.resolve(query.get('path'), self.paths.edit_roots)
         if source.suffix.lower() not in IMAGES:
-            raise HubError(400, '이미지 파일만 편집할 수 있습니다.')
+            raise HubError(400, msg('only_image_files_can_be_edited'))
         if not source.is_file():
-            raise HubError(404, '원본 이미지 파일이 없습니다.')
+            raise HubError(404, msg('original_image_file_not_found'))
         mode = query.get('mode')
         if mode == 'new_version':
             names = (f'{source.stem}_edit_{i:02d}.png' for i in range(1, 10000))
@@ -1415,19 +1747,19 @@ class Hub:
         elif mode == 'overwrite':
             expected_type = OVERWRITE_TYPES.get(source.suffix.lower())
             if expected_type is None:
-                raise HubError(400, 'PNG, JPEG, WebP 원본만 같은 형식으로 덮어쓸 수 있습니다.')
+                raise HubError(400, msg('only_png_jpeg_and_webp_originals_can_2'))
             if not query.get('version'):
-                raise HubError(400, '덮어쓸 원본 버전을 지정해야 합니다.')
+                raise HubError(400, msg('specify_the_original_version_to_overwrite'))
         else:
-            raise HubError(400, '이미지 저장 방법을 선택하세요.')
+            raise HubError(400, msg('choose_how_to_save_the_image'))
         if content_type != expected_type:
-            raise HubError(400, '저장 형식이 원본 또는 선택한 저장 방법과 일치하지 않습니다.')
+            raise HubError(400, msg('the_output_format_does_not_match_the'))
         with staged_image(source.parent, image_upload(body, length, expected_type)) as temp, self.lock:
             if mode == 'overwrite':
                 if not source.is_file():
-                    raise HubError(404, '원본 이미지 파일이 없습니다.')
+                    raise HubError(404, msg('original_image_file_not_found'))
                 if query['version'] != str(source.stat().st_mtime_ns):
-                    raise HubError(409, '원본 이미지가 변경되었습니다. 새로고침한 뒤 다시 여세요.')
+                    raise HubError(409, msg('the_original_image_changed_refresh_and_reopen'))
                 temp.replace(source)
                 path = source
             else:
@@ -1439,10 +1771,10 @@ class Hub:
         name = safe_name(query.get('filename'))
         ext = Path(name).suffix.lower()
         if ext not in INGEST:
-            raise HubError(415, '이 파일 형식은 가져올 수 없습니다.')
+            raise HubError(415, msg('this_file_type_cannot_be_imported'))
         if query.get('target') == 'inbox':
             if query.get('asset_id'):
-                raise HubError(400, '받은 파일함과 애셋을 동시에 선택할 수 없습니다.')
+                raise HubError(400, msg('you_cannot_select_an_inbox_and_an'))
             batch = safe_name(query.get('batch') or Path(name).stem)
             folder = self.paths.inbox / f'{datetime.now():%Y%m%d}_{batch}'
             roots = self.paths.edit_roots
@@ -1450,19 +1782,19 @@ class Hub:
             ref = query.get('path')
             folder = self.paths.resolve(ref, self.paths.edit_roots)
             if not visible_ref(ref):
-                raise HubError(403, '이 위치에는 파일을 넣을 수 없습니다.')
+                raise HubError(403, msg('files_cannot_be_placed_at_this_location'))
             if not folder.is_dir():
-                raise HubError(404, '가져올 폴더가 없습니다.')
+                raise HubError(404, msg('import_folder_not_found'))
             roots = self.paths.edit_roots
             if self.paths.audio_root and folder.is_relative_to(self.paths.audio_root) and ext not in AUDIO | {'.zip', '.7z'}:
-                raise HubError(415, '오디오 보관함에는 오디오 또는 압축 파일만 넣을 수 있습니다.')
+                raise HubError(415, msg('the_audio_library_accepts_only_audio_files'))
         else:
             asset = self.catalog().asset(query.get('asset_id'))
             subfolder = TARGETS.get(query.get('target'))
             if subfolder is None or not asset.writable:
-                raise HubError(403, '이 위치에는 파일을 넣을 수 없습니다.')
+                raise HubError(403, msg('files_cannot_be_placed_at_this_location'))
             if asset.category == 'SourceAudio' and (ext not in AUDIO | {'.zip', '.7z'} or subfolder not in ('', 'Import')):
-                raise HubError(415, '오디오 애셋에는 오디오 또는 압축 파일만 넣을 수 있습니다.')
+                raise HubError(415, msg('audio_assets_accept_only_audio_files_and'))
             folder = asset.folder / subfolder
             roots = self.paths.edit_roots
         folder = self.paths.resolve(self.paths.rel(folder), roots)
@@ -1475,7 +1807,7 @@ class Hub:
                 while remaining:
                     block = body.read(min(remaining, CHUNK))
                     if not block:
-                        raise HubError(400, '파일 전송이 중단되었습니다.')
+                        raise HubError(400, msg('the_file_transfer_was_interrupted'))
                     output.write(block)
                     remaining -= len(block)
             stem, suffix = os.path.splitext(name)
@@ -1490,7 +1822,7 @@ class Hub:
     def action(self, data):
         action = data.get('action')
         if action not in ('explorer', 'folder', 'open', 'blender'):
-            raise HubError(400, '지원하지 않는 작업입니다.')
+            raise HubError(400, msg('this_action_is_not_supported'))
         ref = data.get('path')
         path = self.paths.resolve(ref) if action == 'blender' else self.paths.media(ref)
         is_dir = path.is_dir()
@@ -1499,11 +1831,11 @@ class Hub:
         can_open = ext in passive or is_text(path)
         if (action == 'blender' and ext != '.blend' or
                 action == 'open' and not can_open or not is_dir and ext not in FILES and not is_text(path)):
-            raise HubError(403, '이 파일 형식으로 작업을 실행할 수 없습니다.')
+            raise HubError(403, msg('this_action_cannot_be_performed_on_this'))
         if not (path.is_file() or action in ('explorer', 'folder') and is_dir):
-            raise HubError(404, '파일 또는 폴더가 없습니다.')
+            raise HubError(404, msg('file_or_folder_not_found'))
         if os.name != 'nt':
-            raise HubError(501, '앱 열기는 Windows에서만 지원됩니다.')
+            raise HubError(501, msg('opening_apps_is_supported_only_on_windows'))
         system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
         if action == 'folder' or action == 'explorer' and is_dir:
             os.startfile(path if is_dir else self.paths.resolve(self.paths.rel(path.parent)))
@@ -1523,29 +1855,29 @@ class Hub:
     def image_info(self, ref, requested_version):
         path = self.paths.media(ref)
         if path.suffix.lower() not in IMAGES:
-            raise HubError(403, '이미지 파일만 검사할 수 있습니다.')
+            raise HubError(403, msg('only_image_files_can_be_inspected'))
         attachment = self.paths.attachment_root(ref)
         roots = (attachment,) if attachment else self.paths.read_roots
         try:
             _, info = checked_path(self.paths, ref, roots)
             if requested_version is not None and requested_version != str(info.st_mtime_ns):
-                raise HubError(409, '이미지가 변경되었습니다. 새로고침한 뒤 다시 확인하세요.')
+                raise HubError(409, msg('the_image_changed_refresh_and_check_it'))
             with open_record(self.paths, ref, info, roots) as handle:
                 return {'header': image_header(handle, path.suffix.lower())}
         except FileNotFoundError as exc:
-            raise HubError(404, '이미지 파일이 없습니다.') from exc
+            raise HubError(404, msg('image_file_not_found')) from exc
 
     def file_context(self, asset_id, ref=None):
         asset = self.catalog().asset(asset_id)
         file = next((item for item in asset.files if item['path'] == ref), None) if ref is not None else None
         if ref is not None and file is None:
-            raise HubError(403, '선택한 애셋의 등록 파일이 아닙니다.')
+            raise HubError(403, msg('this_file_is_not_registered_to_the'))
         item = self.paths.media(ref) if file else self.paths.resolve(self.paths.rel(asset.folder))
         if not (item.is_file() if file else item.is_dir()):
-            raise HubError(404, '파일 또는 폴더가 없습니다.')
+            raise HubError(404, msg('file_or_folder_not_found'))
         primary = None if file else next((candidate for candidate in asset.files if candidate['kind'] != 'support'), asset.files[0])
         return dict(absolute=str(item), relative=self.paths.rel(item), primary=primary,
-                    unreal=sorted({link['path'] for link in asset.links}))
+                    engine_paths=sorted({link['path'] for link in asset.links}))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1575,7 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, status, value, **headers):
         data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        self.send_common(status, 'application/json; charset=utf-8', len(data), **headers)
+        self.send_common(status, 'application/json; charset=utf-8', len(data), X_Asset_Hub_Build=STARTED_BUILD, **headers)
         if self.command != 'HEAD':
             self.wfile.write(data)
 
@@ -1590,37 +1922,37 @@ class Handler(BaseHTTPRequestHandler):
         if (self.client_address[0] not in ('127.0.0.1', '::1') or not _allowed_host(req_host, self.server.server_port) or
                 origin not in (None, f'http://{req_host}', f'https://{req_host}') or
                 (not top_nav and fetch_site in ('cross-site', 'same-site'))):
-            raise HubError(403, '이 주소는 루프백에서만 사용할 수 있습니다.')
+            raise HubError(403, msg('this_address_can_only_be_used_from'))
         if self.command in ('POST', 'DELETE') and self.headers.get('X-Asset-Hub') != '1':
-            raise HubError(403, '허브에서 보낸 요청만 허용됩니다.')
+            raise HubError(403, msg('only_requests_from_the_hub_are_allowed'))
 
     def length(self, maximum):
         lengths = self.headers.get_all('Content-Length', [])
         if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,12}', lengths[0]):
-            raise HubError(411, '올바른 전송 길이가 필요합니다.')
+            raise HubError(411, msg('a_valid_transfer_length_is_required'))
         length = int(lengths[0])
         if length > maximum:
-            raise HubError(413, '파일 또는 요청이 너무 큽니다.')
+            raise HubError(413, msg('the_file_or_request_is_too_large'))
         if not length:
-            raise HubError(400, '빈 요청은 처리할 수 없습니다.')
+            raise HubError(400, msg('empty_requests_cannot_be_processed'))
         return length
 
     def read_body(self):
         if self.headers.get_content_type() != 'application/json':
-            raise HubError(415, 'JSON 요청이 필요합니다.')
+            raise HubError(415, msg('a_json_request_is_required'))
         try:
             value = json.loads(self.rfile.read(self.length(256 * 1024)))
         except ValueError as exc:
-            raise HubError(400, 'JSON 형식을 확인하세요.') from exc
+            raise HubError(400, msg('check_the_json_format')) from exc
         if not isinstance(value, dict):
-            raise HubError(400, 'JSON 객체가 필요합니다.')
+            raise HubError(400, msg('a_json_object_is_required'))
         return value
 
     def serve_file(self, path, attachment=False):
         try:
             file = path.open('rb')
         except (FileNotFoundError, IsADirectoryError, PermissionError) as exc:
-            raise HubError(404, '파일이 없습니다.') from exc
+            raise HubError(404, msg('file_not_found_2')) from exc
         with file:
             info = os.fstat(file.fileno())
             size = info.st_size
@@ -1664,7 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
     def export_zip(self, hub, data):
         tools = hub.file_tools
         if not tools.zip_busy.acquire(blocking=False):
-            raise HubError(409, '앞선 ZIP 내보내기가 진행 중입니다.')
+            raise HubError(409, msg('a_zip_export_is_already_in_progress'))
         try:
             with tools.build_zip(hub.catalog(physical='file_paths' in data), data) as archive:
                 length = archive.tell()
@@ -1680,10 +2012,13 @@ class Handler(BaseHTTPRequestHandler):
             self.check_client()
             updater = getattr(self.server, 'updater', None)
             path = urlsplit(self.path).path
+            if path == '/api/build' and self.command in ('GET', 'HEAD'):
+                self.send_json(200, {'started': STARTED_BUILD, 'current': build_token()})
+                return
             if path.startswith('/api/update'):
                 if self.command in ('GET', 'HEAD') and path == '/api/update':
                     status = updater.status() if updater else dict(version=version(), auto=False, eligible=False,
-                        error=getattr(self.server, 'update_disabled', ''), update=None)
+                        error=update_issue(getattr(self.server, 'update_disabled', None)), update=None)
                     self.send_json(200, status)
                     return
                 if updater and self.command == 'POST':
@@ -1697,23 +2032,23 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/update/install':
                         self.send_json(202, updater.request())
                         return
-                raise HubError(404, '주소를 찾을 수 없습니다.')
+                raise HubError(404, msg('address_not_found'))
             if updater and self.command in ('POST', 'DELETE'):
                 with updater.writing():
                     self.route()
             else:
                 self.route()
         except HubError as exc:
-            self.send_json(exc.status, {'error': str(exc)})
+            self.send_json(exc.status, {'error': exc.message})
         except UpdateError as exc:
-            self.send_json(409, {'error': str(exc)})
+            self.send_json(409, {'error': exc.message})
         except (ConnectionError, TimeoutError):
             return
         except ValueError:
-            self.send_json(400, {'error': '요청 값 또는 데이터 형식이 올바르지 않습니다.'})
+            self.send_json(400, {'error': msg('the_request_value_or_data_format_is')})
         except OSError as exc:
             self.log_error('Local file operation failed: %s', exc)
-            self.send_json(500, {'error': '프로그램 설정을 읽거나 쓸 수 없습니다.'})
+            self.send_json(500, {'error': msg('could_not_read_or_write_the_program')})
 
     def route(self):
         try:
@@ -1723,31 +2058,46 @@ class Handler(BaseHTTPRequestHandler):
             hub = self.server.hub
             if self.command == 'DELETE':
                 if path == '/api/thumb-cache':
-                    self.send_json(200, {'removed': hub.thumbs.clear_thumbs()})
+                    self.send_json(200, {'removed': hub.clear_cache()})
                 elif path == '/api/review-attachment':
                     self.send_json(200, hub.change_attachment(query, delete=True))
                 else:
-                    raise HubError(404, '주소를 찾을 수 없습니다.')
+                    raise HubError(404, msg('address_not_found'))
             elif self.command == 'POST':
                 if path == '/api/thumb':
                     if self.headers.get_content_type() != 'image/png':
-                        raise HubError(415, 'PNG 요청이 필요합니다.')
+                        raise HubError(415, msg('a_png_request_is_required'))
                     ref, stamp = query.get('path'), query.get('v')
                     if not stamp:
-                        raise HubError(400, '원본 버전을 지정하세요.')
+                        raise HubError(400, msg('specify_the_original_version'))
                     _, _, key = hub.thumb_source(ref, stamp, write=True)
                     length = self.length(MAX_THUMB)
                     data = self.rfile.read(length)
                     with hub.thumbs.lock:
                         _, _, current = hub.thumb_source(ref, stamp, write=True)
                         if key != current:
-                            raise HubError(409, '원본이 변경되었습니다. 새로고침하세요.')
+                            raise HubError(409, msg('the_original_changed_refresh_and_try_again'))
                         if len(data) != length or not hub.thumbs.put_thumb(key, data, valid_png):
-                            raise HubError(400, '올바른 썸네일 PNG를 전송하세요.')
+                            raise HubError(400, msg('send_a_valid_png_thumbnail'))
                     self.send_json(201, {'cached': True})
+                elif path == '/api/settings/taste':
+                    self.send_json(200, hub.save_taste_settings(self.read_body()))
+                elif path == '/api/settings/taste/open':
+                    self.read_body()
+                    self.send_json(200, hub.open_taste_folder())
+                elif path == '/api/settings/languages':
+                    self.send_json(201, hub.languages.create(self.read_body()))
+                elif path == '/api/settings/languages/export':
+                    self.send_json(200, hub.languages.export(self.read_body()))
+                elif path == '/api/settings/languages/open':
+                    self.read_body()
+                    self.send_json(200, hub.open_language_folder())
                 elif path == '/api/review':
-                    record, counts = hub.save_review(self.read_body())
-                    self.send_json(200, public_review(record), X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
+                    record, counts, warning = hub.save_review(self.read_body())
+                    response = public_review(record)
+                    if warning:
+                        response['warning'] = warning
+                    self.send_json(200, response, X_Asset_Hub_Unsent_Count=str(counts['unsent_count']),
                                    X_Asset_Hub_Pending_Count=str(counts['pending_count']),
                                    X_Asset_Hub_Inbox_Count=str(counts['inbox_count']),
                                    X_Asset_Hub_Inbox_Waiting_Count=str(counts['inbox_waiting_count']),
@@ -1763,7 +2113,7 @@ class Handler(BaseHTTPRequestHandler):
                     if items is None and 'asset_ids' in body:
                         ids = body.get('asset_ids')
                         if not isinstance(ids, list):
-                            raise HubError(400, '애셋 목록 형식을 확인하세요.')
+                            raise HubError(400, msg('check_the_asset_list_format'))
                         fields = {key: body[key] for key in (*REQUEST_FILE_FIELDS, *REQUEST_CHOICE_FIELDS) if key in body}
                         items = [dict(asset_id=item, summary=body.get('summary', ''), **fields) for item in ids]
                     self.send_json(200, hub.request_reviews(items))
@@ -1788,14 +2138,14 @@ class Handler(BaseHTTPRequestHandler):
                     data = self.read_body()
                     busy = hub.file_tools.duplicate_busy
                     if not busy.acquire(blocking=False):
-                        raise HubError(409, '앞선 중복 검사가 진행 중입니다.')
+                        raise HubError(409, msg('a_duplicate_check_is_already_in_progress'))
                     try:
                         self.send_json(200, hub.file_tools.duplicates(hub.catalog(physical='file_paths' in data), data))
                     finally:
                         busy.release()
                 elif path == '/api/upload':
                     if self.headers.get_content_type() != 'application/octet-stream':
-                        raise HubError(415, '바이너리 파일 요청이 필요합니다.')
+                        raise HubError(415, msg('a_binary_file_request_is_required'))
                     self.send_json(201, hub.upload(query, self.rfile, self.length(MAX_UPLOAD)))
                 elif path == '/api/save-markup':
                     self.send_json(201, hub.save_attachment(query, self.rfile, self.length(MAX_IMAGE),
@@ -1809,21 +2159,21 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/action':
                     self.send_json(200, hub.action(self.read_body()))
                 else:
-                    raise HubError(404, '주소를 찾을 수 없습니다.')
+                    raise HubError(404, msg('address_not_found'))
             elif path in STATIC:
                 self.serve_file(HOME / 'static' / STATIC[path])
             elif path == '/api/file' or path.startswith('/api/file/'):
                 ref = query.get('path') if path == '/api/file' else unquote(path.removeprefix('/api/file/'))
                 file = hub.paths.media(ref)
                 if file.suffix.lower() not in FILES and not is_text(file):
-                    raise HubError(403, '이 파일 형식은 제공하지 않습니다.')
+                    raise HubError(403, msg('this_file_type_cannot_be_served'))
                 self.serve_file(file, file.suffix.lower() not in BROWSER_MEDIA)
             elif path in ('/api/text', '/api/audio-info'):
                 file = hub.paths.media(query.get('path'))
                 if not (is_text(file) if path == '/api/text' else file.suffix.lower() in AUDIO):
-                    raise HubError(403, '이 파일 형식은 제공하지 않습니다.')
+                    raise HubError(403, msg('this_file_type_cannot_be_served'))
                 if not file.is_file():
-                    raise HubError(404, '파일이 없습니다.')
+                    raise HubError(404, msg('file_not_found_2'))
                 if path == '/api/text':
                     self.send_json(200, text_preview(file))
                 else:
@@ -1831,28 +2181,31 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ('/api/image-info', '/api/image-meta'):
                 self.send_json(200, hub.image_info(query.get('path'), query.get('version')))
             elif path == '/api/tree':
-                self.send_json(200, hub.tree())
+                self.send_json(200, hub.inventory().tree())
             elif path == '/api/review-picture':
                 ref = query.get('path')
                 relative_parts(ref)
-                file = hub.browser().files.get(ref)
+                node = hub.browser().live_folder(ref.rpartition('/')[0] or '.', False)
+                file = next((row for row in node.files if row['path'] == ref), None)
                 if file is None:
-                    raise HubError(404, '보관함에서 검토 파일을 찾지 못했습니다.')
+                    raise HubError(404, msg('could_not_find_the_review_file_in'))
                 self.send_json(200, file)
             elif path == '/api/folder-filter-index':
                 self.send_json(200, [dict(path=file['path'], folder=file['folder'], kind=file['kind'],
                                           asset_id=file['asset_id'], stages=file['stages'])
-                                     for file in hub.browser().files.values()])
+                                     for file in hub.browser(fresh=True).files.values()])
             elif path == '/api/folder':
                 mode = query.get('recursive', '0')
                 if mode not in ('0', '1'):
-                    raise HubError(400, '하위 폴더 범위를 확인하세요.')
-                self.send_json(200, hub.browser().folder(query.get('path', ''), mode == '1', hub.reviews(), hub.thumbs.keys()))
+                    raise HubError(400, msg('check_the_subfolder_scope'))
+                ref, recursive = query.get('path', ''), mode == '1'
+                browser = hub.browser(fresh=recursive and ref in ('', 'all'))
+                self.send_json(200, browser.folder(ref, recursive, hub.reviews(), hub.thumbs.keys()))
             elif path == '/api/recent':
                 limit = query.get('limit', '80')
                 if not re.fullmatch(r'[0-9]{1,3}', limit) or not 1 <= int(limit) <= 500:
-                    raise HubError(400, '최근 수정 파일 수는 1~500으로 입력하세요.')
-                self.send_json(200, hub.browser().recent(int(limit), query.get('kind'), query.get('root'),
+                    raise HubError(400, msg('enter_a_recently_modified_file_count_between'))
+                self.send_json(200, hub.browser(fresh=True).recent(int(limit), query.get('kind'), query.get('root'),
                                                         hub.reviews(), hub.thumbs.keys()))
             elif path == '/api/thumb':
                 data = hub.thumbnail(query.get('path'), query.get('v'))
@@ -1869,6 +2222,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, hub.organization.read())
             elif path == '/api/config':
                 self.send_json(200, hub.config())
+            elif path == '/api/settings/taste':
+                self.send_json(200, hub.taste_settings())
+            elif path == '/api/settings/languages':
+                self.send_json(200, hub.languages.listing(query.get('selected')))
             elif path == '/api/file-context':
                 self.send_json(200, hub.file_context(query.get('id'), query.get('path')))
             elif path == '/api/catalog/signature':
@@ -1876,17 +2233,17 @@ class Handler(BaseHTTPRequestHandler):
                     path = hub.review_path(read=True)
                     revision = path.stat().st_mtime_ns if path.exists() else None
                     counts = review_counts(hub.read_reviews())
-                self.send_json(200, {**catalog_signature(hub.paths), **counts, 'review_revision': str(revision)})
+                self.send_json(200, {**hub.inventory().report, **counts, 'review_revision': str(revision)})
             elif path == '/api/assets':
-                catalog = hub.catalog(refresh=query.get('refresh') != '0')
+                catalog = hub.catalog(fresh=True)
                 reviews = hub.reviews()
                 self.send_json(200, dict(assets=[a.summary(reviews.get(a.id, {})) for a in catalog.assets.values()],
                                          counts=catalog.counts(), folder_tree=catalog.folder_tree, signature=catalog.signature,
-                                         ue_sync=catalog.sync_status, warnings=catalog.warnings, **hub.config(),
-                                         **review_counts(reviews)))
+                                         warnings=hub.catalog_warnings(catalog), **hub.config(), **review_counts(reviews),
+                                         **({'engine_sync': catalog.engine_sync} if catalog.engine_sync is not None else {})))
             elif path == '/api/asset':
                 asset_id = query.get('id')
-                self.send_json(200, hub.catalog().detail(asset_id, hub.reviews().get(asset_id, {})))
+                self.send_json(200, hub.asset_detail(asset_id))
             elif path == '/api/ai/status':
                 self.send_json(200, hub.ai_status())
             elif path == '/api/ai/mcp-config':
@@ -1899,6 +2256,13 @@ class Handler(BaseHTTPRequestHandler):
                 reviews = hub.reviews()
                 self.send_json(200, dict(items=hub.review_inbox_rows(query.get('scope', 'all'), reviews=reviews),
                                          **review_counts(reviews)))
+            elif path == '/api/review-queue':
+                reviews = hub.reviews()
+                self.send_json(200, dict(items=hub.review_inbox_rows(reviews=reviews, queue=True),
+                                         **review_counts(reviews)))
+            elif path == '/api/review-deliveries':
+                reviews = hub.reviews()
+                self.send_json(200, dict(reviews=hub.delivered_reviews(reviews), **review_counts(reviews)))
             elif path == '/api/reviews/pending':
                 self.send_json(200, {k: public_review(v) for k, v in sorted(hub.reviews().items())
                                      if v.get('status') == 'changes' and review_request_state(v) != 'waiting'})
@@ -1907,23 +2271,25 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/review':
                 record = hub.reviews().get(query.get('id'))
                 self.send_json(200, public_review(record) if record is not None else {})
-            elif path == '/api/ue-sync':
-                catalog = hub.catalog(refresh=True)
-                self.send_json(200, dict(status=catalog.sync_status, content_paths_present=catalog.sync_status in ('ready', 'invalid'),
-                                         assets={a.id: a.links for a in catalog.assets.values() if a.links}, warnings=catalog.warnings))
+            elif path == '/api/engine-sync' and hub.paths.adapter:
+                catalog = hub.catalog(fresh=True)
+                registry = {'registry_present': catalog.engine_sync in ('ready', 'invalid')} if hub.paths.qa_root else {}
+                self.send_json(200, dict(status=catalog.engine_sync, **registry,
+                                         assets={a.id: catalog.links(a) for a in catalog.assets.values() if a.links},
+                                         warnings=hub.catalog_warnings(catalog)))
             else:
-                raise HubError(404, '주소를 찾을 수 없습니다.')
+                raise HubError(404, msg('address_not_found'))
         except HubError as exc:
-            self.send_json(exc.status, {'error': str(exc)})
+            self.send_json(exc.status, {'error': exc.message})
         except (ConnectionError, TimeoutError):
             return
         except ThumbnailLocationError:
-            self.send_json(403, {'error': '썸네일 캐시는 실제 저장소 폴더여야 합니다.'})
+            self.send_json(403, {'error': msg('the_thumbnail_cache_must_be_a_real')})
         except ValueError:
-            self.send_json(400, {'error': '요청 값 또는 데이터 형식이 올바르지 않습니다.'})
+            self.send_json(400, {'error': msg('the_request_value_or_data_format_is')})
         except OSError as exc:
             self.log_error('Local file operation failed: %s', exc)
-            self.send_json(500, {'error': '프로젝트 파일을 읽거나 쓸 수 없습니다. 실행 창을 확인하세요.'})
+            self.send_json(500, {'error': msg('could_not_read_or_write_project_files')})
 
     do_GET = do_HEAD = do_POST = do_DELETE = dispatch
 
@@ -2011,7 +2377,7 @@ def main():
 
         state = UpdateState(server.hub.paths.state_dir)
         if os.environ.get('ASSETHUB_UPDATES_DISABLED') == '1':
-            server.update_disabled = state.data.get('error') or '이전 버전으로 실행 중입니다. 설치 상태를 확인해 주세요.'
+            server.update_disabled = state.data.get('error') or msg('running_the_previous_version_check_the_installation')
         else:
             server.updater = UpdateWorker(state, queue_restart)
             Thread(target=server.updater.run, daemon=True).start()

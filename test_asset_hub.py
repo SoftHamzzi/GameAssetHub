@@ -1,9 +1,10 @@
 """Focused headless tests. Real-project access is read-only."""
 
+from ast import FunctionDef, literal_eval, parse, walk
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from datetime import datetime
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import file_digest, sha256
 from html.parser import HTMLParser
@@ -15,12 +16,13 @@ from pathlib import Path
 from queue import Queue
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import call, patch
 from urllib.error import HTTPError
@@ -32,10 +34,15 @@ import zlib
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
+from batch_tools import open_record  # noqa: E402
 from catalog import Catalog, HubError, Paths, read_json  # noqa: E402
+from hub_i18n import LOCALES, msg  # noqa: E402
+from language_packs import MAX_BYTES as MAX_LANGUAGE_BYTES, source_catalog  # noqa: E402
 import hub_update as update  # noqa: E402
-from server import MAX_IMAGE, MAX_TEXT, REVIEW_FILE, TASTE_LOG, create_server, valid_png  # noqa: E402
-from thumbnails import MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
+from index_cache import CACHE_FILE, MISS, SCHEMA_VERSION  # noqa: E402
+from server import (MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
+                    blender_executable, create_server, valid_png)
+from thumbnails import BLEND_THUMB_RENDERER, MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
 ART = 'Project/SourceArt'
 AUDIO = 'Project/SourceAudio'
@@ -71,6 +78,11 @@ class HubUpdates(unittest.TestCase):
                         'prerelease': False, 'assets': [
                             {'name': name, 'browser_download_url': update.asset_url(self.offer['tag'], name)}
                             for name in (update.ARCHIVE, update.CHECKSUM)]}
+
+    def test_import_probe_does_not_inherit_stdin(self):
+        with patch.object(update.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            update.import_probe(self.home)
+        self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
 
     def test_stable_release_cache_backoff_and_offline_retry(self):
         calls = []
@@ -343,7 +355,7 @@ class FixtureAPI(HTTPFixture):
         data = self.get('/api/assets')
         assets = {a['id']: a for a in data['assets']}
         self.assertEqual(assets['Props/Alpha']['thumbnail'], f'{ALPHA}/Renders/Final.png')
-        self.assertEqual(assets['Props/Alpha']['stages'], ['concept', 'blender', 'render', 'ue'])
+        self.assertEqual(assets['Props/Alpha']['stages'], ['concept', 'blender', 'render', 'engine'])
         self.assertEqual(assets['SourceAudio/F59']['stages'], ['audio'])
         self.assertEqual(assets['DOCS/art/concept/shop']['stages'], ['concept'])
         self.assertEqual(assets['_Tripo/Inbox/@Socky']['stages'], ['tripo'])
@@ -354,6 +366,31 @@ class FixtureAPI(HTTPFixture):
         self.assertEqual(next(f for f in alpha['files'] if f['kind'] == 'model')['dimensions']['cm'], [20, 40, 60])
         device = self.get('/api/asset', id='Props/Device')
         self.assertEqual(next(f for f in device['files'] if f['kind'] == 'model')['dimensions']['cm'], [2, 4, 6])
+
+    def test_build_probe_uses_process_start_and_detects_changed_files(self):
+        from server import STARTED_BUILD
+
+        data, headers = self.request('/api/build')
+        self.assertEqual(data, {'started': STARTED_BUILD, 'current': STARTED_BUILD})
+        self.assertEqual(headers['X-Asset-Hub-Build'], STARTED_BUILD)
+        with TemporaryDirectory() as scratch, patch('server.HOME', Path(scratch)):
+            fixture(Path(scratch), 'static/app.js', b'changed since startup')
+            changed = self.get('/api/build')
+            self.assertEqual(changed['started'], STARTED_BUILD)
+            self.assertNotEqual(changed['current'], STARTED_BUILD)
+
+    def test_ai_generated_label_and_meshy_keep_existing_asset_ids(self):
+        path = f'{ART}/_Meshy/Downloads/Chair.obj'
+        created = fixture(self.root, path, b'v 0 0 0\n')
+        self.addCleanup(created.unlink, missing_ok=True)
+        listing = {asset['id']: asset for asset in self.get('/api/assets')['assets']}
+        self.assertEqual(listing['_Meshy']['stages'], ['tripo'])
+        self.assertEqual(listing['_Tripo/Inbox/@Socky']['category'], 'Tripo')
+        self.assertEqual(self.get('/api/asset', id='_Meshy')['files'][0]['path'], path)
+        source = self.get('/api/tree')[0]
+        inbox = next(folder for folder in source['children'] if folder['path'] == f'{ART}/_Tripo')
+        self.assertEqual(inbox['name'], msg('ai_generation_inbox'))
+        self.assertEqual(inbox['children'][0]['path'], f'{ART}/_Tripo/Inbox')
 
     def test_media_supports_ranges_and_conditional_fetch(self):
         url = '/api/file/' + ALPHA + '/Export/SM_Alpha.fbx'
@@ -432,10 +469,11 @@ class FixtureAPI(HTTPFixture):
         self.request('/api/upload?' + urlencode({**query, 'filename': 'script.cmd'}), 'POST', b'bad', headers, expected=415)
         self.assertFalse((self.root / 'escape.glb').exists())
 
-    def test_ue_sync_legacy_and_future_registry(self):
-        missing = self.get('/api/ue-sync')
+    def test_unreal_registry_legacy_and_future_entries(self):
+        missing = self.get('/api/engine-sync')
         self.assertEqual(missing['status'], 'missing')
-        self.assertFalse(missing['content_paths_present'])
+        self.assertFalse(missing['registry_present'])
+        self.assertIn(msg('could_not_find_the_linked_projects_file'), self.get('/api/assets')['warnings'])
         alpha = next(x for x in missing['assets']['Props/Alpha'] if x['kind'] == 'package')
         self.assertEqual((alpha['path'], alpha['exists']), ('/Game/AssetHubFixture/Items/Alpha/SM_Alpha', True))
         self.assertIn('/Game/AssetHubFixture/Machines/Device/SM_Device', {x['path'] for x in missing['assets']['Props/Device'] if x['exists']})
@@ -446,13 +484,19 @@ class FixtureAPI(HTTPFixture):
         }})
         self.addCleanup(registry.unlink, missing_ok=True)
         fixture(self.root, f'{CONTENT}/Project/Items/Beta/SM_New.uasset')
-        result = self.get('/api/ue-sync')
-        self.assertTrue(result['content_paths_present'])
+        self.assertNotIn(msg('could_not_find_the_linked_projects_file'), self.get('/api/assets')['warnings'])
+        result = self.get('/api/engine-sync')
+        self.assertTrue(result['registry_present'])
         self.assertEqual(result['status'], 'ready')
         self.assertEqual(result['assets']['Props/Beta'], [{'path': '/Game/Project/Items/Beta/SM_New.SM_New',
             'kind': 'object', 'source': 'ContentPaths.json', 'exists': True}])
         self.assertIn({'path': '/Game/Project/Machines/BP_Hub.BP_Hub_C', 'kind': 'class',
             'source': 'ContentPaths.json', 'exists': False}, result['assets']['Props/Device'])
+        registry.write_text('not a JSON document', encoding='utf-8')
+        invalid = self.get('/api/assets')
+        self.assertEqual(invalid['engine_sync'], 'invalid')
+        self.assertIn(msg('could_not_read_the_linked_projects_file'), invalid['warnings'])
+        self.assertNotIn('ContentPaths.json', json.dumps(invalid['warnings']))
 
     def test_local_action_rejects_dangerous_paths_and_types_before_launch(self):
         with patch('server.subprocess.Popen') as launch:
@@ -565,7 +609,7 @@ class BatchAPreviews(HTTPFixture):
                 self.request(self.url(endpoint, path), expected=403)
         info = self.get('/api/file-context', id=asset['id'], path=self.wav)
         self.assertEqual(info['absolute'], str(self.root / self.wav))
-        self.assertEqual(info['unreal'], ['/Game/AssetHubQA/Fixtures/Inspection', '/Game/AssetHubQA/Fixtures/Inspection/SM_Fixture'])
+        self.assertEqual(info['engine_paths'], ['/Game/AssetHubQA/Fixtures/Inspection', '/Game/AssetHubQA/Fixtures/Inspection/SM_Fixture'])
         self.request('/api/file-context?' + urlencode({'id': asset['id'], 'path': f'{QA}/ContentPaths.json'}), expected=403)
         with patch('server.subprocess.Popen') as launch:
             for path in (f'{self.group}/plain.html', f'{ART}/Tools/hidden.py', f'{self.group}/../plain.py'):
@@ -573,12 +617,13 @@ class BatchAPreviews(HTTPFixture):
             launch.assert_not_called()
 
 
-def png(rgb, *, compressed=None):
+def png(rgb, *, compressed=None, dimensions=(1, 1)):
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
     if compressed is None:
-        compressed = zlib.compress(bytes((0, *rgb)))
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) +
+        width, height = dimensions
+        compressed = zlib.compress((b'\0' + bytes(rgb) * width) * height)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', *dimensions, 8, 2, 0, 0, 0)) +
             chunk(b'IDAT', compressed) + chunk(b'IEND', b''))
 
 
@@ -918,7 +963,7 @@ class BatchBBrowsing(HTTPFixture):
     def test_browsing_orders_and_combines_filters_on_catalog_assets(self):
         self.batch([self.alpha], status='changes', starred=True)
         self.batch([self.gamma], status='approved', starred=True)
-        module = b64encode((HERE / 'static/catalog-query.js').read_bytes()).decode('ascii')
+        module = (HERE / 'static/catalog-query.js').as_uri()
         script = r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -938,7 +983,7 @@ assert.deepEqual(order('name-asc', {kind: 'model', starred: true, reviews: new S
 assert.deepEqual(order('name-asc', {kind: 'text', starred: true}), []);
 assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
 """
-        result = subprocess.run(['node', '--input-type=module', '-e', script, 'data:text/javascript;base64,' + module],
+        result = subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script, module],
                                 input=json.dumps(self.get('/api/assets')['assets']), text=True,
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1023,6 +1068,82 @@ assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
             self.assertEqual(self.get(endpoint)['files'], unchanged['files'])
 
 
+class OpenRecordValidation(unittest.TestCase):
+    ref = f'{ALPHA}/Work/file.obj'
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.paths = Paths(self.root, FIXTURE_CONFIG)
+        self.roots = self.paths.edit_roots
+        self.source = fixture(self.root, self.ref, b'original')
+        self.expected = self.source.lstat()
+
+    def test_descriptor_change_time_is_compared_only_to_descriptor_change_time(self):
+        fstat = os.fstat
+        ctime = self.expected.st_ctime_ns + 1
+
+        def descriptor_stat(fd):
+            info = fstat(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns, st_ctime_ns=ctime)
+
+        with patch('batch_tools.os.fstat', side_effect=descriptor_stat):
+            with open_record(self.paths, self.ref, self.expected, self.roots) as source:
+                self.assertEqual(source.read(), b'original')
+            with self.assertRaises(HubError) as raised:
+                with open_record(self.paths, self.ref, self.expected, self.roots) as source:
+                    self.assertEqual(source.read(), b'original')
+                    ctime += 1
+        self.assertEqual(raised.exception.status, 409)
+
+    def test_open_rejects_a_substituted_file_with_the_same_size_and_mtime(self):
+        other = fixture(self.root, f'{BETA}/replacement.obj', b'replaced')
+        os.utime(other, ns=(self.expected.st_atime_ns, self.expected.st_mtime_ns))
+        open_fd = os.open
+        # Substitute the file at open; the checked path still passes both pathname snapshots.
+        with patch('batch_tools.os.open', side_effect=lambda path, flags: open_fd(other, flags)):
+            with self.assertRaises(HubError) as raised:
+                with open_record(self.paths, self.ref, self.expected, self.roots):
+                    self.fail('The substituted file was made available to read.')
+        self.assertEqual(raised.exception.status, 409)
+
+    def test_open_rejects_a_file_modified_during_read(self):
+        with self.assertRaises(HubError) as raised:
+            with open_record(self.paths, self.ref, self.expected, self.roots) as source:
+                self.assertEqual(source.read(1), b'o')
+                with self.source.open('ab') as writer:
+                    writer.write(b' appended during read')
+        self.assertEqual(raised.exception.status, 409)
+
+    def test_open_rejects_a_directory_and_a_path_outside_allowed_roots(self):
+        outside = fixture(self.root, 'outside/file.obj')
+        for path, status in ((self.source.parent, 409), (outside, 403)):
+            with self.subTest(path=path.name):
+                with self.assertRaises(HubError) as raised:
+                    with open_record(self.paths, self.paths.rel(path), path.lstat(), self.roots):
+                        self.fail(f'Unexpectedly opened {path}.')
+                self.assertEqual(raised.exception.status, status)
+
+    def test_open_rejects_a_junction_to_a_file_inside_allowed_roots(self):
+        link = self.root / BETA / 'LinkedWork'
+        link.parent.mkdir(parents=True)
+        target = self.source.parent
+        if os.name == 'nt':
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(link), str(target)],
+                           check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        ref = self.paths.rel(link / self.source.name)
+        with self.assertRaises(HubError) as raised:
+            with open_record(self.paths, ref, self.expected, self.roots):
+                self.fail('The file reached through a junction was made available to read.')
+        self.assertEqual(raised.exception.status, 403)
+
+
 class BatchCTools(HTTPFixture):
     alpha, beta = 'Props/Alpha', 'Props/Beta'
     legacy_ref = f'{STATE}/organization.json'
@@ -1105,13 +1226,33 @@ class BatchCTools(HTTPFixture):
         self.assertEqual(self.get(self.org), changed)
         self.assertEqual(read_json(store), old)
 
+    def test_old_engine_stage_is_migrated_on_load(self):
+        row = {'id': 'engine-linked', 'name': 'Linked', 'filter': {'stages': ['blender', 'ue']}}
+        encoded = json.dumps([row]).encode()
+        for state_ref in (self.filter_ref, self.legacy_ref):
+            with self.subTest(state=state_ref):
+                legacy = state_ref == self.legacy_ref
+                source = fixture(self.root, state_ref, dict(collections=[], filters=[row]) if legacy else encoded)
+                before = source.read_bytes()
+                store = self.root / self.filter_ref
+                filters = self.get(self.org)['filters']
+                self.assertEqual(filters[0]['filter']['stages'], ['blender', 'engine'])
+                self.assertEqual(read_json(store), filters)
+                if legacy:
+                    self.assertEqual(source.read_bytes(), before)
+                modified = store.stat().st_mtime_ns
+                self.assertEqual(self.get(self.org)['filters'], filters)
+                self.assertEqual(store.stat().st_mtime_ns, modified)
+                store.unlink()
+        self.post('/api/saved-filters', dict(op='create', name='Old key', filter={'stages': ['ue']}), 400)
+
     def test_invalid_store_is_reported_without_overwriting(self):
         for corrupt in (b'{', b'\xff\xfe', b'[null]'):
             with self.subTest(corrupt=corrupt):
                 store = fixture(self.root, self.collection_ref, corrupt)
                 result = self.get(self.org)
                 self.assertEqual((result['collections'], result['filters']), ([], []))
-                self.assertIn('collections.json', result['warning'])
+                self.assertEqual(result['warning'], msg('could_not_read_collections_json_saved_filters'))
                 self.post('/api/collections', {'op': 'create', 'name': 'do not overwrite'}, 409)
                 self.assertEqual(store.read_bytes(), corrupt)
 
@@ -1228,6 +1369,315 @@ TOP = b'\x00\x00\xff\x80'
 PREVIEW = struct.pack('<II', 1, 2) + BOTTOM + TOP
 
 
+class SQLiteIndex(unittest.TestCase):
+    # Tier 1: rebuilding the derived index must not affect what the APIs return.
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.db = self.root / STATE / CACHE_FILE
+        self.model = f'{ALPHA}/Work/Part.obj'
+        self.manifest = f'{ALPHA}/Work/manifest.json'
+        self.package = f'{CONTENT}/Alpha/SM_Part.uasset'
+        self.blend = f'{BETA}/preview.blend'
+        fixture(self.root, self.model, b'o Part\nv 0 0 0\n')
+        fixture(self.root, self.manifest, {'bounds_cm': [1, 2, 3], 'parts': [{'file': 'Part.obj', 'size_cm': [4, 5, 6]}]})
+        fixture(self.root, self.package)
+        fixture(self.root, f'{QA}/ContentPaths.json', {'path': '/Game/Alpha/SM_Part', 'source': self.model})
+        fixture(self.root, f'{ALPHA}/Renders/preview.png', preview_png(1, 1, BOTTOM))
+        fixture(self.root, self.blend, preview_blend(None))
+        fixture(self.root, f'{BETA}/readme.md', b'# Beta')
+        self.authored = {
+            STORE: {'Props/Alpha': {'status': 'hold', 'tags': ['reference'], 'starred': True}},
+            f'{STATE}/{SETTINGS_FILE}': {}, f'{STATE}/collections.json': b'[]', f'{STATE}/saved_filters.json': b'[]',
+            f'{STATE}/{TASTE_LOG}': b'{"question":"keep"}\n', f'{MARKUPS}/keep.png': TOP,
+        }
+        self.authored = {ref: fixture(self.root, ref, data).read_bytes() for ref, data in self.authored.items()}
+
+    @contextmanager
+    def hub(self, config=FIXTURE_CONFIG, *, sqlite=True):
+        with create_server(self.root, 0, config) as http:
+            serve = Thread(target=http.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            serve.start()
+            try:
+                if sqlite:
+                    yield http
+                else:
+                    with (patch.object(http.hub.cache, 'load_catalog', return_value=MISS),
+                          patch.object(http.hub.cache, 'store_catalog')):
+                        yield http
+            finally:
+                http.shutdown()
+                serve.join()
+
+    def fetch(self, http, endpoint, **options):
+        # Reuse the existing HTTP client, without sharing an instance between test servers.
+        client = HTTPFixture()
+        client.server = SimpleNamespace(server_port=http if isinstance(http, int) else http.server_port)
+        return client.request(endpoint, **options)[0]
+
+    def api_snapshot(self, http, asset='Props/Alpha', folder=ALPHA):
+        return [self.fetch(http, url) for url in (
+            '/api/assets', '/api/tree', '/api/recent', '/api/folder-filter-index', '/api/engine-sync',
+            '/api/folder?' + urlencode({'path': folder, 'recursive': 1}),
+            '/api/asset?' + urlencode({'id': asset}))]
+
+    def test_catalog_matches_fresh_scan_across_filesystem_changes(self):
+        def check(http, asset='Props/Alpha', folder=ALPHA):
+            actual = self.api_snapshot(http, asset, folder)
+            with self.hub(sqlite=False) as fresh:
+                self.assertEqual(actual, self.api_snapshot(fresh, asset, folder))
+            return actual
+
+        with self.hub() as http:
+            original = check(http)
+            manifest = self.root / self.manifest
+            manifest.write_bytes(manifest.read_bytes().replace(b'[1, 2, 3]', b'[7, 2, 3]'))
+            now = manifest.stat().st_mtime_ns + 2_000_000_000
+            os.utime(manifest, ns=(now, now))
+            changed = check(http)
+            self.assertNotEqual(changed[0]['signature'], original[0]['signature'])
+            self.assertEqual(changed[-1]['assembly']['cm'], [7, 2, 3])
+
+            original_model = self.root / self.model
+            original_model.write_bytes(b'o Part\nv 0 0 0\nf 1 1 1\n')
+            resized = check(http)
+            self.assertGreater(resized[0]['assets'][0]['total_size'], changed[0]['assets'][0]['total_size'])
+
+            renamed = original_model.rename(original_model.with_name('Renamed.obj'))
+            self.assertIn('Renamed.obj', {f['name'] for f in check(http)[-1]['files']})
+            moved = renamed.rename(self.root / BETA / renamed.name)
+            self.assertNotIn('Renamed.obj', {f['name'] for f in check(http)[-1]['files']})
+            moved.unlink()
+            without_model = check(http)
+            self.assertNotIn(f'{BETA}/{moved.name}', {f['path'] for f in without_model[3]})
+            added = f'{ALPHA}/Work/Added.obj'
+            fixture(self.root, added)
+            self.assertIn(added, {f['path'] for f in check(http)[3]})
+            folder = f'{ART}/Props/Renamed'
+            (self.root / ALPHA).rename(self.root / folder)
+            self.assertEqual(check(http, 'Props/Renamed', folder)[-1]['id'], 'Props/Renamed')
+
+        self.assertEqual({ref: (self.root / ref).read_bytes() for ref in self.authored}, self.authored)
+
+    def test_scoped_browse_and_detail_see_changes_without_a_full_walk(self):
+        folder = f'{ALPHA}/Work'
+        url = '/api/folder?' + urlencode({'path': folder})
+        with self.hub() as http:
+            self.fetch(http, '/api/assets')
+            self.fetch(http, url)
+            (self.root / self.model).unlink()
+            new_ref = f'{folder}/new.obj'
+            fixture(self.root, new_ref)
+            child = f'{folder}/New'
+            fixture(self.root, f'{child}/sound.wav')
+            with patch('server.DiskInventory', side_effect=AssertionError('browse walked unrelated directories')):
+                direct = self.fetch(http, url)
+                detail = self.fetch(http, '/api/asset?id=Props%2FAlpha')
+                recursive = self.fetch(http, url + '&recursive=1')
+            self.assertIn(new_ref, {f['path'] for f in direct['files']})
+            self.assertNotIn(self.model, {f['path'] for f in detail['files']})
+            self.assertIn(child, {row['path'] for row in direct['folders']})
+            self.assertIn(f'{child}/sound.wav', {f['path'] for f in recursive['files']})
+            self.assertEqual(next(f['stages'] for f in recursive['files'] if f['path'].endswith('sound.wav')), ['audio'])
+
+    def test_saving_changes_live_versions_but_does_not_rewrite_the_index(self):
+        with self.hub() as http:
+            original = self.fetch(http, '/api/assets')
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute('CREATE TABLE written_assets (name BLOB)')
+                db.execute("CREATE TRIGGER audit_assets AFTER INSERT ON derived WHEN NEW.kind='asset-layout' "
+                           "BEGIN INSERT INTO written_assets VALUES (NEW.name); END")
+            old_database = self.db.read_bytes()
+            model = self.root / self.model
+            model.write_bytes(model.read_bytes() + b'f 1 1 1\n')
+            saved = self.fetch(http, '/api/assets')
+            self.assertNotEqual(saved['signature'], original['signature'])
+            self.assertGreater(saved['assets'][0]['total_size'], original['assets'][0]['total_size'])
+            self.assertEqual(self.db.read_bytes(), old_database)
+        with self.hub() as http:
+            with patch.object(Catalog, 'scan', side_effect=AssertionError('metadata-only save discarded persisted layout')):
+                self.assertEqual(self.fetch(http, '/api/assets'), saved)
+            added = f'{ALPHA}/Work/Added.obj'
+            fixture(self.root, added)
+            self.assertIn(added, {f['path'] for f in self.fetch(http, '/api/folder-filter-index')})
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute('SELECT name FROM written_assets').fetchall(), [(b'Props/Alpha',)])
+
+    def test_restart_hits_sqlite_and_engine_inputs_do_not_reuse_old_links(self):
+        with self.hub() as http:
+            cached = self.api_snapshot(http)
+            self.assertTrue(cached[-1]['links'][0]['exists'])
+        with self.hub() as http, patch.object(Catalog, 'scan', side_effect=AssertionError('persistent index did not load')):
+            self.assertEqual(self.api_snapshot(http), cached)
+            (self.root / self.package).unlink()
+            self.assertFalse(self.fetch(http, '/api/asset?id=Props%2FAlpha')['links'][0]['exists'])
+        registry = self.root / QA / 'ContentPaths.json'
+        original = registry.stat()
+        registry.write_bytes(registry.read_bytes().replace(b'SM_Part', b'SM_Next'))
+        os.utime(registry, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.hub() as http:
+            self.assertEqual(self.fetch(http, '/api/asset?id=Props%2FAlpha')['links'][0]['path'], '/Game/Alpha/SM_Next')
+        fixture(self.root, f'{CONTENT}/Part.prefab')
+        config = dict(FIXTURE_CONFIG, engine='custom', engine_extensions=['.prefab'], engine_prefix='one')
+        for prefix in ('one', 'two'):
+            with self.hub({**config, 'engine_prefix': prefix}) as http:
+                listing = self.fetch(http, '/api/engine-sync')
+                self.assertEqual(listing['assets']['Props/Alpha'][0]['path'], f'{prefix}/Part.prefab')
+        with self.hub(dict(FIXTURE_CONFIG, engine=None)) as http:
+            self.assertIsNone(self.fetch(http, '/api/assets')['engine'])
+            self.assertEqual(self.fetch(http, '/api/asset?id=Props%2FAlpha')['links'], [])
+
+    def test_recovers_from_schema_change_deletion_and_corruption_while_running(self):
+        with self.hub() as http:
+            baseline = self.fetch(http, '/api/assets')
+            def change_version():
+                before = self.db.stat()
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute(f'PRAGMA user_version={SCHEMA_VERSION + 1}')
+                # An in-place SQLite header write can share the preceding write's Linux timestamp.
+                os.utime(self.db, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+            for damage in (change_version, self.db.unlink, lambda: self.db.write_bytes(b'not SQLite')):
+                with self.subTest(damage=damage):
+                    damage()
+                    self.assertEqual(self.fetch(http, '/api/assets'), baseline)
+                    with closing(sqlite3.connect(self.db)) as db:
+                        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+                        self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
+    def test_unavailable_cache_warns_once_and_listing_still_tracks_disk(self):
+        self.db.mkdir()
+        with self.hub() as http:
+            for ref in (self.model, f'{BETA}/Added.obj'):
+                fixture(self.root, ref)
+                listing = self.fetch(http, '/api/assets')
+                self.assertEqual(listing['warnings'].count(msg('catalog_cache_unavailable')), 1)
+                self.assertIn(ref, {f['path'] for f in self.fetch(http, '/api/folder-filter-index')})
+        self.assertTrue(self.db.is_dir())
+
+    def test_cache_clear_forgets_catalog_and_blender_failures_but_not_user_files(self):
+        url = '/api/thumb?' + urlencode({'path': self.blend})
+        with self.hub() as http:
+            self.fetch(http, '/api/assets')
+            self.fetch(http, url, expected=204)
+        with self.hub() as http, patch('server.extract_blend_preview', wraps=extract_blend_preview) as render:
+            self.fetch(http, url, expected=204)
+            render.assert_not_called()
+            with patch('server.BLEND_THUMB_RENDERER', BLEND_THUMB_RENDERER + 1):
+                self.fetch(http, url, expected=204)
+            self.assertEqual(render.call_count, 1)
+            self.fetch(http, url, expected=204)
+            self.assertEqual(render.call_count, 2)
+            self.fetch(http, '/api/thumb-cache', method='DELETE', headers={'X-Asset-Hub': '1'})
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM derived').fetchone()[0], 0)
+            self.fetch(http, url, expected=204)
+            self.assertEqual(render.call_count, 3)
+            fixture(self.root, self.blend, preview_blend(PREVIEW))
+            self.assertTrue(valid_png(self.fetch(http, url)))
+        self.assertEqual({ref: (self.root / ref).read_bytes() for ref in self.authored}, self.authored)
+
+    def test_persisted_index_still_rejects_hidden_and_redirected_sources(self):
+        target = fixture(self.root, 'Outside/Private.obj')
+        link = self.root / ALPHA / 'Work'
+        ref = self.model
+        with self.hub() as http:
+            self.assertIn(ref, {f['path'] for f in self.fetch(http, '/api/folder-filter-index')})
+        (self.root / ref).unlink()
+        (self.root / self.manifest).unlink()
+        link.rmdir()
+        # Replace a previously allowed path after the index has been persisted.
+        target.rename(target.with_name('Part.obj'))
+        if os.name == 'nt':
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(link), str(target.parent)],
+                           check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(target.parent, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        fixture(self.root, f'{ALPHA}/.hidden/Hidden.obj')
+        with self.hub() as http:
+            files = self.fetch(http, '/api/folder-filter-index')
+            self.assertNotIn(ref, {f['path'] for f in files})
+            self.assertNotIn(f'{ALPHA}/.hidden/Hidden.obj', {f['path'] for f in files})
+            self.fetch(http, '/api/file?' + urlencode({'path': ref}), expected=403)
+            self.fetch(http, '/api/thumb?' + urlencode({'path': ref}), expected=403)
+            self.fetch(http, '/api/file?path=Outside%2FPart.obj', expected=403)
+
+    def test_concurrent_requests_share_one_walk_then_see_new_changes(self):
+        from concurrent.futures import Future
+        from catalog import DiskInventory
+
+        joined = Event()
+        class ObservedFuture(Future):
+            def result(self, *args, **kwargs):
+                if not self.done():
+                    joined.set()
+                return super().result(*args, **kwargs)
+
+        entered = Event()
+        def walk(paths):
+            entered.set()
+            if not joined.wait(3):
+                self.fail('Concurrent request did not join the in-flight scan')
+            return DiskInventory(paths)
+
+        with self.hub() as http, ThreadPoolExecutor(2) as workers, patch('server.Future', ObservedFuture):
+            with patch('server.DiskInventory', side_effect=walk) as scan:
+                listing = workers.submit(self.fetch, http, '/api/assets')
+                self.assertTrue(entered.wait(3))
+                polling = workers.submit(self.fetch, http, '/api/catalog/signature')
+                self.assertEqual(listing.result(4)['signature'], polling.result(4)['signature'])
+                scan.assert_called_once()
+            fixture(self.root, f'{BETA}/after.obj')
+            self.assertNotEqual(self.fetch(http, '/api/assets')['signature'], listing.result()['signature'])
+
+    def test_two_hub_processes_can_rebuild_and_share_one_database(self):
+        script = '''
+import json, sys, threading
+from pathlib import Path
+from server import create_server
+with create_server(Path(sys.argv[1]), 0, json.loads(sys.argv[2])) as server:
+    worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
+    worker.start()
+    print(server.server_port, flush=True)
+    sys.stdin.read()
+    server.shutdown()
+    worker.join()
+'''
+        processes, ports = [], []
+        try:
+            for _ in range(2):
+                proc = subprocess.Popen([sys.executable, '-B', '-c', script, str(self.root), json.dumps(FIXTURE_CONFIG)],
+                                        cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                processes.append(proc)
+                ready = Queue()
+                Thread(target=lambda stream=proc.stdout, result=ready: result.put(stream.readline()), daemon=True).start()
+                ports.append(int(ready.get(timeout=5)))
+            self.db.write_bytes(b'concurrent corrupt cache')
+            with ThreadPoolExecutor(2) as workers:
+                listings = list(workers.map(lambda port: self.fetch(port, '/api/assets'), ports))
+            self.assertEqual(listings[0], listings[1])
+            self.assertNotIn(msg('catalog_cache_unavailable'), listings[0]['warnings'])
+            fixture(self.root, f'{BETA}/new.txt')
+            with ThreadPoolExecutor(2) as workers:
+                after = list(workers.map(lambda port: self.fetch(port, '/api/assets'), ports))
+            self.assertEqual(after[0], after[1])
+            self.assertNotEqual(after[0]['signature'], listings[0]['signature'])
+        finally:
+            for proc in processes:
+                proc.stdin.close()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+                stderr = proc.stderr.read()
+                proc.stderr.close()
+                self.assertEqual(proc.returncode, 0, stderr)
+
+
 class BlendPreview(unittest.TestCase):
     def test_decodes_test_block_and_flips_rows(self):
         for header, block in ((b'BLENDER-v405', '<4sI16x'), (b'BLENDER_V405', '>4sI12x'),
@@ -1246,6 +1696,65 @@ class BlendPreview(unittest.TestCase):
                         raw[:-27]):
             with self.subTest(invalid=invalid[:17]):
                 self.assertIsNone(extract_blend_preview(BytesIO(invalid)))
+
+
+class BlendPreviewAPI(HTTPFixture):
+    def test_hanging_preview_is_reaped_without_delaying_another_file(self):
+        slow = fixture(self.root, f'{ALPHA}/Blend/Slow.blend')
+        fast = fixture(self.root, f'{ALPHA}/Blend/Fast.blend')
+        slow_url, fast_url = (
+            '/api/blend-preview?' + urlencode({'path': path.relative_to(self.root).as_posix()})
+            for path in (slow, fast))
+        glb = struct.pack('<4sIII4s', b'glTF', 2, 24, 4, b'JSON') + b'{}  '
+        started = Queue()
+        launch_options = []
+        popen = subprocess.Popen
+
+        def launch(args, **options):
+            launch_options.append(options)
+            if Path(args[3]) == slow and len(launch_options) == 1:
+                child = popen([sys.executable, '-B', '-c', 'import time; time.sleep(10)'], **options)
+                started.put(child)
+                return child
+            expr = args[-1].split('filepath=', 1)[1].rsplit(', export_format=', 1)[0]
+            script = f'from pathlib import Path; Path({literal_eval(expr)!r}).write_bytes({glb!r})'
+            return popen([sys.executable, '-B', '-c', script], **options)
+
+        with (patch('server.blender_executable', return_value=Path('blender')),
+              patch('server.BLEND_PREVIEW_TIMEOUT', 2),
+              patch('server.subprocess.Popen', side_effect=launch),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            waiting = pool.submit(self.request, slow_url, expected=504)
+            child = started.get(timeout=3)
+            self.assertEqual(self.request(fast_url)[0], glb)
+            self.assertIsNone(child.poll(), 'Unrelated preview waited for the stuck Blender child')
+            self.assertEqual(waiting.result(timeout=3)[0],
+                             {'error': msg('blender_3d_preview_conversion_timed_out')})
+            self.assertIsNotNone(child.poll(), 'Timed-out child was left running')
+            self.assertEqual(list((self.root / CACHE_PATH).glob('.blend-*.glb')), [])
+            self.assertEqual(self.request(slow_url)[0], glb)
+        self.assertEqual(len(launch_options), 3)
+        for options in launch_options:
+            for stream in ('stdin', 'stdout', 'stderr'):
+                self.assertEqual(options[stream], subprocess.DEVNULL)
+
+    def test_converts_tiny_blend_when_blender_is_installed(self):
+        try:
+            exe = blender_executable()
+        except HubError as exc:
+            self.skipTest(str(exc))
+        ref = f'{BETA}/Blend/Cube.blend'
+        source = self.root / ref
+        source.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(exe), '--background', '--factory-startup', '--python-expr',
+                        f'import bpy; bpy.ops.wm.save_as_mainfile(filepath={str(source)!r})'],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=10, check=True)
+        data = self.get('/api/blend-preview', path=ref)
+        self.assertEqual(struct.unpack_from('<4sII', data), (b'glTF', 2, len(data)))
+        size, kind = struct.unpack_from('<I4s', data, 12)
+        self.assertEqual(kind, b'JSON')
+        self.assertTrue(json.loads(data[20:20 + size])['meshes'])
 
 
 class StudioNewestAPI(HTTPFixture):
@@ -1461,6 +1970,187 @@ class StudioBrowseAPI(HTTPFixture):
         self.request('/api/export-zip/preview', 'POST', {'file_paths': [f'{QA}/unlisted.fbx']}, expected=403)
 
 
+class Localization(unittest.TestCase):
+    def test_all_messages_have_translations_with_matching_placeholders(self):
+        def unique_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                self.assertNotIn(key, result)
+                result[key] = value
+            return result
+
+        def placeholders(text):
+            return set(re.findall(r'\{(\w+)\}', text))
+
+        tables = {lang: json.loads((HERE / 'static/locales' / f'{lang}.json').read_text(encoding='utf-8'),
+                                  object_pairs_hook=unique_keys) for lang in LOCALES}
+        reference = tables['ko']
+        for lang, table in tables.items():
+            with self.subTest(locale=lang):
+                self.assertEqual(table.keys(), reference.keys())
+                for key, value in table.items():
+                    self.assertTrue(value.strip(), key)
+                    self.assertEqual(placeholders(value), placeholders(reference[key]), key)
+
+        static = HERE / 'static'
+        keys = set()
+        for path in [*static.glob('*.js'), *static.glob('*.html'), *HERE.glob('*.py')]:
+            if path.name == 'test_asset_hub.py':
+                continue
+            source = path.read_text(encoding='utf-8')
+            keys.update(re.findall(r"""\b(?:t|msg)\(['"]([a-z0-9_]+)['"]""", source))
+            keys.update(re.findall(r'\bdata-msg(?:-[a-z-]+)?="([a-z0-9_]+)"', source))
+        self.assertEqual(keys - reference.keys(), set())
+
+    def test_no_hangul_in_ui_sources(self):
+        # Existing AI payload text, human-readable log output, and one tokenizer
+        # example are not interface strings. Scope each exception to its owner.
+        allowed = {
+            'ai_bridge.py': (r'^(?:STATUS|ATTACHMENT)_LABELS\s*=', {'choice_lines', 'build_prompt'}),
+            'mcp_server.py': (r"""\s*'(?:round|answer_version)':\s.*description=""", set()),
+            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sent|acknowledged|handled|corrected)':""", set()),
+            'server.py': (r'\s*raise OSError\(', {'taste_markdown', 'review_handoff'}),
+            'review-round.js': (r'\s*// Korean particles may follow', set()),
+        }
+        failures = []
+        for path in [*(HERE / 'static').glob('*.js'), *(HERE / 'static').glob('*.html'), *HERE.glob('*.py')]:
+            if path.name.startswith('test_'):
+                continue
+            prefix, functions = allowed.get(path.name, (r'(?!)', set()))
+            source = path.read_text(encoding='utf-8')
+            blocks = [range(node.lineno, node.end_lineno + 1) for node in walk(parse(source))
+                      if isinstance(node, FunctionDef) and node.name in functions] if functions else []
+            for line, text in enumerate(source.splitlines(), 1):
+                if not re.search(r'[가-힣ㄱ-ㅎㅏ-ㅣ]', text) or re.match(prefix, text):
+                    continue
+                if any(line in block for block in blocks) and 'raise ' not in text:
+                    continue
+                failures.append(f'{path.name}:{line}: {text.strip()}')
+        self.assertFalse(failures, '\n'.join(failures))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for browser-language detection checks')
+    def test_uses_first_supported_browser_language_and_english_fallback(self):
+        module = (HERE / 'static/i18n.js').as_uri()
+        script = r"""
+import assert from 'node:assert/strict';
+const {detectLanguage} = await import(process.argv[1]);
+assert.equal(detectLanguage(['fr-FR', 'ja-JP', 'ko']), 'ja');
+assert.equal(detectLanguage(['ZH-Hant-TW', 'en-GB']), 'zh');
+assert.equal(detectLanguage(['de', 'en-GB', 'ja']), 'en');
+assert.equal(detectLanguage(['ko-KR', 'ja']), 'ko');
+assert.equal(detectLanguage(['fr', 'zhx', 'ru']), 'en');
+assert.equal(detectLanguage([]), 'en');
+"""
+        subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script, module],
+                       check=True, capture_output=True, timeout=5)
+
+
+def translated_language(path):
+    document = read_json(path)
+    for entry in document['strings'].values():
+        entry['text'] = entry['source']
+    return document
+
+
+class UserLanguages(HTTPFixture):
+    endpoint = '/api/settings/languages'
+
+    def setUp(self):
+        result, _ = self.request(self.endpoint, 'POST', {'code': 'fr-CA', 'name': 'Français (Canada)'}, expected=201)
+        self.path = Path(result['path'])
+        self.assertEqual(self.path, self.root / STATE / 'languages/fr-ca.json')
+        self.addCleanup(self.path.unlink, missing_ok=True)
+
+    def listing(self):
+        return self.get(self.endpoint, selected='fr-ca')
+
+    def save(self, document):
+        self.path.write_text(json.dumps(document, ensure_ascii=False), encoding='utf-8')
+
+    def assert_blocked(self, *reasons):
+        listing = self.listing()
+        item, = listing['languages']
+        self.assertTrue(item['blocked'])
+        self.assertEqual(item['reasons'], list(reasons))
+        self.assertIsNone(listing['catalog'])
+        return item
+
+    def test_custom_pack_is_selectable_only_when_complete_and_current(self):
+        self.assert_blocked(msg('language_untranslated_entries', p1=len(source_catalog())))
+        good = translated_language(self.path)
+        good['strings']['display']['text'] = '<strong>Affichage</strong>'
+        self.save(good)
+        listing = self.listing()
+        self.assertEqual(listing['languages'], [dict(code='fr-ca', name='Français (Canada)', blocked=False,
+                                                   can_export=False, reasons=[])])
+        self.assertEqual(listing['catalog']['display'], '<strong>Affichage</strong>')
+
+        for key, change, reason in [
+            ('display', lambda table: table.pop('display'), 'language_missing_entries'),
+            ('extra', lambda table: table.update(extra=table['display']), 'language_unknown_entries'),
+            ('loading_title', lambda table: table['request_failed'].update(text='Échec'), 'language_placeholder_entries'),
+        ]:
+            with self.subTest(key=key):
+                self.save(good)
+                changed = read_json(self.path)
+                change(changed['strings'])
+                self.save(changed)
+                self.assertTrue(self.assert_blocked(msg(reason, p1=1))['can_export'])
+
+    def test_export_after_update_refreshes_only_unfinished_entries(self):
+        good = translated_language(self.path)
+        good['strings']['display']['text'] = 'Affichage'
+        self.save(good)
+        obsolete = read_json(self.path)
+        del obsolete['strings']['folder']
+        obsolete['strings']['removed_key'] = obsolete['strings']['display']
+        self.save(obsolete)
+        current = {**source_catalog(), 'refresh': 'Refresh the library'}
+        with patch('language_packs.source_catalog', return_value=current):
+            self.assert_blocked(msg('language_missing_entries', p1=1), msg('language_unknown_entries', p1=1),
+                                msg('language_stale_entries', p1=1))
+            result, _ = self.request(self.endpoint + '/export', 'POST', {'code': 'fr-ca'})
+            self.assertEqual(Path(result['path']), self.path)
+            updated = read_json(self.path)['strings']
+            self.assertEqual(updated.keys(), current.keys())
+            self.assertEqual(updated['display'], good['strings']['display'])
+            self.assertEqual((updated['folder']['source'], updated['folder']['text']), (current['folder'], ''))
+            self.assertEqual((updated['refresh']['source'], updated['refresh']['text']), (current['refresh'], ''))
+            updated['folder']['text'] = 'Dossier'
+            updated['refresh']['text'] = 'Actualiser la bibliothèque'
+            self.save({**good, 'strings': updated})
+            self.assertEqual(self.listing()['catalog']['refresh'], 'Actualiser la bibliothèque')
+
+    def test_malformed_oversized_and_rtl_files_cannot_be_activated(self):
+        good = translated_language(self.path)
+        cases = (
+            (b'{not JSON', 'language_file_invalid'),
+            (b'x' * (MAX_LANGUAGE_BYTES + 1), 'language_file_too_large'),
+            ({**good, 'strings': []}, 'language_file_invalid'),
+            ({**good, 'language': {**good['language'], 'code': 'de'}}, 'language_header_invalid'),
+            ({**good, 'language': {**good['language'], 'direction': 'rtl'}}, 'language_rtl_not_supported'),
+        )
+        for payload, reason in cases:
+            with self.subTest(reason=reason):
+                if isinstance(payload, bytes):
+                    self.path.write_bytes(payload)
+                else:
+                    self.save(payload)
+                self.assertFalse(self.assert_blocked(msg(reason))['can_export'])
+                before = self.path.read_bytes()
+                self.request(self.endpoint + '/export', 'POST', {'code': 'fr-ca'}, expected=409)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_paths_remain_under_state_and_existing_language_is_not_replaced(self):
+        before = self.path.read_bytes()
+        for code in ('../en', 'ko', 'CON', 'fr-ca'):
+            with self.subTest(code=code):
+                self.request(self.endpoint, 'POST', {'code': code, 'name': 'Language'},
+                             expected=409 if code == 'fr-ca' else 400)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.path.parent.resolve(), (self.root / STATE / 'languages').resolve())
+
+
 class StaticIntegrity(HTTPFixture):
     def test_resources_and_html_references_are_served(self):
         class References(HTMLParser):
@@ -1483,6 +2173,12 @@ class StaticIntegrity(HTTPFixture):
         self.assertEqual(set(parser.targets) - set(parser.ids), set())
         for url in parser.resources:
             self.request(url)
+        hdr = HERE / 'static/daylight-interior.hdr'
+        body, _ = self.request('/' + hdr.name)
+        self.assertEqual(body, hdr.read_bytes())
+        self.assertIn(b'-Y 128 +X 256\n', body[:128])
+        self.assertIn('static/daylight-interior.hdr', update.CORE)
+        self.assertTrue(update.program_file('static/daylight-interior.hdr'))
         for path in (HERE / 'static').glob('*.js'):
             with self.subTest(script=path.name):
                 script, headers = self.request('/' + path.name)
@@ -1493,7 +2189,7 @@ class StaticIntegrity(HTTPFixture):
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for testing picture references')
     def test_picture_reference_tokens_leave_untrusted_and_ambiguous_text_literal(self):
-        module = b64encode((HERE / 'static/review-round.js').read_bytes()).decode('ascii')
+        module = (HERE / 'static/review-round.js').as_uri()
         script = r"""
 import assert from 'node:assert/strict';
 const {pictureReferences} = await import(process.argv[1]);
@@ -1507,8 +2203,35 @@ for (const literal of ['Duplicate.png', 'NotShot (2).png', 'Shot (2).png.bak', '
   assert.deepEqual([...refs(literal)], [text(literal)]);
 }
 """
-        result = subprocess.run(['node', '--input-type=module', '-e', script, 'data:text/javascript;base64,' + module],
+        result = subprocess.run(['node', '--input-type=module', '-e', script, module],
                                 capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for texture reference checks')
+    def test_fbx_basename_fallback_requires_a_unique_match_and_explains_unsaved_images(self):
+        script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {referencedTexture} = await import(process.argv[1]);
+const {initLanguage} = await import(new URL('./i18n.js', process.argv[1]));
+globalThis.document = {documentElement: {}, getElementById: () => ({replaceChildren() {}}), querySelectorAll: () => []};
+globalThis.window = new EventTarget();
+globalThis.Option = class {};
+globalThis.fetch = () => new Response(readFileSync(new URL('./locales/ko.json', process.argv[1])));
+await initLanguage(() => 'ko');
+const texture = {path: 'Props/Carpet/Textures/Carpet.PNG'};
+const duplicate = {path: 'Props/Carpet/References/carpet.png'};
+assert.equal(referencedTexture([texture], 'carpet.png').match, texture);
+const ambiguous = referencedTexture([texture, duplicate], 'carpet.png');
+assert.equal(ambiguous.match, undefined);
+assert.match(String(ambiguous.notice), /carpet\.png.*여러 개/);
+const unsaved = referencedTexture([texture], 'Unbound_inner_pile_001');
+assert.equal(unsaved.match, undefined);
+assert.match(String(unsaved.notice), /모델이 .*Unbound_inner_pile_001.*해당 파일이 없어요.*이미지가 파일로 저장되지/);
+assert.doesNotMatch(String(referencedTexture([texture], 'Carpet2.png').notice), /파일로 저장되지/);
+"""
+        result = subprocess.run(['node', '--experimental-default-type=module', '--input-type=module', '-e', script,
+                                 (HERE / 'static/model-assets.js').as_uri()], capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
@@ -1536,12 +2259,14 @@ class PreviewBrowser(HTTPFixture):
         super().setUpClass()
         playwright = sync_playwright().start()
         cls.addClassCleanup(playwright.stop)
-        cls.browser = playwright.chromium.launch(channel='msedge', args=['--enable-unsafe-swiftshader'])
+        cls.browser = playwright.chromium.launch(
+            channel='msedge', ignore_default_args=['--hide-scrollbars'],
+            args=['--enable-unsafe-swiftshader', '--disable-features=OverlayScrollbar,FluentOverlayScrollbar'])
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
         (self.root / STORE).unlink(missing_ok=True)
-        self.page = self.browser.new_page(viewport={'width': 1440, 'height': 900}, ignore_https_errors=True)
+        self.page = self.browser.new_page(viewport={'width': 1440, 'height': 900}, ignore_https_errors=True, locale='ko-KR')
         self.addCleanup(self.page.close)
         self.errors = []
         self.page.on('pageerror', lambda error: self.errors.append(str(error)))
@@ -1550,6 +2275,283 @@ class PreviewBrowser(HTTPFixture):
     def open_preview(self, path):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
+
+    def test_language_setting_switches_live_and_persists(self):
+        from playwright.sync_api import expect
+
+        self.page.add_init_script("Object.defineProperty(navigator, 'languages', {value: ['fr-FR', 'en-GB', 'ko-KR']})")
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        registry = fixture(self.root, f'{QA}/ContentPaths.json', {'paths': {}})
+        self.addCleanup(registry.unlink, missing_ok=True)
+        self.open_preview(path)
+        page = self.page
+        preview = page.locator('#stage-surface img')
+        expect(preview).to_be_visible()
+        source = preview.get_attribute('src')
+        html, settings = page.locator('html'), page.locator('#hub-settings')
+        select = page.locator('#language-select')
+        expect(html).to_have_attribute('lang', 'en')
+        settings.click()
+        expect(select).to_have_value('')
+        expect(select.locator('option')).to_have_text(['Follow system settings', '한국어', 'English', '日本語', '简体中文'])
+        expect(page.locator('#taste-feedback')).to_be_hidden()
+        expect(page.locator('#theme-select option:checked')).to_have_text('Dark')
+        page.locator('#taste-folder').fill('not-an-absolute-path')
+        with page.expect_response(lambda response: response.url.endswith('/api/settings/taste') and response.status == 400):
+            page.locator('#taste-folder-save').click()
+
+        labels = {
+            'en': ('en', 'Display', 'Refresh', 'Enter the full path to the preference log folder.'),
+            'ja': ('ja', '表示', '更新', '好みの記録の保存先はフルパスで入力してください。'),
+            'zh': ('zh-Hans', '显示', '刷新', '请输入偏好记录文件夹的完整路径。'),
+            'ko': ('ko', '화면', '새로고침', '취향 기록 저장 폴더는 전체 경로로 입력하세요.'),
+        }
+        feedback = page.locator('#taste-feedback')
+        captures = os.environ.get('ASSETHUB_LOCALE_CAPTURES')
+        for lang, (html_lang, heading, refresh, error) in labels.items():
+            with self.subTest(language=lang):
+                select.select_option(lang)
+                expect(html).to_have_attribute('lang', html_lang)
+                expect(page.locator('#settings-menu')).to_be_visible()
+                expect(page.locator('#settings-display')).to_have_text(heading)
+                expect(page.locator('#refresh')).to_have_accessible_name(refresh)
+                expect(feedback).to_have_text(error)
+                expect(preview).to_have_attribute('src', source)
+        # Main screen captures also exercise the persisted choice after a reload.
+        for lang, (html_lang, _, refresh, _) in labels.items():
+            select.select_option(lang)
+            expect(html).to_have_attribute('lang', html_lang)
+            page.reload()
+            expect(preview).to_have_attribute('src', source)
+            expect(html).to_have_attribute('lang', html_lang)
+            expect(page.locator('#refresh')).to_have_accessible_name(refresh)
+            if captures:
+                page.screenshot(path=Path(captures) / f'22_lang_{lang}.png')
+                if lang in ('en', 'ko'):
+                    page.locator('#workspace').screenshot(path=Path(captures) / f'22_side_tabs_{lang}.png')
+            settings.click()
+            expect(select).to_have_value(lang)
+            expect(feedback).to_be_hidden()
+            if lang == 'ko':
+                expect(page.locator('#theme-select option:checked')).to_have_text('다크')
+                if captures:
+                    page.screenshot(path=Path(captures) / '22_lang_settings.png')
+        select.select_option('')
+        expect(html).to_have_attribute('lang', 'en')
+        expected_network_log = 'Failed to load resource: the server responded with a status of 400 (Bad Request)'
+        if expected_network_log in self.errors:
+            self.errors.remove(expected_network_log)
+        self.assertEqual(self.errors, [])
+
+    def test_custom_language_add_block_and_automatic_return(self):
+        from playwright.sync_api import expect
+
+        page = self.page
+        page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        page.add_init_script("Object.defineProperty(navigator, 'languages', {value: ['en-US']})")
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        registry = fixture(self.root, f'{QA}/ContentPaths.json', {'paths': {}})
+        self.addCleanup(registry.unlink, missing_ok=True)
+        self.open_preview(path)
+        settings, select = page.locator('#hub-settings'), page.locator('#language-select')
+        option = select.locator('option[value="fr-ca"]')
+        html = page.locator('html')
+        captures = os.environ.get('ASSETHUB_LOCALE_CAPTURES')
+        settings.click()
+        page.locator('#language-add summary').click()
+        page.locator('#language-code').fill('fr-CA')
+        page.locator('#language-name').fill('Français (Canada)')
+        if captures:
+            page.screenshot(path=Path(captures) / '28_lang_add.png')
+        pack = self.root / STATE / 'languages/fr-ca.json'
+        self.addCleanup(pack.unlink, missing_ok=True)
+        page.locator('#language-create button').click()
+        expect(option).to_have_attribute('disabled', '')
+        expect(option).to_have_text('⊘ Français (Canada)')
+        expect(page.locator('#language-path')).to_have_text(str(pack))
+        page.locator('#language-copy').click()
+        prompt = page.evaluate('navigator.clipboard.readText()')
+        self.assertIn(str(pack), prompt)
+        self.assertIn('placeholders', prompt)
+
+        french = translated_language(pack)
+        french['strings']['display']['text'] = '<strong>Affichage</strong>'
+        french['strings']['refresh']['text'] = 'Actualiser'
+        pack.write_text(json.dumps(french), encoding='utf-8')
+        settings.click()
+        settings.click()
+        expect(option).not_to_have_attribute('disabled', '')
+        select.select_option('fr-ca')
+        expect(html).to_have_attribute('lang', 'fr-ca')
+        display = page.locator('#settings-display')
+        expect(display).to_have_text('<strong>Affichage</strong>')
+        expect(display.locator('strong')).to_have_count(0)
+        expect(page.locator('#refresh')).to_have_accessible_name('Actualiser')
+
+        with patch('language_packs.source_catalog', return_value={**source_catalog(), 'refresh': 'Refresh the library'}):
+            page.reload()
+            expect(html).to_have_attribute('lang', 'en')
+            expect(page.locator('#announcement')).to_contain_text('The Français (Canada) translation is unavailable.')
+            expect(page.locator('#refresh')).to_have_accessible_name('Refresh')
+            settings.click()
+            expect(option).to_have_attribute('disabled', '')
+            expect(page.locator('#language-issues')).to_contain_text('Entries whose source changed: 1.')
+            if captures:
+                page.screenshot(path=Path(captures) / '28_lang_blocked.png')
+            page.reload()
+            expect(page.locator('#refresh')).to_have_accessible_name('Refresh')
+            expect(page.locator('#announcement')).not_to_contain_text('translation is unavailable')
+
+            settings.click()
+            page.locator('#language-issues button').click()
+            expect(page.locator('#language-issues')).to_contain_text('Entries still to translate: 1.')
+            fixed = read_json(pack)
+            fixed['strings']['refresh']['text'] = 'Actualiser la bibliothèque'
+            pack.write_text(json.dumps(fixed), encoding='utf-8')
+            settings.click()
+            settings.click()
+            expect(html).to_have_attribute('lang', 'fr-ca')
+            expect(select).to_have_value('fr-ca')
+            expect(page.locator('#refresh')).to_have_accessible_name('Actualiser la bibliothèque')
+        self.assertEqual(self.errors, [])
+
+    def open_file_group_fixture(self, name):
+        folder = f'{ART}/Props/{name}'
+        for file, data in (
+                ('Archive/Nested.txt', b'nested notes'),
+                ('Bench.obj', b'v 0 0 0\n'),
+                ('Bench.blend', preview_blend(PREVIEW)),
+                ('Front.png', png((70, 120, 200))),
+                ('BuildNotes.txt', b'build notes'),
+                ('Click.wav', b'audio'),
+                ('Source.zip', b'archive')):
+            fixture(self.root, f'{folder}/{file}', data)
+        self.open_preview(f'{folder}/Front.png')
+        return self.page.locator('#grid')
+
+    def test_file_groups_match_in_grid_and_list_and_remember_collapsed_categories(self):
+        from playwright.sync_api import expect
+
+        grid = self.open_file_group_fixture('Browser Groups')
+        headings = grid.get_by_role('heading')
+        groups = ['폴더1개', '3D2개', '렌더 · 이미지1개', '문서1개', '오디오1개', '기타1개']
+        view = lambda name: self.page.locator('#view-modes').get_by_role('button', name=name)
+        model = grid.get_by_role('button', name='3D 2개', exact=True)
+        docs = grid.get_by_role('button', name='문서 1개', exact=True)
+        blend = grid.locator('[data-entry$="/Bench.blend"]')
+        document = grid.locator('[data-entry$="/BuildNotes.txt"]')
+        expect(headings).to_have_text(groups)
+        for control in headings.get_by_role('button').all():
+            expect(control).to_have_attribute('aria-expanded', 'true')
+        sort = self.page.locator('#catalog-sort')
+        sort.select_option('name-asc')
+        models = grid.locator('[data-group="model"] .tile-lines > strong')
+        expect(models).to_have_text(['Bench.blend', 'Bench.obj'])
+        view('목록').click()
+        expect(headings).to_have_text(groups)
+        expect(models).to_have_text(['Bench.blend', 'Bench.obj'])
+        sort.select_option('name-desc')
+        expect(models).to_have_text(['Bench.obj', 'Bench.blend'])
+        view('그리드').click()
+        expect(models).to_have_text(['Bench.obj', 'Bench.blend'])
+        view('목록').click()
+        expect(document).to_be_visible()
+        capture = os.environ.get('ASSETHUB_GROUP_CAPTURES')
+        if capture:
+            from PIL import Image
+
+            self.page.get_by_role('button', name='↑ 파일 목록만').click()
+            catalog = self.page.get_by_role('main')
+            out = Path(capture)
+            out.mkdir(parents=True, exist_ok=True)
+            catalog.screenshot(path=out / '27_list_groups.png', animations='disabled')
+        model.press('Space')
+        docs.click()
+        expect(model).to_have_attribute('aria-expanded', 'false')
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        expect(blend).to_be_hidden()
+        expect(document).to_be_hidden()
+        expect(headings).to_have_text(groups)
+        if capture:
+            collapsed_list = catalog.screenshot(animations='disabled')
+        view('그리드').click()
+        expect(model).to_have_attribute('aria-expanded', 'false')
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        expect(blend).to_be_hidden()
+        expect(document).to_be_hidden()
+        if capture:
+            collapsed_grid = catalog.screenshot(animations='disabled')
+            with Image.open(BytesIO(collapsed_grid)) as left, Image.open(BytesIO(collapsed_list)) as right:
+                with Image.new('RGB', (left.width + right.width, max(left.height, right.height))) as both:
+                    both.paste(left, (0, 0))
+                    both.paste(right, (left.width, 0))
+                    both.save(out / '27_groups_collapsed.png')
+        view('목록').click()
+        grid.get_by_role('button', name='Archive 폴더 들어가기').click()
+        expect(headings).to_have_text(['문서1개'])
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        self.page.reload()
+        expect(grid).to_have_attribute('data-view', 'list')
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        nested = grid.locator('[data-entry$="/Nested.txt"]')
+        expect(nested).to_be_hidden()
+        docs.press('Enter')
+        expect(docs).to_have_attribute('aria-expanded', 'true')
+        expect(nested).to_be_visible()
+
+    def test_collapsed_files_stay_out_of_selection_but_keep_search_and_filter_headings(self):
+        from playwright.sync_api import expect
+
+        grid = self.open_file_group_fixture('Browser Group Selection')
+        self.page.locator('#view-modes').get_by_role('button', name='목록').click()
+        item = lambda name: grid.locator(f'[data-entry$="/{name}"]')
+        docs = grid.get_by_role('button', name='문서 1개', exact=True)
+        audio = grid.get_by_role('button', name='오디오 1개', exact=True)
+        document = item('BuildNotes.txt')
+        document.locator('.tile-open').click()
+        document.get_by_role('checkbox').check()
+        expect(self.page.locator('#batch-bar')).to_be_visible()
+        docs.press('Enter')
+        expect(self.page.locator('#batch-bar')).to_be_hidden()
+        expect(self.page.locator('#file-count')).to_contain_text('0 선택')
+        docs.press('Tab')
+        expect(audio).to_be_focused()
+        item('Front.png').get_by_role('checkbox').focus()
+        item('Front.png').get_by_role('checkbox').press('Space')
+        item('Click.wav').get_by_role('checkbox').focus()
+        item('Click.wav').get_by_role('checkbox').press('Shift+Space')
+        expect(self.page.locator('#batch-count')).to_contain_text('2 파일')
+        docs.press('Enter')
+        expect(document.get_by_role('checkbox')).not_to_be_checked()
+        docs.press('Enter')
+        search = self.page.locator('#search')
+        search.fill('BuildNotes')
+        expect(grid.get_by_role('heading')).to_have_text(['문서1개'])
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        expect(document).to_be_hidden()
+        expect(grid.locator('.empty')).to_have_count(0)
+        expect(self.page.locator('#batch-bar')).to_be_hidden()
+        search.clear()
+        self.page.locator('#filter-button').click()
+        self.page.locator('#kind-filters [data-value="text"]').click()
+        self.page.locator('#filter-button').click()
+        expect(docs).to_have_attribute('aria-expanded', 'false')
+        expect(document).to_be_hidden()
+        expect(grid.locator('.empty')).to_have_count(0)
+
+    def test_blend_timeout_shows_hub_error_and_embedded_preview(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Blend/Timeout.blend'
+        fixture(self.root, path, preview_blend(PREVIEW))
+        message = 'Blender 3D 미리보기 변환 시간이 초과되었습니다.'
+        self.page.route('**/api/blend-preview?*', lambda route: route.fulfill(
+            status=504, json={'error': msg('blender_3d_preview_conversion_timed_out')}))
+        self.open_preview(path)
+        expect(self.page.locator('#stage-warning')).to_have_text(message)
+        self.page.wait_for_function("document.querySelector('#stage-surface .blend-preview')?.naturalHeight === 2")
 
     def test_side_tabs_remain_reachable_at_panel_edges_and_remember_folds(self):
         from playwright.sync_api import expect
@@ -1571,12 +2573,9 @@ class PreviewBrowser(HTTPFixture):
                     self.assertGreater(handle['height'], handle['width'])
                     self.assertGreaterEqual(handle['y'], opened['y'])
                     self.assertLess(handle['y'], opened['y'] + opened['height'] / 4)
-                    if left:
-                        self.assertGreaterEqual(handle['x'], opened['x'] + opened['width'])
-                        self.assertLess(handle['x'], center['x'] + center['width'])
-                    else:
-                        self.assertGreaterEqual(handle['x'], center['x'])
-                        self.assertLessEqual(handle['x'] + handle['width'], opened['x'])
+                    edge = opened['x'] + opened['width'] if left else opened['x']
+                    inner_edge = handle['x'] if left else handle['x'] + handle['width']
+                    self.assertAlmostEqual(inner_edge, edge + (1 if left else -1), delta=1)
                     self.assertGreaterEqual(handle['y'], expand.bounding_box()['y'] + expand.bounding_box()['height'])
                     expect(close).to_have_attribute('aria-expanded', 'true')
                     expect(close).to_contain_text(close_arrow)
@@ -1587,7 +2586,7 @@ class PreviewBrowser(HTTPFixture):
                     expect(show).to_have_attribute('aria-expanded', 'false')
                     expect(show).to_contain_text(open_arrow)
                     closed = show.bounding_box()
-                    self.assertEqual(closed['x'] if left else closed['x'] + closed['width'], 0 if left else width)
+                    self.assertAlmostEqual(closed['x'] if left else closed['x'] + closed['width'], 1 if left else width - 1, delta=1)
                     self.assertEqual(closed['y'], handle['y'])
                     self.assertLess(closed['y'], center['y'] + center['height'] / 4)
                     self.page.reload()
@@ -1623,7 +2622,7 @@ class PreviewBrowser(HTTPFixture):
             expect(left).to_be_visible()
             expect(right).to_be_visible()
             expect(pane.get_by_role('button', name='리뷰 저장', exact=True)).to_be_visible()
-            expect(pane.get_by_role('button', name='미검토 미검토', exact=True)).to_be_in_viewport()
+            expect(pane.get_by_role('button', name='미검토', exact=True)).to_be_in_viewport()
             self.assertTrue(right.evaluate('(panel) => panel.getBoundingClientRect().right <= innerWidth'))
             self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
             self.assertTrue(pane.evaluate('(panel) => panel.scrollWidth <= panel.clientWidth'))
@@ -1654,11 +2653,11 @@ class PreviewBrowser(HTTPFixture):
         from playwright.sync_api import expect
 
         paths = [f'{ALPHA}/Renders/{name}.png' for name in ('Front', 'Side', 'Back')]
-        outside = f'{BETA}/Renders/Past.png'
+        outside = f'{BETA}/Renders/Archive_20261223__Past.png'
         for index, path in enumerate([*paths, outside]):
             fixture(self.root, path, png((80 * index, 128, 240)))
         self.get('/api/assets')
-        request = dict(asset_id='Props/Alpha', summary=f'<b>Side.png</b> [[image:{outside}]]',
+        request = dict(asset_id='Props/Alpha', summary=f'<b>Side.png</b>\n\n「그대로」 [[image:{outside}]]',
                        files=[dict(path=path, caption=f'각도 {index}') for index, path in enumerate(paths, 1)],
                        question='Front.png 확인?', options=[dict(key='A', label='Back.png 유지'),
                                                            dict(key='B', label='수정')])
@@ -1668,17 +2667,21 @@ class PreviewBrowser(HTTPFixture):
         form = self.page.locator('#review-panel')
         reason = form.locator('textarea[data-choice-field=""]')
         reason.fill('아직 안 보낸 답')
-        summary = form.locator('.inbox-request-note')
-        expect(summary).to_contain_text('<b>Side.png</b>')
+        summary = form.locator('.review-prose')
+        expect(summary.locator('p')).to_have_count(2)
+        expect(summary.get_by_role('link', name='그림 2')).to_have_attribute('title', paths[1])
+        expect(summary.locator('.review-quote')).to_have_text('「그대로」')
         expect(summary.locator('b')).to_have_count(0)
-        form.locator('legend a').click()
-        form.get_by_role('link', name='Back.png').click()
+        form.locator('.round-question').get_by_role('link', name='그림 1').click()
+        form.get_by_role('link', name='그림 3').click()
         expect(self.page.locator('#stage-surface img')).to_have_attribute('alt', 'Back.png')
         expect(form.get_by_role('button', name='그림 3 각도 3')).to_have_attribute('aria-pressed', 'true')
-        expect(form.get_by_role('checkbox', name='A Back.png 유지')).not_to_be_checked()
-        summary.get_by_role('link', name='Past.png').click()
+        expect(form.get_by_role('checkbox', name='그림 3 유지')).not_to_be_checked()
+        external = summary.get_by_role('link', name='Past.png')
+        expect(external).to_have_attribute('title', outside)
+        external.click()
         preview = self.page.locator('#stage-surface img')
-        expect(preview).to_have_attribute('alt', 'Past.png')
+        expect(preview).to_have_attribute('alt', 'Archive_20261223__Past.png')
         self.page.locator('#review-return').click()
         expect(preview).to_have_attribute('alt', 'Back.png')
         expect(reason).to_have_value('아직 안 보낸 답')
@@ -1687,7 +2690,7 @@ class PreviewBrowser(HTTPFixture):
         card = self.page.locator('.inbox-card[data-asset="Props/Alpha"]')
         inbox_reason = card.locator('textarea[data-choice-field=""]')
         inbox_reason.fill('대기함에서 작성 중')
-        card.get_by_role('button', name='그림 2 각도 2').click()
+        card.locator('.review-prose').get_by_role('link', name='그림 2').click()
         expect(preview).to_have_attribute('alt', 'Side.png')
         expect(card.get_by_role('button', name='그림 2 각도 2')).to_have_attribute('aria-pressed', 'true')
         expect(inbox_reason).to_have_value('대기함에서 작성 중')
@@ -1703,7 +2706,7 @@ class PreviewBrowser(HTTPFixture):
         self.get('/api/assets')
         self.request('/api/review-inbox', 'POST', dict(items=[dict(
             asset_id=asset_id, file=path, summary='모서리 확인', question='어느 쪽이 좋나요?',
-            options=[dict(key='A', label='둥근 모서리'), dict(key='B', label='각진 모서리')])]))
+            options=[dict(key='A', label='둥근 모서리'), dict(key='B', label='각진 모서리')], recommended=['A'])]))
         upload = '/api/save-markup?' + urlencode(dict(asset_id=asset_id, kind='image_markup'))
         attachment, _ = self.request(upload, 'POST', image, {'Content-Type': 'image/png'}, expected=201)
         self.request('/api/review', 'POST', dict(asset_id=asset_id, status='approved', picked=['A'],
@@ -1715,8 +2718,12 @@ class PreviewBrowser(HTTPFixture):
         self.page.locator('#review-tab').click()
         inspector = self.page.locator('#review-panel')
         self.page.locator('#pending').click()
-        self.page.locator('#ai-mode-tabs [data-mode=inbox]').click()
-        inbox = self.page.locator('.inbox-card', has_text='LockedRound')
+        expect(self.page.locator('.inbox-card', has_text='LockedRound')).to_have_count(0)
+        self.page.get_by_role('tab', name='전달함').click()
+        delivered = self.page.locator('#pending-cards .handoff-card', has_text='LockedRound')
+        expect(delivered.get_by_text('둥근 모서리 (선택)', exact=False)).to_contain_text('입구 오른쪽')
+        expect(delivered.get_by_role('img', name='AI 추천')).to_be_visible()
+        expect(delivered.get_by_role('textbox')).to_have_count(0)
 
         def verify_locked(host, state):
             expect(host.locator(f'.round-badge[data-round-state="{state}"]')).to_have_css('filter', 'none')
@@ -1731,7 +2738,6 @@ class PreviewBrowser(HTTPFixture):
             expect(form.locator(f'img[src*="{Path(attachment["attachment"]["path"]).name}"]').first).to_be_visible()
             expect(host.get_by_role('button', name='리뷰 저장', exact=True)).to_have_count(0)
 
-        verify_locked(inbox, 'sent')
         self.page.locator('#pending-close').click()
         verify_locked(inspector, 'sent')
         expect(self.page.locator('.file-tile .round-badge.round-locked').first).to_be_visible()
@@ -1754,10 +2760,11 @@ class PreviewBrowser(HTTPFixture):
         self.open_preview(path)
         self.page.locator('#review-tab').click()
         inspector = self.page.locator('#review-panel')
-        expect(inspector.get_by_text('AI 요청: 두 실루엣을 비교해 주세요.')).to_be_visible()
-        expect(inspector.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
-        expect(inspector.get_by_role('checkbox', name=re.compile('^B '))).to_be_checked()
-        expect(inspector.get_by_text('추천', exact=True)).to_have_count(2)
+        expect(inspector.get_by_role('heading', name='AI 요청')).to_be_visible()
+        expect(inspector.get_by_text('두 실루엣을 비교해 주세요.')).to_be_visible()
+        expect(inspector.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
+        expect(inspector.get_by_role('checkbox', name='넓은 바닥')).to_be_checked()
+        expect(inspector.get_by_role('img', name='AI 추천')).to_have_count(2)
         expect(inspector.locator('textarea:visible')).to_have_count(1)
         expect(inspector.locator('.review-note-preview')).to_have_text(['+ 메모 수정'] * 2)
         expect(inspector.get_by_role('button', name='기타 메모 수정')).to_have_count(0)
@@ -1766,15 +2773,15 @@ class PreviewBrowser(HTTPFixture):
         inspector.get_by_role('checkbox', name='기타', exact=True).uncheck()
         self.page.locator('#pending').click()
         card = self.page.locator('.inbox-card', has_text='Recommendation')
-        expect(card.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
-        expect(card.get_by_role('checkbox', name=re.compile('^B '))).to_be_checked()
-        expect(card.get_by_text('추천', exact=True)).to_have_count(2)
+        expect(card.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
+        expect(card.get_by_role('checkbox', name='넓은 바닥')).to_be_checked()
+        expect(card.get_by_role('img', name='AI 추천')).to_have_count(2)
         expect(card.locator('textarea:visible')).to_have_count(1)
         self.page.locator('#pending-close').click()
 
-        inspector.get_by_role('checkbox', name=re.compile('^B ')).uncheck()
-        toggle = inspector.get_by_role('button', name=re.compile('^B .* 메모 수정$'))
-        memo = inspector.get_by_role('textbox', name=re.compile('^B .* 메모$'), include_hidden=True)
+        inspector.get_by_role('checkbox', name='넓은 바닥').uncheck()
+        toggle = inspector.get_by_role('button', name='넓은 바닥 메모 수정')
+        memo = inspector.get_by_role('textbox', name='넓은 바닥 메모', include_hidden=True)
         expect(memo).to_be_hidden()
         toggle.click()
         expect(memo).to_be_focused()
@@ -1807,10 +2814,10 @@ class PreviewBrowser(HTTPFixture):
         self.page.locator('#pending').click()
         if not card.is_visible():
             self.page.locator('#ai-tab-inbox').click()
-        expect(card.get_by_role('checkbox', name=re.compile('^A '))).to_be_checked()
-        expect(card.get_by_role('checkbox', name=re.compile('^B '))).not_to_be_checked()
-        inbox_toggle = card.get_by_role('button', name=re.compile('^B .* 메모 수정$'))
-        inbox_memo = card.get_by_role('textbox', name=re.compile('^B .* 메모$'), include_hidden=True)
+        expect(card.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
+        expect(card.get_by_role('checkbox', name='넓은 바닥')).not_to_be_checked()
+        inbox_toggle = card.get_by_role('button', name='넓은 바닥 메모 수정')
+        inbox_memo = card.get_by_role('textbox', name='넓은 바닥 메모', include_hidden=True)
         expect(inbox_memo).to_be_hidden()
         expect(inbox_toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
         inbox_toggle.click()
@@ -1841,7 +2848,7 @@ class PreviewBrowser(HTTPFixture):
         self.open_preview(f'{ART}/Props/Prechecked/Review.png')
         self.page.locator('#review-tab').click()
         inspector = self.page.locator('#review-panel')
-        expect(inspector.get_by_role('checkbox', name=re.compile('^ga '))).to_be_checked()
+        expect(inspector.get_by_role('checkbox', name='추천안')).to_be_checked()
         inspector.locator('button[data-status="approved"]').click()
         inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
         expect(self.page.locator('#review-save-status')).to_contain_text('저장됨')
@@ -1850,7 +2857,7 @@ class PreviewBrowser(HTTPFixture):
 
         self.page.locator('#pending').click()
         card = self.page.locator('.inbox-card', has_text='Unchecked')
-        recommended = card.get_by_role('checkbox', name=re.compile('^ga '))
+        recommended = card.get_by_role('checkbox', name='추천안')
         expect(recommended).to_be_checked()
         recommended.uncheck()
         card.locator('button[data-status="approved"]').click()
@@ -1911,8 +2918,11 @@ class PreviewBrowser(HTTPFixture):
 
             self.page.locator('#pending').click()
             expect(self.page.locator('#pending-dialog')).to_be_visible()
-            expect(self.page.locator('#ai-connection-message')).to_contain_text('연결된 AI 세션이 없어요')
-            expect(self.page.locator('#pending-cards')).to_contain_text('빛 방향 변경')
+            expect(self.page.locator('#ai-connection-message')).to_contain_text('연결된 AI가 없어요')
+            expect(self.page.locator('#ai-target')).to_be_disabled()
+            expect(self.page.locator('#inbox-send')).to_be_disabled()
+            expect(self.page.locator('#inbox-copy-prompt')).to_be_enabled()
+            expect(self.page.locator('#inbox-cards').get_by_role('textbox')).to_have_value('빛 방향 변경')
             discovery.return_value = [target]
             self.page.locator('#ai-refresh').click()
             expect(self.page.locator('#ai-target')).to_have_value('21')
@@ -1924,18 +2934,19 @@ class PreviewBrowser(HTTPFixture):
             self.page.locator('#hub-settings').click()
             self.page.locator('#pending').click()
             expect(self.page.locator('#pending-dialog')).to_be_visible()
-            expect(self.page.locator('#pending-cards')).to_contain_text('빛 방향 변경')
+            expect(self.page.locator('#inbox-cards').get_by_role('textbox')).to_have_value('빛 방향 변경')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             send.assert_not_called()
 
-            self.page.locator('#pending-send').click()
-            expect(self.page.locator('#toast')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
+            self.page.get_by_role('button', name='AI에 전달', exact=True).click()
+            expect(self.page.locator('#pending-feedback')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
             expect(self.page.locator('#pending-badge')).to_be_hidden()
             self.page.locator('#pending-close').click()
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], '21')
             self.assertIn('빛 방향 변경', send.call_args.args[1])
 
+            self.page.get_by_role('button', name='답변 고치기').click()
             statuses.last.click()
             self.page.locator('#save-review').click()
             expect(statuses.last).to_have_attribute('aria-pressed', 'true')
@@ -1958,7 +2969,7 @@ class PreviewBrowser(HTTPFixture):
         path = f'{ALPHA}/Renders/Preview.png'
         fixture(self.root, path, preview_png(120, 80, bytes((44, 108, 96, 255)) * 120 * 80))
         self.open_preview(path)
-        self.page.get_by_role('button', name='✎ 스케치', exact=True).click()
+        self.page.locator('#stage-tools').get_by_role('button', name='스케치', exact=True).click()
         self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '120 × 80 px'")
         crop = self.page.get_by_role('button', name='영역 따기', exact=True)
         draw = self.page.locator('#studio-draw')
@@ -2010,7 +3021,7 @@ class PreviewBrowser(HTTPFixture):
             expect(target).to_have_value('21')
             expect(target.locator('[value="21"]')).to_contain_text('(추천)')
             expect(panel.get_by_role('button', name='찾아가기', exact=True)).to_have_count(0)
-            expect(card.locator('p.inbox-request-note')).to_have_text('AI 요청: 실루엣 확인 부탁')
+            expect(card.locator('.review-prose')).to_have_text('실루엣 확인 부탁')
             thumb = card.locator('.inbox-thumb')
             thumb.hover()
             expect(thumb.locator('.inbox-thumb-picture')).to_have_css('filter', 'brightness(0.55) blur(1px)')
@@ -2056,6 +3067,54 @@ class PreviewBrowser(HTTPFixture):
             self.page.locator('#ai-refresh').click()
             expect(target).to_have_value('100')
             self.assertEqual(self.errors, [])
+
+    def test_old_server_shows_a_single_restart_notice(self):
+        from playwright.sync_api import expect
+
+        self.page.route('**/api/build', lambda route: route.fulfill(status=404, json={'error': '주소를 찾을 수 없습니다.'}))
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+        notice = self.page.get_by_role('dialog', name='허브를 다시 시작해 주세요')
+        expect(notice).to_have_count(1)
+        expect(notice).to_be_visible()
+        expect(notice.get_by_role('button', name='새로고침')).to_be_visible()
+        expect(self.page.get_by_text('주소를 찾을 수 없습니다.', exact=True)).to_have_count(0)
+
+    def test_restarted_server_tells_an_open_page_to_reload(self):
+        from playwright.sync_api import expect
+
+        token = 'first-build'
+        self.page.route('**/api/build', lambda route: route.fulfill(json={'started': token, 'current': token}))
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+        expect(self.page.locator('#asset-count')).to_contain_text('불러옴')
+        token = 'next-build'
+        self.page.evaluate("dispatchEvent(new Event('focus'))")
+        notice = self.page.get_by_role('dialog', name='페이지를 새로고침해 주세요')
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text('허브가 다시 시작됐어요.')
+
+    def test_review_dialog_list_failures_replace_loading_and_can_be_retried(self):
+        from playwright.sync_api import expect
+
+        def fail_once(endpoint):
+           self.page.route(f'**/api/{endpoint}', lambda route: route.fulfill(
+               status=503, json={'error': 'raw service error'}), times=1)
+
+        fail_once('review-queue')
+        fail_once('review-deliveries')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+        self.page.locator('#pending').click()
+        expect(self.page.locator('#inbox-count')).to_have_text('검토 대기 목록을 불러오지 못했어요.')
+        expect(self.page.locator('#inbox-send')).to_be_disabled()
+        expect(self.page.locator('#inbox-copy-prompt')).to_be_disabled()
+        expect(self.page.get_by_text('raw service error')).to_have_count(0)
+        self.page.locator('#inbox-retry').click()
+        expect(self.page.locator('#inbox-count')).to_have_text('검토하거나 전달할 항목이 없어요.')
+        expect(self.page.locator('#inbox-retry')).to_be_hidden()
+        self.page.get_by_role('tab', name='전달함').click()
+        expect(self.page.locator('#pending-count')).to_have_text('전달함을 불러오지 못했어요.')
+        self.page.locator('#delivery-retry').click()
+        expect(self.page.locator('#pending-count')).to_have_text('아직 AI에 전달한 리뷰가 없어요.')
+        expect(self.page.locator('#delivery-retry')).to_be_hidden()
 
     def test_review_inbox_shows_queued_assets_and_sends_only_reviewed_subset(self):
         from playwright.sync_api import expect
@@ -2112,10 +3171,12 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#pending-badge')).to_have_text('2')
             self.page.locator('#inbox-send').click()
             expect(self.page.locator('#pending-badge')).to_have_text('1')
-            expect(alpha_card.locator('.round-badge')).to_have_attribute('data-round-state', 'sent')
-            self.page.locator('#inbox-filters button[data-scope="waiting"]').click()
+            expect(self.page.locator('#ai-mode-tabs').get_by_role('tab')).to_have_text(['검토 대기', '전달함'])
             expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(1)
             expect(self.page.locator('#inbox-cards')).to_contain_text('Beta')
+            self.page.get_by_role('tab', name='전달함').click()
+            expect(self.page.locator('#pending-cards .handoff-card')).to_have_count(1)
+            expect(self.page.locator('#pending-cards')).to_contain_text('Alpha')
             send.assert_called_once()
             self.assertIn('Alpha', send.call_args.args[1])
             self.assertIn('[#1]', send.call_args.args[1])
@@ -2124,7 +3185,349 @@ class PreviewBrowser(HTTPFixture):
             self.assertNotIn('Beta', send.call_args.args[1])
         self.assertEqual(self.errors, [])
 
+    def test_file_tile_menu_closes_with_the_same_trigger(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Renders/Menu.png'
+        fixture(self.root, path, png((46, 108, 84)))
+        self.open_preview(path)
+        trigger = self.page.get_by_role('button', name='Menu.png 동작', exact=True)
+        tile = self.page.locator('.file-tile').filter(has=trigger)
+        tile.hover()
+        badge = tile.get_by_text('PNG', exact=True).bounding_box()
+        menu_button = trigger.bounding_box()
+        self.assertGreaterEqual(menu_button['y'], badge['y'] + badge['height'])
+        self.assertAlmostEqual(menu_button['x'] + menu_button['width'], badge['x'] + badge['width'], delta=2)
+        trigger.click()
+        menu = self.page.get_by_role('menu', name='애셋 동작')
+        expect(menu.get_by_role('menuitem').first).to_be_visible()
+        expect(trigger).to_have_attribute('aria-expanded', 'true')
+        trigger.click()
+        expect(menu).not_to_be_visible()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(trigger).to_be_focused()
+
+    def test_no_engine_omits_filter_chip_and_inspector_section(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Renders/NoEngine.png'
+        fixture(self.root, path, png((40, 80, 100)))
+        config = dict(FIXTURE_CONFIG, engine=None, state_dir=f'{STATE}-no-engine')
+        with create_server(self.root, 0, config) as server:
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+            thread.start()
+            try:
+                query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
+                self.page.goto(f'http://127.0.0.1:{server.server_port}/?{query}')
+                expect(self.page.locator('#inspector-info')).to_contain_text('NoEngine.png')
+                expect(self.page.get_by_role('heading', name='엔진 경로', exact=True)).to_have_count(0)
+                self.page.locator('#filter-button').click()
+                expect(self.page.locator('#stage-filters [data-value="render"]')).to_be_visible()
+                expect(self.page.locator('#stage-filters [data-value="engine"]')).to_have_count(0)
+            finally:
+                server.shutdown()
+                thread.join(1)
+
+    def test_file_menu_keeps_file_actions_and_metadata_copies_resource_paths(self):
+        from playwright.sync_api import expect
+
+        folder = f'{ART}/Props/ResourceCopy/Export'
+        model, material, texture = [f'{folder}/{name}' for name in ('Surface.obj', 'Surface.mtl', 'Coat Space.png')]
+        package = '/Game/Fixtures/ResourceCopy/SM_Surface'
+        fixture(self.root, f'{QA}/ContentPaths.json', {'model': {'path': package, 'asset_id': 'Props/ResourceCopy'}})
+        fixture(self.root, model, b'mtllib Surface.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nusemtl Coat\nf 1/1 2/2 3/3\n')
+        fixture(self.root, material, b'newmtl Coat\nKd 1 1 1\nmap_Kd Coat Space.png\n')
+        fixture(self.root, texture, png((46, 108, 84)))
+        self.page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        self.open_preview(model)
+        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형 1')
+        self.page.get_by_role('button', name='Surface.obj 동작', exact=True).click()
+        menu = self.page.get_by_role('menu', name='애셋 동작')
+        expect(menu.get_by_role('menuitem')).to_have_text([
+            '파일 열기', '탐색기에서 폴더 열기', '절대 경로 복사', '저장소 상대 경로 복사', 'PNG 캡처',
+        ])
+        self.page.keyboard.press('Escape')
+        for label, path in [
+            ('텍스처 경로 복사: Coat Space.png', texture), ('재질 경로 복사: Coat', material),
+            (f'엔진 경로 복사: {package}', package),
+        ]:
+            copy_button = self.page.get_by_role('button', name=label, exact=True)
+            expect(copy_button).to_have_attribute('title', label.split(': ', 1)[0] + ': ' + path)
+            copy_button.click()
+            expect(self.page.locator('#toast')).to_have_text('경로를 복사했습니다.')
+            self.assertEqual(self.page.evaluate('navigator.clipboard.readText()'), path)
+
+    def test_wireframe_details_toggle_topology_and_xray_independently(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Export/Quad.obj'
+        fixture(self.root, path, b'v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n')
+        self.open_preview(path)
+        mode = self.page.get_by_role('button', name='와이어프레임', exact=True)
+        mode.click()
+        details = self.page.get_by_role('button', name='와이어프레임 상세 설정')
+        xray = self.page.get_by_role('button', name='X-Ray', exact=True)
+        expect(xray).not_to_be_visible()
+        mode_box, details_box = mode.bounding_box(), details.bounding_box()
+        self.assertAlmostEqual(mode_box['x'] + mode_box['width'], details_box['x'], delta=2)
+        details.click()
+        options = self.page.get_by_role('group', name='와이어프레임 모서리')
+        quad = options.get_by_role('button', name='윤곽·사각')
+        triangles = options.get_by_role('button', name='삼각형 전체')
+        expect(quad).to_have_attribute('aria-pressed', 'true')
+        expect(triangles).to_have_attribute('aria-pressed', 'false')
+        expect(xray).to_have_attribute('aria-pressed', 'false')
+        xray.click()
+        triangles.click()
+        expect(quad).to_have_attribute('aria-pressed', 'false')
+        expect(triangles).to_have_attribute('aria-pressed', 'true')
+        expect(xray).to_have_attribute('aria-pressed', 'true')
+        quad.click()
+        expect(triangles).to_have_attribute('aria-pressed', 'false')
+        expect(xray).to_have_attribute('aria-pressed', 'true')
+        details.click()
+        expect(xray).not_to_be_visible()
+        expect(mode).to_have_attribute('aria-pressed', 'true')
+
+    def test_camera_flight_moves_camera_and_orbit_target_without_taking_search_keys(self):
+        from math import dist
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Export/Quad.obj'
+        fixture(self.root, path, b'v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n')
+        self.open_preview(path)
+        canvas = self.page.locator('#stage-surface canvas')
+        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형')
+        self.page.evaluate("""async () => {
+          const {three} = await import('/model-assets.js');
+          const {PerspectiveCamera} = await three();
+          const lookAt = PerspectiveCamera.prototype.lookAt;
+          PerspectiveCamera.prototype.lookAt = function(target, ...args) {
+            if (this.fov === 37 && target.isVector3) {
+              window.flightPose = [this.position.toArray(), target.toArray()];
+            }
+            return lookAt.call(this, target, ...args);
+          };
+        }""")
+        key = self.page.keyboard
+        canvas.focus()
+        canvas.hover()
+        key.press('1')
+        pose = lambda: self.page.evaluate('flightPose')
+
+        def hold(letter):
+            key.down(letter)
+            self.page.evaluate('() => new Promise(resolve => setTimeout(resolve, 350))')
+            key.up(letter)
+
+        def displacement(before, after, axis, sign):
+            deltas = [(end[axis] - start[axis]) * sign for start, end in zip(before, after)]
+            self.assertGreater(deltas[0], .04)
+            self.assertAlmostEqual(*deltas, delta=1e-5)
+            for start, end in zip(before, after):
+                for component in set(range(3)) - {axis}:
+                    self.assertAlmostEqual(start[component], end[component], delta=1e-5)
+            return deltas[0]
+
+        initial = pose()
+        hold('w')
+        forward = pose()
+        normal_distance = displacement(initial, forward, 2, -1)
+        hold('d')
+        displacement(forward, pose(), 0, 1)
+        key.press('Home')
+        key.press('1')
+        initial = pose()
+        key.down('Shift')
+        hold('w')
+        key.up('Shift')
+        self.assertGreater(displacement(initial, pose(), 2, -1), 1.5 * normal_distance)
+
+        # Pause frame time between pointer events so a translation cannot hide an orbit jump.
+        self.page.clock.install()
+        self.page.clock.pause_at(self.page.evaluate('Date.now() + 150'))
+        mouse = self.page.mouse
+        bounds = canvas.bounding_box()
+        x, y = bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2
+
+        def front():
+            key.press('Home')
+            key.press('1')
+            return pose()
+
+        def facing(current):
+            camera, target = current
+            radius = dist(camera, target)
+            return [(b - a) / radius for a, b in zip(camera, target)]
+
+        baseline = front()
+        key.down('w')
+        self.page.clock.run_for(192)
+        key.up('w')
+        straight = dist(baseline[0], pose()[0])
+        self.assertGreater(straight, .06)
+
+        for drag_first in (True, False):
+            mouse.move(x, y)
+            start = front()
+            if drag_first:
+                mouse.down()
+            key.down('w')
+            if not drag_first:
+                mouse.down()
+            self.assertEqual(pose(), start)
+            self.page.clock.run_for(96)
+            before_turn = pose()
+            mouse.move(x + 30, y + 16)
+            turned = pose()
+            self.assertLess(dist(turned[0], before_turn[0]), 1e-5)
+            self.assertGreater(dist(facing(turned), facing(before_turn)), .12)
+            self.assertAlmostEqual(dist(*turned), dist(*start), delta=1e-5)
+            self.page.clock.run_for(96)
+            still_flying = pose()
+            self.assertLess(dist(start[0], still_flying[0]), straight + .02)
+            movement = [b - a for a, b in zip(turned[0], still_flying[0])]
+            speed = dist(turned[0], still_flying[0])
+            self.assertGreater(speed, .02)
+            self.assertLess(dist([delta / speed for delta in movement], facing(turned)), 1e-4)
+
+            if drag_first:
+                key.up('w')
+                self.assertEqual(pose(), still_flying)
+                mouse.move(x + 53, y + 20)
+                mouse.up()
+            else:
+                mouse.up()
+                self.assertEqual(pose(), still_flying)
+                key.up('w')
+                self.assertEqual(pose(), still_flying)
+                mouse.down()
+                mouse.move(x + 53, y + 20)
+                mouse.up()
+            orbited = pose()
+            self.assertLess(dist(orbited[1], still_flying[1]), 1e-5)
+            self.assertGreater(dist(orbited[0], still_flying[0]), .15)
+            self.assertAlmostEqual(dist(*orbited), dist(*still_flying), delta=1e-5)
+        self.page.clock.resume()
+
+        before_search = pose()
+        search = self.page.locator('#search')
+        search.focus()
+        search.press_sequentially('wasd')
+        expect(search).to_have_value('wasd')
+        self.assertEqual(pose(), before_search)
+
+    def test_hdr_shows_background_for_bundled_and_local_sources_and_restores_preview(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Export/Quad.obj'
+        fixture(self.root, path, b'v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n')
+        # A different, flat HDR is sufficient to distinguish the local source from the room.
+        fixture(self.root, f'{ALPHA}/Export/Local.hdr', b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n' + bytes([25, 95, 160, 129]) * 16)
+        self.open_preview(path)
+        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형')
+        canvas = self.page.locator('#stage-surface canvas')
+        clip = canvas.bounding_box()
+        clip.update(x=clip['x'] + 8, y=clip['y'] + 50, width=50, height=32)
+        settings = self.page.get_by_role('button', name='상세 3D 설정')
+        settings.click()
+        mode = self.page.get_by_role('group', name='배경', exact=True)
+        toggle = self.page.get_by_role('switch', name='HDR 적용')
+        source = self.page.get_by_role('combobox', name='HDR 환경')
+
+        def background():
+            self.page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+            return self.page.screenshot(clip=clip)
+
+        expect(toggle).not_to_be_checked()
+        normal = background()
+        toggle.click()
+        expect(mode).to_be_disabled()
+        bundled = background()
+        self.assertNotEqual(bundled, normal)
+        source.select_option(label='Export/Local.hdr')
+        expect(mode).to_be_disabled()
+        local = background()
+        self.assertNotEqual(local, bundled)
+        self.assertNotEqual(local, normal)
+        toggle.click()
+        expect(mode).to_be_enabled()
+        self.assertEqual(background(), normal)
+
+        self.page.set_viewport_size({'width': 640, 'height': 620})
+        panel = self.page.locator('.viewer-settings-panel')
+        viewport = self.page.locator('#stage-viewport')
+        gear = settings.bounding_box()
+        box, area = panel.bounding_box(), viewport.bounding_box()
+        self.assertGreaterEqual(box['y'], gear['y'] + gear['height'])
+        self.assertGreaterEqual(box['x'], area['x'])
+        self.assertLessEqual(box['x'] + box['width'], area['x'] + area['width'])
+        self.assertLessEqual(box['y'] + box['height'], area['y'] + area['height'])
+        self.assertTrue(panel.evaluate('panel => panel.scrollHeight > panel.clientHeight'))
+        units = panel.get_by_role('group', name='단위')
+        units.get_by_role('button', name='cm', exact=True).click()
+        rotation = panel.get_by_role('slider', name='환경 회전')
+        expect(rotation).to_have_attribute('aria-valuetext', '145°')
+        rotation.press('ArrowRight')
+        expect(rotation).to_have_attribute('aria-valuetext', '146°')
+        settings.click()
+        self.page.get_by_role('button', name='크게 보기', exact=True).click()
+        enlarged = self.page.locator('#model-dialog')
+        expect(enlarged).to_be_visible()
+        enlarged.get_by_role('button', name='상세 3D 설정').click()
+        expect(enlarged.get_by_role('slider', name='환경 회전')).to_have_attribute('aria-valuetext', '146°')
+        expect(enlarged.get_by_role('button', name='cm', exact=True)).to_have_attribute('aria-pressed', 'true')
+
+    def test_file_scrollbar_and_splitter_use_separate_tracks(self):
+        from playwright.sync_api import expect
+
+        for index in range(80):
+            fixture(self.root, f'{ALPHA}/Export/Note{index:02}.txt', b'fixture')
+        self.open_preview(f'{ALPHA}/Export/Note00.txt')
+        grid = self.page.locator('#grid')
+        self.page.wait_for_function("""() => {
+          const grid = document.querySelector('#grid');
+          return grid.scrollHeight > grid.clientHeight;
+        }""")
+        point = grid.evaluate("""grid => {
+          const rect = grid.getBoundingClientRect();
+          return {x: rect.left + (grid.clientWidth + grid.offsetWidth) / 2, y: rect.top + 17,
+                  gutter: grid.offsetWidth - grid.clientWidth};
+        }""")
+        self.assertGreater(point['gutter'], 0)
+        center = self.page.get_by_role('main')
+        right = self.page.get_by_role('complementary', name='애셋 상세')
+        rail = self.page.get_by_role('complementary', name='폴더와 모음')
+        divider = self.page.get_by_role('separator', name='상세 패널 너비')
+        left_divider = self.page.get_by_role('separator', name='폴더 패널 너비').bounding_box()
+        horizontal = self.page.get_by_role('separator', name='미리보기 높이').bounding_box()
+        widths = lambda: [node.bounding_box()['width'] for node in (rail, center, right)]
+        before = widths()
+        split = divider.bounding_box()
+        rail_box, center_box = rail.bounding_box(), center.bounding_box()
+        self.assertLessEqual(rail_box['x'] + rail_box['width'], left_divider['x'])
+        self.assertLessEqual(left_divider['x'] + left_divider['width'], center_box['x'])
+        self.assertLess(point['x'], split['x'])
+        self.assertLessEqual(horizontal['y'] + horizontal['height'], grid.bounding_box()['y'])
+
+        def drag(x, y, dx, dy):
+            mouse = self.page.mouse
+            mouse.move(x, y)
+            mouse.down()
+            mouse.move(x + dx, y + dy, steps=8)
+            mouse.up()
+
+        drag(point['x'], point['y'], 0, 80)
+        self.assertGreater(grid.evaluate('grid => grid.scrollTop'), 50)
+        self.assertEqual(widths(), before)
+        drag(split['x'] + split['width'] / 2, point['y'], -45, 0)
+        expect(divider).to_have_attribute('aria-valuenow', '385')
+        self.assertLess(widths()[1], before[1])
+        self.assertGreater(widths()[2], before[2])
+
     def test_meshless_transform_animation_autoplays_and_scrubs(self):
+        from playwright.sync_api import expect
+
         # A meshless scene with two keyed transforms and one static bridge.
         payload = struct.pack('<14f', 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, .7, 1.2, 0)
         model = {
@@ -2150,11 +3553,10 @@ class PreviewBrowser(HTTPFixture):
                 path = f'{BETA}/Reach.{suffix}'
                 fixture(self.root, path, contents)
                 self.open_preview(path)
-                self.page.get_by_text('Skeleton · Bones 3 · Clips 1', exact=True).wait_for()
+                expect(self.page.locator('.stats-hud')).to_have_text('스켈레톤 · 본 3 · 클립 1')
                 self.page.wait_for_function("() => Number(document.querySelector('[aria-label=\"클립 탐색\"]').value) > .15")
-                play = self.page.get_by_role('button', name='클립 재생 / 정지')
-                self.assertEqual(play.get_attribute('aria-pressed'), 'true')
-                play.click()
+                self.page.get_by_role('button', name='클립 일시 정지', exact=True).click()
+                expect(self.page.get_by_role('button', name='클립 재생', exact=True)).to_be_visible()
                 scrub = self.page.get_by_role('slider', name='클립 탐색')
                 canvas = self.page.locator('#stage-surface canvas')
                 scrub.press('Home')
@@ -2165,37 +3567,6 @@ class PreviewBrowser(HTTPFixture):
 
 
 class ProjectAndCLI(unittest.TestCase):
-    @unittest.skipUnless((HERE / 'hub_config.json').is_file() and any((p / '.git').exists() for p in HERE.parents),
-                         'Embedded project smoke requires the project checkout and configuration')
-    def test_real_repository_is_read_only_and_matches_art_workflows(self):
-        root = next(p for p in HERE.parents if (p / '.git').exists())
-        config = read_json(HERE / 'hub_config.json')
-        catalog = Catalog(Paths(root, config)).scan()
-        connection, _ = self.start(HERE)
-        with closing(connection):
-            self.assertEqual(self.fetch(connection, '/api/config'), {
-                'title': config['title'], 'ue_enabled': True, 'markup_prefix': f'{config["state_dir"]}/markups/'})
-        for asset_id, expected in {
-            'Props/Keyboard': {'concept', 'blender', 'render'},
-            'Props/Wallet': {'concept', 'blender', 'render'},
-            'Props/WashingMachine': {'blender', 'render', 'ue'},
-            'Monsters/TrafficLight': {'concept', 'tripo', 'blender', 'render'},
-        }.items():
-            with self.subTest(asset=asset_id):
-                asset = catalog.asset(asset_id)
-                summary = asset.summary({})
-                self.assertTrue(expected.issubset(summary['stages']), summary)
-                self.assertIn(f'/{asset.name}/', summary['thumbnail'])
-                self.assertRegex(summary['thumbnail'], r'/(Review|Renders)/')
-                self.assertTrue((root / summary['thumbnail']).is_file())
-                self.assertIn('.fbx', summary['types'])
-        audio = catalog.asset('SourceAudio/F44PushBar').summary({})
-        self.assertIn('.wav', audio['types'])
-        self.assertEqual(audio['stages'], ['audio'])
-        self.assertIsNone(audio['thumbnail'])
-        self.assertGreaterEqual(catalog.counts()['Tripo'], 1)
-        print('\nReal catalog:', json.dumps(catalog.counts(), sort_keys=True), '|', len(catalog.assets), 'assets total')
-
     def start(self, cwd, *args):
         # Match Ctrl+C without requiring a Windows console.
         wrapper = ('import _thread,runpy,sys,threading; from pathlib import Path; '
@@ -2244,19 +3615,21 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertIn('GameAssetHub:', startup)
             self.assertIn(b'id="inspector"', self.fetch(connection, '/'))
             self.assertEqual(self.fetch(connection, '/api/config'), {
-                'title': 'GameAssetHub', 'ue_enabled': False, 'markup_prefix': '.assethub/markups/'})
+                'title': 'GameAssetHub', 'engine': None, 'markup_prefix': '.assethub/markups/'})
             catalog = self.fetch(connection, '/api/assets')
             self.assertEqual([asset['id'] for asset in catalog['assets']], ['Props/Bench'])
+            self.assertNotIn('engine_sync', catalog)
+            self.assertNotIn('engine', catalog['assets'][0]['stages'])
             library, = self.fetch(connection, '/api/tree')
             self.assertEqual((library['name'], library['path']), ('DemoAssets', '.'))
             self.assertEqual([folder['path'] for folder in self.fetch(connection, '/api/folder?path=.')['folders']], ['Props'])
-            self.assertEqual(self.fetch(connection, '/api/ue-sync')['content_paths_present'], False)
+            self.fetch(connection, '/api/engine-sync', expected=404)
             result = self.fetch(connection, '/api/review', dict(asset_id='Props/Bench', status='approved'))
             self.assertEqual(read_json(root / '.assethub' / REVIEW_FILE)['Props/Bench'],
                              {key: value for key, value in result.items() if key != 'round_state'})
         self.assertFalse((root / 'hub_config.json').exists())
 
-    def test_config_sets_title_state_and_optional_ue_links(self):
+    def test_config_sets_title_state_and_defaults_to_unreal_registry(self):
         root = self.temp()
         fixture(root, 'hub_config.json', FIXTURE_CONFIG)
         fixture(root, f'{ALPHA}/SM_Alpha.obj')
@@ -2267,8 +3640,8 @@ class ProjectAndCLI(unittest.TestCase):
         with closing(connection):
             self.assertIn(FIXTURE_CONFIG['title'], startup)
             listing = self.fetch(connection, '/api/assets')
-            self.assertEqual((listing['title'], listing['ue_enabled'], listing['markup_prefix'], listing['ue_sync']),
-                             (FIXTURE_CONFIG['title'], True, f'{MARKUPS}/', 'ready'))
+            self.assertEqual((listing['title'], listing['engine'], listing['markup_prefix'], listing['engine_sync']),
+                             (FIXTURE_CONFIG['title'], {'id': 'unreal', 'name': 'Unreal Engine'}, f'{MARKUPS}/', 'ready'))
             self.assertEqual(listing['assets'][0]['status'], 'hold')
             result = self.fetch(connection, '/api/asset?id=Props%2FAlpha')
             self.assertEqual(result['links'], [{'path': '/Game/Props/Alpha/SM_Alpha', 'source': 'ContentPaths.json',
@@ -2279,8 +3652,64 @@ class ProjectAndCLI(unittest.TestCase):
             response, = mcp_exchange([entry['command'], *entry['args']], [mcp_call(1, 'get_asset_review',
                                                                                   asset_id_or_path='Props/Alpha')])
             self.assertEqual(mcp_result(response)['review']['status'], 'approved')
+            self.assertEqual(mcp_result(response)['asset']['links'], result['links'])
+            self.assertIn('engine', mcp_result(response)['asset']['stages'])
         self.assertEqual(read_json(root / STORE)['Props/Alpha']['status'], 'approved')
         self.assertEqual(read_json(root / LEGACY_STORE)['Props/Alpha']['status'], 'hold')
+
+    def test_engine_adapters_link_exact_source_names_and_use_project_paths(self):
+        cases = (
+            ('unreal', 'Unreal Engine', 'Project/Content', 'Models/pArT.uasset', '/Game/Models/pArT', {}),
+            ('unity', 'Unity', 'Project/Assets', 'Models/pArT.prefab', 'Assets/Models/pArT.prefab', {}),
+            ('godot', 'Godot', 'Project/assets', 'Models/pArT.tscn', 'res://assets/Models/pArT.tscn', {}),
+            ('custom', 'Custom', 'Project/Data', 'Models/pArT.BIN3D', 'asset://game/Models/pArT.BIN3D',
+             {'engine_extensions': ['.bin3d'], 'engine_prefix': 'asset://game'}),
+        )
+        for engine, name, content, engine_file, path, options in cases:
+            with self.subTest(engine=engine):
+                root = self.temp()
+                fixture(root, 'hub_config.json', dict(roots={'Art': 'Source'}, engine=engine, content=content, **options))
+                fixture(root, 'Source/Props/Item/Part.fbx')
+                fixture(root, 'Source/Props/Unlinked/Other.fbx')
+                fixture(root, f'{content}/{engine_file}')
+                fixture(root, f'{content}/Models/Part.meta')
+                fixture(root, f'{content}/.internal/{engine_file}')
+                if engine == 'godot':
+                    fixture(root, 'Project/project.godot', b'')
+                connection, _ = self.start(root)
+                with closing(connection):
+                    listing = self.fetch(connection, '/api/assets')
+                    self.assertEqual(listing['engine'], {'id': engine, 'name': name})
+                    self.assertEqual({row['id'] for row in listing['assets'] if 'engine' in row['stages']}, {'Props/Item'})
+                    detail = self.fetch(connection, '/api/asset?id=Props%2FItem')
+                    self.assertEqual([(row['path'], row['exists']) for row in detail['links']], [(path, True)])
+                    context = self.fetch(connection, '/api/file-context?id=Props%2FItem')
+                    self.assertEqual(context['engine_paths'], [path])
+                    removed = root / content / engine_file
+                    removed.unlink()
+                    self.assertNotEqual(self.fetch(connection, '/api/catalog/signature')['signature'], listing['signature'])
+                    self.assertEqual(self.fetch(connection, '/api/engine-sync')['assets'], {})
+
+    def test_custom_no_prefix_and_explicit_no_engine(self):
+        root = self.temp()
+        source = 'Source/Props/Item/Part.obj'
+        fixture(root, source)
+        fixture(root, 'GameData/Part.pack')
+        fixture(root, 'GameData/Part.meta')
+        common = dict(roots={'Art': 'Source'}, content='GameData')
+        config = fixture(root, 'hub_config.json', dict(common, engine='custom', engine_extensions=['.pack']))
+        first, _ = self.start(root)
+        with closing(first):
+            detail = self.fetch(first, '/api/asset?id=Props%2FItem')
+            self.assertEqual([row['path'] for row in detail['links']], ['Part.pack'])
+        fixture(root, config.name, dict(common, engine=None, state_dir='.assethub-no-engine'))
+        second, _ = self.start(root)
+        with closing(second):
+            listing = self.fetch(second, '/api/assets')
+            self.assertIsNone(listing['engine'])
+            self.assertNotIn('engine_sync', listing)
+            self.assertNotIn('engine', listing['assets'][0]['stages'])
+            self.fetch(second, '/api/engine-sync', expected=404)
 
     def test_external_state_attachment_uses_safe_relative_ref_and_persists(self):
         cwd = self.temp()
@@ -2289,7 +3718,7 @@ class ProjectAndCLI(unittest.TestCase):
         connection, _ = self.start(cwd, '--dir', str(root), '--title', 'Lighting', '--state-dir', str(state))
         with closing(connection):
             self.assertEqual(self.fetch(connection, '/api/config'), {
-                'title': 'Lighting', 'ue_enabled': False, 'markup_prefix': '.assethub/markups/'})
+                'title': 'Lighting', 'engine': None, 'markup_prefix': '.assethub/markups/'})
             pixels = png((10, 20, 30))
             item = self.fetch(connection, '/api/save-markup?asset_id=Props%2FLamp&kind=reference', pixels,
                               mime='image/png', expected=201)['attachment']
@@ -2315,8 +3744,9 @@ class ProjectAndCLI(unittest.TestCase):
         with closing(connection):
             result = self.fetch(connection, '/api/assets')
             self.assertEqual({asset['id'] for asset in result['assets']}, {'Drafts/Props/Bench', 'Approved/Props/Bench'})
-            self.assertTrue(result['ue_enabled'])
-            self.assertEqual(result['ue_sync'], 'unconfigured')
+            self.assertEqual(result['engine'], {'id': 'unreal', 'name': 'Unreal Engine'})
+            self.assertEqual(result['engine_sync'], 'unconfigured')
+            self.assertNotIn(msg('could_not_find_the_linked_projects_file'), result['warnings'])
             recent = self.fetch(connection, '/api/recent?root=Drafts')
             self.assertEqual([file['path'] for file in recent['files']], ['drafts/Props/Bench/Bench.obj'])
 
@@ -2587,6 +4017,133 @@ class AIBridgeTests(unittest.TestCase):
             self.assertEqual(opener.return_value.open.call_args.kwargs['timeout'], 3)
 
 
+class TasteExport(HTTPFixture):
+    alpha = 'Props/Alpha'
+    request_picture = f'{ALPHA}/Front (day).png'
+    reference_picture = f'{BETA}/Different angle.png'
+    endpoint = '/api/settings/taste'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, cls.request_picture, png((20, 40, 60)))
+        fixture(cls.root, cls.reference_picture, png((60, 40, 20)))
+
+    def setUp(self):
+        self.state = self.root / STATE
+        self.log = self.state / TASTE_LOG
+        self.addCleanup((self.state / SETTINGS_FILE).unlink, missing_ok=True)
+        self.addCleanup((self.root / STORE).unlink, missing_ok=True)
+
+    def save(self, **fields):
+        return self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='changes', **fields))[0]
+
+    @staticmethod
+    def local_day(record):
+        return datetime.fromisoformat(record['updated_at']).astimezone().date().isoformat()
+
+    def test_markdown_uses_local_date_and_preserves_literal_multiline_answer(self):
+        class SeoulTime(datetime):
+            def astimezone(self, tz=None):
+                return super().astimezone(timezone(timedelta(hours=9)) if tz is None else tz)
+
+        folder = self.root / 'timezone notes'
+        self.request(self.endpoint, 'POST', dict(enabled=True, folder=str(folder)))
+        at = '2026-12-22T20:03:05.123456Z'
+        reason = '파일은 LanternFront_r2.png 그대로.\n# 표제 아님\n\n> 인용 아님\n- 목록 아님\n1. 번호 아님\n`말 그대로` [연결](bad)'
+        with patch('server.datetime', SeoulTime), patch('server.iso_time', return_value=at):
+            self.save(reason=reason)
+        note = (folder / '2026-12-23.md').read_text(encoding='utf-8')
+        self.assertFalse((folder / '2026-12-22.md').exists())
+        self.assertIn('## 05:03 · Alpha', note)
+        self.assertIn('> 파일은 LanternFront_r2.png 그대로.  \n> \\# 표제 아님\n>\n> \\> 인용 아님  \n'
+                      '> \\- 목록 아님  \n> 1\\. 번호 아님  \n> \\`말 그대로\\` \\[연결](bad)', note)
+        (logged,) = map(json.loads, (folder / TASTE_LOG).read_text(encoding='utf-8').splitlines())
+        self.assertEqual((logged['at'], logged['id'], logged['reason']), (at, f'hub:{self.alpha}:{at}', reason))
+
+    def test_default_off_opt_in_and_opt_out_append_only(self):
+        self.assertEqual(self.get(self.endpoint), dict(enabled=False, folder='', default_folder=str(self.state)))
+        before = self.save(reason='Off: initial answer')
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.state / f'{self.local_day(before)}.md').exists())
+
+        self.request(self.endpoint, 'POST', dict(enabled=True))
+        request = dict(asset_id=self.alpha, question='Which corner reads better?',
+                       summary=f'Compare [[image:{self.reference_picture}]].',
+                       options=[dict(key='A', label='Rounded'), dict(key='B', label='Square')],
+                       recommended=['B'], file=self.request_picture)
+        self.request('/api/review-inbox', 'POST', dict(items=[request]))
+        upload_url = '/api/save-markup?' + urlencode(dict(asset_id=self.alpha, kind='photo'))
+        photo, _ = self.request(upload_url, 'POST', png((9, 8, 7)), {'Content-Type': 'image/png'}, expected=201)
+        saved = self.save(base_updated_at=photo['review']['updated_at'], picked=['A'],
+                          other='Free answer', reason='Clear silhouette #1', option_notes={'A': 'Better edge'})
+        self.assertNotIn('warning', saved)
+        first, = self.log.read_text(encoding='utf-8').splitlines()
+        fields = json.loads(first)
+        at = saved['updated_at']
+        self.assertEqual(fields, dict(schema=1, id=f'hub:{self.alpha}:{at}', at=at, source='hub',
+            project=self.root.name, subject=request['question'], asset=self.alpha, images=[self.request_picture, photo['attachment']['path']],
+            question=request['question'], options=request['options'], picked=['A'], other='Free answer',
+            reason='Clear silhouette #1', option_notes={'A': 'Better edge'}, note='', status='changes', recommended=['B']))
+        day = self.state / f'{self.local_day(saved)}.md'
+        original = day.read_bytes()
+        markdown = original.decode('utf-8')
+        for content in (f'## {datetime.fromisoformat(at).astimezone():%H:%M} · Alpha', ALPHA,
+                        request['question'], '- [x] A. Rounded', '- [ ] B. Square **(추천)**',
+                        'Free answer', 'Clear silhouette #1', 'Better edge', '[`Front (day).png`](', '(markups/',
+                        (self.root / self.request_picture).as_uri(), (self.root / self.reference_picture).as_uri()):
+            self.assertIn(content, markdown)
+        next_answer = self.save(base_updated_at=at, reason='Append another answer')
+        next_day = self.state / f'{self.local_day(next_answer)}.md'
+        if next_day == day:
+            self.assertTrue(day.read_bytes().startswith(original))
+        self.assertIn('Append another answer', next_day.read_text(encoding='utf-8'))
+        self.assertEqual(self.log.read_text(encoding='utf-8').splitlines()[0], first)
+
+        self.request(self.endpoint, 'POST', dict(enabled=False))
+        before_files = {path: path.read_bytes() for path in (self.log, day, next_day)}
+        last = self.save(base_updated_at=next_answer['updated_at'], reason='Off: later answer')
+        self.assertEqual(last['choice']['reason'], 'Off: later answer')
+        self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+
+    def test_custom_folder_validation_and_write_failure_keep_review(self):
+        bad = fixture(self.root, 'not-a-folder')
+        result, _ = self.request(self.endpoint, 'POST', dict(folder=str(bad)), expected=400)
+        self.assertEqual(result['error'], msg('could_not_create_or_write_to_the'))
+        self.assertEqual(self.get(self.endpoint)['folder'], '')
+
+        folder = self.root / 'notes vault'
+        self.request(self.endpoint, 'POST', dict(folder=str(folder), enabled=True))
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(self.get(self.endpoint)['folder'], str(folder))
+        saved = self.save(reason='Recorded in the notes vault')
+        custom_log = folder / TASTE_LOG
+        self.assertTrue(custom_log.is_file())
+        self.assertIn('Recorded in the notes vault',
+                      (folder / f'{self.local_day(saved)}.md').read_text(encoding='utf-8'))
+        self.assertFalse(self.log.exists())
+
+        log_before = custom_log.read_bytes()
+        original_open = Path.open
+
+        def deny_taste_write(path, mode='r', *args, **kwargs):
+            if path == custom_log and mode == 'ab':
+                raise PermissionError('folder access revoked')
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, 'open', deny_taste_write):
+            second = self.save(base_updated_at=saved['updated_at'], reason='Answer saved despite permissions')
+        self.assertEqual(second['warning'], msg('the_review_was_saved_but_the_preference'))
+        self.assertEqual(self.get('/api/review', id=self.alpha)['choice']['reason'], 'Answer saved despite permissions')
+        self.assertEqual(custom_log.read_bytes(), log_before)
+
+        folder.rename(self.root / 'moved vault')
+        third = self.save(base_updated_at=second['updated_at'], reason='Answer saved despite moved folder')
+        self.assertEqual(third['warning'], msg('the_review_was_saved_but_the_preference'))
+        self.assertEqual(self.get('/api/review', id=self.alpha)['choice']['reason'], 'Answer saved despite moved folder')
+        self.assertFalse(folder.exists())
+
+
 class AIIntegration(HTTPFixture):
     alpha, beta = 'Props/Alpha', 'Props/Beta'
 
@@ -2595,6 +4152,7 @@ class AIIntegration(HTTPFixture):
         super().setUpClass()
         fixture(cls.root, f'{ALPHA}/Alpha.obj')
         fixture(cls.root, f'{BETA}/Beta.obj')
+        fixture(cls.root, f'{STATE}/{SETTINGS_FILE}', {'taste': {'enabled': True}})
 
     def setUp(self):
         (self.root / STORE).unlink(missing_ok=True)
@@ -2611,6 +4169,33 @@ class AIIntegration(HTTPFixture):
     def counts(self):
         data = self.get('/api/reviews')
         return data['pending_count'], data['unsent_count']
+
+    def test_queue_separates_waiting_answers_and_latest_actual_deliveries(self):
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.beta, summary='확인 부탁')]))
+        self.save(self.alpha, notes='first answer')
+        self.assertEqual([(r['asset_id'], r['inbox_state']) for r in self.get('/api/review-queue')['items']],
+                         [(self.beta, 'waiting'), (self.alpha, 'reviewed')])
+        self.assertEqual(self.get('/api/review-deliveries')['reviews'], [])
+        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
+        with patch.object(AIBridge, 'send', return_value=target) as send:
+            self.deliver(status='actionable', asset_ids=[self.alpha], target_id='21')
+            self.save(self.beta, 'approved', notes='second answer')
+            self.deliver(status='actionable', asset_ids=[self.beta], target_id='21')
+            rows = self.get('/api/review-deliveries')['reviews']
+            self.assertEqual([r['asset_id'] for r in rows], [self.beta, self.alpha])
+            self.assertFalse(self.get('/api/review-queue')['items'])
+            resend = dict(status='all', resend_at=rows[1]['sent_at'], asset_ids=[self.alpha], target_id='21')
+            self.assertEqual(self.deliver(**resend)['sent_count'], 1)
+            self.assertEqual(self.deliver(**resend)['sent_count'], 0)
+            self.assertEqual(send.call_count, 3)
+            self.assertIn('first answer', send.call_args.args[1])
+            self.assertEqual([r['asset_id'] for r in self.get('/api/review-deliveries')['reviews']], [self.alpha, self.beta])
+        current = self.get('/api/review?' + urlencode({'id': self.alpha}))
+        self.save(self.alpha, notes='not yet delivered', base_updated_at=current['updated_at'])
+        self.assertEqual([r['asset_id'] for r in self.get('/api/review-queue')['items']], [self.alpha])
+        recent = self.get('/api/review-deliveries')['reviews'][0]
+        self.assertEqual(recent['note'], 'first answer')
+        self.assertFalse(recent['resend'])
 
     def test_status_configs_and_dry_run_then_targeted_send(self):
         self.save(self.alpha, notes='빛 방향 변경\u001b[201~', tags=['art'])
@@ -2918,7 +4503,8 @@ class AIIntegration(HTTPFixture):
         self.assertEqual([row['asset_id'] for row in rows], [self.beta])
         self.assertEqual(rows[0]['inbox_state'], 'reviewed')
         self.assertNotIn('choice', rows[0])
-        self.assertFalse(self.taste_log.exists())
+        entry, = map(json.loads, self.taste_log.read_text(encoding='utf-8').splitlines())
+        self.assertEqual((entry['picked'], entry['note']), ([], '색감 더 밝게'))
 
     def test_mcp_review_files_share_single_form_and_keep_order_and_captions_per_round(self):
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)

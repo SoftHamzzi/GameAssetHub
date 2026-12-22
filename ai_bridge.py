@@ -13,6 +13,7 @@ import unicodedata
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from hub_i18n import msg
 from catalog import HubError
 
 AI_NAME = re.compile(r'(?<![\w-])(?:omp|claude|codex|gemini|aider|lead[ _-]+agent|agent)(?!\w)', re.I)
@@ -211,17 +212,17 @@ def send_to_tern(block_id, prompt):
     targets = discover_tern(executable=executable, only_block=block_id) if executable else ()
     target = next((target for target in targets if target['id'] == block_id), None)
     if target is None or not target['can_send']:
-        raise HubError(409, '선택한 Tern AI 세션이 연결되어 있지 않습니다. 연결을 새로고침하세요.')
+        raise HubError(409, msg('the_selected_tern_ai_session_is_disconnected'))
     if os.name == 'nt' and len(subprocess.list2cmdline([executable, 'send', block_id, 'paste', prompt]).encode('utf-16-le')) // 2 >= 32767:
-        raise HubError(413, 'Tern 한 번에 전달할 수 있는 길이를 넘었습니다. 리뷰를 나누어 보내거나 복사하세요.')
+        raise HubError(413, msg('the_review_is_too_long_for_one'))
     try:
         if tern_run(executable, 'send', block_id, 'paste', prompt).returncode:
-            raise HubError(502, 'Tern에 프롬프트를 붙여넣지 못했습니다.')
+            raise HubError(502, msg('could_not_paste_the_prompt_into_tern'))
         time.sleep(.12)
         if tern_run(executable, 'send', block_id, 'keys', 'Enter').returncode:
-            raise HubError(502, 'Tern 입력창을 확인하세요. 붙여넣었지만 Enter를 보내지 못했습니다.')
+            raise HubError(502, msg('check_the_tern_input_the_text_was'))
     except (OSError, subprocess.SubprocessError) as exc:
-        raise HubError(502, 'Tern 전달을 확인하지 못했습니다. 다시 보내기 전에 AI 입력창을 확인하세요.') from exc
+        raise HubError(502, msg('could_not_confirm_tern_delivery_check_the')) from exc
     return target
 
 
@@ -314,8 +315,8 @@ class AIBridge:
             try:
                 with build_opener(NoRedirect()).open(request, timeout=3) as response:
                     if not 200 <= response.status < 300:
-                        raise HubError(502, 'AI 웹훅이 전달을 받지 않았습니다.')
+                        raise HubError(502, msg('the_ai_webhook_did_not_accept_the'))
             except OSError as exc:
-                raise HubError(502, 'AI 웹훅이 전달을 받지 않았습니다.') from exc
+                raise HubError(502, msg('the_ai_webhook_did_not_accept_the')) from exc
             return {'label': name, 'provider': 'webhook'}
         return send_to_tern(target_id, prompt)

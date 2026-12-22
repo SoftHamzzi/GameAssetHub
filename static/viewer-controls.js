@@ -1,12 +1,20 @@
+import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
+  errorText, number, numberFormat} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {setIconButton} from './actions-menu.js';
 
+export const hdrDefaults = {intensity: 1, rotation: 145, blur: .1, brightness: 1};
+
 export const cameraViews = [
-  ['Front +Z', [0, 0, 1]], ['Back −Z', [0, 0, -1]], ['Left −X', [-1, 0, 0]],
-  ['Right +X', [1, 0, 0]], ['Top +Y', [0, 1, 1e-6]], ['Bottom −Y', [0, -1, 1e-6]], ['Iso', [1, .7, 1]],
+  [$t('camera_front'), [0, 0, 1]], [$t('camera_back'), [0, 0, -1]], [$t('camera_left'), [-1, 0, 0]],
+  [$t('camera_right'), [1, 0, 0]], [$t('camera_top'), [0, 1, 1e-6]], [$t('camera_bottom'), [0, -1, 1e-6]],
+  [$t('camera_isometric'), [1, .7, 1]],
 ];
+const multiplier = numberFormat({minimumFractionDigits: 2, maximumFractionDigits: 2});
+const percent = numberFormat({style: 'percent'});
+const clipSeconds = numberFormat({minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false});
 function element(tag, text, cls) {
-  const node = document.createElement(tag); if (text) node.textContent = text; if (cls) node.className = cls; return node;
+  const node = document.createElement(tag); if (text) $text(node, text); if (cls) node.className = cls; return node;
 }
 function button(text, fn) {
   const node = element('button', text); node.type = 'button'; node.onclick = fn; return node;
@@ -16,7 +24,7 @@ function field(text, control, host) {
   const label = element('label', text); label.append(control); host.append(label); return control;
 }
 function select(label, choices, host, change) {
-  const node = element('select'); node.append(...choices.map(([name, value]) => new Option(name, value)));
+  const node = element('select'); node.append(...choices.map(([name, value]) => $option(value, name)));
   if (change) node.onchange = () => change(node.value);
   return field(label, node, host);
 }
@@ -31,23 +39,60 @@ function slider(label, value, max, step, host, change) {
 function details(label, host, cls) {
   const node = element('details', '', cls); node.append(element('summary', label)); host.append(node); return node;
 }
+function paintSegment(strip, value) {
+  for (const control of strip.children) control.setAttribute('aria-pressed', String(control.dataset.value === value));
+}
 function segmented(host, label, choices, selected, change) {
   const group = element('div', '', 'stage-group'), strip = element('div', '', 'segmented');
-  strip.setAttribute('role', 'group'); strip.setAttribute('aria-label', label);
+  strip.setAttribute('role', 'group'); $attr(strip, 'aria-label', label);
   group.append(strip); host.append(group);
-  function paint(value) {
-    for (const control of strip.querySelectorAll('button[data-value]')) control.setAttribute('aria-pressed', String(control.dataset.value === value));
-  }
   for (const [name, value, icon] of choices) {
-    const control = button(name, () => { paint(value); change(value); });
-    if (icon) setIconButton(control, icon, name);
+    const control = setIconButton(button('', () => { paintSegment(strip, value); change(value); }), icon, name);
     control.dataset.value = value; strip.append(control);
   }
-  paint(selected); return strip;
+  paintSegment(strip, selected); return strip;
+}
+
+function settingSection(panel, title) {
+  const group = element('section', '', 'viewer-setting-section');
+  group.append(element('h3', title)); panel.append(group); return group;
+}
+function settingChoices(host, label, choices, selected, change) {
+  const line = element('div', '', 'viewer-setting');
+  const group = element('div', '', 'segmented');
+  group.role = 'group'; $attr(group, 'aria-label', label);
+  for (const [name, value] of choices) {
+    const control = button(name, () => { paintSegment(group, String(value)); change(value); });
+    control.dataset.value = value; group.append(control);
+  }
+  paintSegment(group, String(selected));
+  line.append(element('span', label), group); host.append(line);
+  return disabled => {
+    group.setAttribute('aria-disabled', String(disabled));
+    for (const control of group.children) control.disabled = disabled;
+  };
+}
+function settingSwitch(host, label, value, change) {
+  const control = checkbox(label, value, host, change);
+  control.role = 'switch';
+  control.parentElement.classList.add('viewer-setting'); return control;
+}
+function settingRange(host, label, value, max, step, format, change) {
+  const reading = element('output'); reading.setAttribute('aria-hidden', 'true');
+  function show(next) {
+    const label = format(next);
+    $prop(reading, 'value', label);
+    $attr(control, 'aria-valuetext', label);
+  }
+  const control = slider(label, value, max, step, host, next => { show(next); change(next); });
+  const line = control.parentElement, range = element('span', '', 'viewer-range');
+  line.classList.add('viewer-setting');
+  line.append(range); range.append(control, reading);
+  show(value);
 }
 
 function orientation(T, viewport, bind) {
-  const widget = element('div', '', 'axis-gizmo'); widget.setAttribute('aria-label', 'XYZ 방향');
+  const widget = element('div', '', 'axis-gizmo'); $attr(widget, 'aria-label', $t('xyz_axes'));
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 78 78');
   svg.setAttribute('aria-hidden', 'true'); widget.append(svg);
   const arrows = [[3, 0, 1, 'X'], [2, 0, -1, 'x'], [4, 1, 1, 'Y'], [5, 1, -1, 'y'], [0, 2, 1, 'Z'], [1, 2, -1, 'z']];
@@ -55,7 +100,8 @@ function orientation(T, viewport, bind) {
     const line = document.createElementNS(svg.namespaceURI, 'line'); line.classList.add(`axis-${axis}`);
     line.setAttribute('x1', 39); line.setAttribute('y1', 39); svg.append(line);
     const tip = element('button', label, `axis-tip axis-${axis}${sign < 0 ? ' axis-minus' : ''}`);
-    tip.title = `${cameraViews[index][0]} (${index + 1})`; tip.setAttribute('aria-label', cameraViews[index][0]);
+    $prop(tip, 'title', $live(() => `${cameraViews[index][0]} (${number(index + 1)})`));
+    $attr(tip, 'aria-label', cameraViews[index][0]);
     bind(tip, `view${index}`); widget.append(tip);
     return {axis, sign, line, tip};
   });
@@ -75,127 +121,164 @@ function orientation(T, viewport, bind) {
 
 export function mountViewerControls(host, viewer, file, asset, {overlay, expand, notify, bind, clips, T, canToggleSkeleton}) {
   const overlayActions = element('div', '', 'overlay-buttons');
-  const grow = setIconButton(button(), 'expand', '크게 보기', '크게 보기 (F)');
+  const grow = setIconButton(button(), 'expand', $t('enlarge'), $t('enlarge_f'));
   bind(grow, 'large', {expand: () => expand(grow)});
-  const fit = setIconButton(button(), 'fit', '화면 맞춤', '화면 맞춤 (Shift+F)');
-  const reset = setIconButton(button(), 'reset', '시점 초기화', '시점 초기화 (Home)');
+  const fit = setIconButton(button(), 'fit', $t('fit_to_view'), $t('fit_to_view_shift_f'));
+  const reset = setIconButton(button(), 'reset', $t('reset_view'), $t('reset_view_home'));
   bind(fit, 'fit'); bind(reset, 'reset');
   overlayActions.append(grow, fit, reset); overlay.append(overlayActions);
   const statsHud = element('div', '', 'stats-hud'); statsHud.hidden = true; overlay.append(statsHud);
   const hud = element('span', '', 'grid-hud'); overlay.append(hud);
   const bearing = orientation(T, overlay, bind);
-  const view = segmented(host, '3D 표시 모드', [
-    ['조명 없음', 'Unlit', 'bulbOff'], ['와이어프레임', 'Wireframe', 'wire'], ['조명 적용', 'Lit', 'bulb'],
-    ['법선', 'Normals'], ['UV', 'UV Checker'],
-  ], 'Lit', mode => {
-    wire.parentElement.hidden = mode !== 'Wireframe'; viewer.setMode(mode);
+  const wireSplit = element('div', '', 'segmented wire-split');
+  wireSplit.setAttribute('role', 'group');
+  $attr(wireSplit, 'aria-label', $t('show_wireframe'));
+  const wireMode = setIconButton(button('', () => {
+    paintSegment(view, 'Wireframe');
+    wireMode.setAttribute('aria-pressed', 'true');
+    viewer.setMode('Wireframe');
+  }), 'wire', $t('wireframe'));
+  wireMode.setAttribute('aria-pressed', 'false');
+  wireSplit.append(wireMode);
+  host.append(wireSplit);
+  const wireDetail = details('', wireSplit, 'viewer-popover wire-detail');
+  const wireToggle = setIconButton(wireDetail.firstChild, 'chevron', $t('wireframe_settings'));
+  wireToggle.setAttribute('role', 'button');
+  const wireOptions = element('div', '', 'actions viewer-popover-body');
+  wireDetail.append(wireOptions);
+  const xRay = setIconButton(button('', () => {
+    const on = xRay.getAttribute('aria-pressed') !== 'true';
+    xRay.setAttribute('aria-pressed', String(on)); viewer.setWireXRay(on);
+  }), 'xray', 'X-Ray', $t('x_ray_show_hidden_edges'));
+  xRay.setAttribute('aria-pressed', 'false');
+  wireOptions.append(xRay);
+  const edges = segmented(wireOptions, $t('wireframe_edges'), [
+    [$t('outlines_and_quads'), 'quad', 'square'], [$t('all_triangle_edges'), 'tris', 'solid'],
+  ], 'quad', value => viewer.setWireTopology(value === 'tris'));
+  $prop(edges.firstElementChild, 'title', $t('outlines_and_quads_show_outlines_and_edges'));
+  $prop(edges.lastElementChild, 'title', $t('all_triangle_edges_show_every_edge_of'));
+  const view = segmented(host, $t('3d_display_mode'), [
+    [$t('unlit'), 'Unlit', 'bulbOff'], [$t('lit'), 'Lit', 'bulb'],
+    [$t('normals'), 'Normals', 'normal'], ['UV', 'UV Checker', 'checker'],
+  ], 'Lit', value => {
+    wireMode.setAttribute('aria-pressed', 'false');
+    viewer.setMode(value);
   });
   if (canToggleSkeleton) {
     const skeleton = setIconButton(button('', () => {
       const on = skeleton.getAttribute('aria-pressed') !== 'true';
       skeleton.setAttribute('aria-pressed', String(on)); viewer.setSkeleton(on);
-    }), 'bone', '뼈대 표시');
+    }), 'bone', $t('show_skeleton'));
     skeleton.setAttribute('aria-pressed', 'false');
-    view.append(skeleton);
+    host.append(skeleton);
   }
-  segmented(host, '환경', [['없음', 'none'], ['낮', 'day', 'sun'], ['노을', 'sunset', 'sunset'], ['밤', 'night', 'moon']], 'none', viewer.setSky);
-  const guides = element('div', '', 'segmented'); guides.setAttribute('role', 'group'); guides.setAttribute('aria-label', '가이드');
+  segmented(host, $t('environment'), [[$t('none'), 'none', 'none'], [$t('day'), 'day', 'sun'], [$t('sunset'), 'sunset', 'sunset'], [$t('night'), 'night', 'moon']], 'none', viewer.setSky);
+  const guides = element('div', '', 'segmented'); guides.setAttribute('role', 'group'); $attr(guides, 'aria-label', $t('guides'));
   const grid = setIconButton(button('', () => {
     const on = grid.getAttribute('aria-pressed') !== 'true';
-    grid.setAttribute('aria-pressed', String(on)); hud.hidden = !on; viewer.setOverlay('grid', on);
-  }), 'grid', '바닥 격자');
+    grid.setAttribute('aria-pressed', String(on));
+    hud.hidden = !on;
+    viewer.setOverlay('grid', on);
+  }), 'grid', $t('floor_grid'));
   grid.setAttribute('aria-pressed', 'true');
   const human = setIconButton(button('', () => {
     const on = human.getAttribute('aria-pressed') !== 'true'; human.setAttribute('aria-pressed', String(on)); viewer.setOverlay('human', on);
-  }), 'person', '180cm 사람 기준');
+  }), 'person', $t('180_cm_person_for_scale'));
   human.setAttribute('aria-pressed', 'false'); guides.append(grid, human); host.append(guides);
 
-  const advanced = details('', overlayActions, 'viewer-popover');
-  setIconButton(advanced.firstChild, 'settings', '상세 3D 설정');
-  const panel = element('div', '', 'viewer-popover-body'); advanced.append(panel);
-  const wire = segmented(panel, '와이어프레임 설정', [['윤곽·사각', 'quad'], ['삼각형 전체', 'tris']], 'quad',
-    value => viewer.setWireTopology(value === 'tris'));
-  wire.parentElement.hidden = true;
-  wire.firstElementChild.title = '윤곽과 1° 이상 꺾인 모서리 표시';
-  wire.lastElementChild.title = '삼각형의 모든 모서리 표시';
-  const xRay = setIconButton(button('', () => {
-    const on = xRay.getAttribute('aria-pressed') !== 'true';
-    xRay.setAttribute('aria-pressed', String(on)); viewer.setWireXRay(on);
-  }), 'layers', '가려진 모서리 표시');
-  xRay.setAttribute('aria-pressed', 'false'); wire.append(xRay);
-  const options = row(), diagnostics = row(), env = row(); panel.append(options, diagnostics, env);
-  const turn = checkbox('턴테이블', false, options, viewer.turntable);
-  select('품질', [['가볍게', 'light'], ['정밀', 'detail']], options, viewer.setQuality);
-  select('조명', [['기본 스튜디오', 'studio'], ['밝은 재질검사', 'bright'], ['실루엣', 'silhouette'], ['환경광', 'environment']], options, viewer.setLight);
-  select('배경', [['테마색', 'theme'], ['밝은색', 'bright'], ['어두운색', 'dark'], ['투명(격자)', 'checker'], ['환경 이미지', 'environment']], options, viewer.setBackground);
-  checkbox('바닥', false, diagnostics, on => viewer.setOverlay('floor', on));
-  checkbox('Bounds', false, diagnostics, on => viewer.setOverlay('bounds', on));
-  select('단위', [['자동', 'auto'], ['cm', 'cm'], ['m', 'm']], diagnostics, viewer.setUnit);
-  const measurements = element('p', '', 'dimension'), diagnostic = element('p', '', 'dimension');
-  const hdrNote = element('p', '', 'dimension'), fallback = element('p', '', 'dimension');
-  hdrNote.setAttribute('role', 'status'); panel.append(measurements, diagnostic, hdrNote, fallback);
+  const advanced = details('', overlayActions, 'viewer-popover viewer-settings');
+  setIconButton(advanced.firstChild, 'settings', $t('advanced_3d_settings')).setAttribute('role', 'button');
+  const panel = element('div', '', 'viewer-popover-body viewer-settings-panel'); advanced.append(panel);
+  const screen = settingSection(panel, $t('preview'));
+  settingChoices(screen, $t('quality'), [[$t('lightweight'), 'light'], [$t('detailed'), 'detail']], 'light', viewer.setQuality);
+  const turn = settingSwitch(screen, $t('auto_rotate'), false, viewer.turntable);
+  const diagnostic = element('p', '', 'dimension');
+  screen.append(diagnostic);
+
+  const lighting = settingSection(panel, $t('lighting_and_background'));
+  const lightPreset = settingChoices(lighting, $t('lighting'),
+    [[$t('standard_lighting'), 'studio'], [$t('bright_lighting'), 'bright'], [$t('silhouette'), 'silhouette']], 'studio', viewer.setLight);
+  const backdrop = settingChoices(lighting, $t('background'),
+    [[$t('theme'), 'theme'], [$t('light_backdrop'), 'bright'], [$t('dark_backdrop'), 'dark'], [$t('transparent'), 'checker']], 'theme', viewer.setBackground);
   const hdr = asset.files.filter(item => item.ext === '.hdr');
-  const settings = {intensity: 1, rotation: 0, blur: 0, brightness: 1};
-  select('로컬 HDR', [[hdr.length ? '선택 안 함' : '이 애셋에 HDR 없음', ''],
-    ...hdr.map(item => [item.path.slice(asset.folder.length + 1), item.path])], env,
-  value => viewer.loadHDR(hdr.find(item => item.path === value)));
-  for (const [label, key, max, step] of [
-    ['환경광 세기', 'intensity', 4, .05], ['환경광 회전', 'rotation', 360, 1],
-    ['배경 흐림', 'blur', 1, .05], ['배경 밝기', 'brightness', 4, .05],
-  ]) slider(label, settings[key], max, step, env, value => {
-    settings[key] = key === 'rotation' ? value * Math.PI / 180 : value; viewer.setHDRSettings(settings);
+  const settings = {...hdrDefaults, rotation: T.MathUtils.degToRad(hdrDefaults.rotation)};
+  function chooseHDR() { viewer.setHDR(hdrOn.checked, hdr.find(item => item.path === source.value)); }
+  const hdrOn = settingSwitch(lighting, $t('use_hdr'), false, chooseHDR);
+  lighting.append(element('p', $t('hdr_affects_light_and_background'), 'dimension'));
+  const source = select($t('hdr_environment'), [[$t('default_indoor_hdr'), ''],
+    ...hdr.map(item => [item.path.slice(asset.folder.length + 1), item.path])], lighting, () => {
+    hdrOn.checked = true;
+    chooseHDR();
   });
+  source.parentElement.classList.add('viewer-setting');
+  for (const [label, key, max, step, format] of [
+    [$t('light_intensity'), 'intensity', 4, .05, value => $live(() => `${multiplier.format(value)}×`)],
+    [$t('environment_rotation'), 'rotation', 360, 1, value => $live(() => `${number(value)}°`)],
+    [$t('background_blur'), 'blur', 1, .05, percent.format],
+    [$t('background_brightness'), 'brightness', 4, .05, value => $live(() => `${multiplier.format(value)}×`)],
+  ]) settingRange(lighting, label, hdrDefaults[key], max, step, format, value => {
+    settings[key] = key === 'rotation' ? T.MathUtils.degToRad(value) : value;
+    viewer.setHDRSettings(settings);
+  });
+  const hdrNote = element('p', '', 'dimension'); hdrNote.role = 'status'; lighting.append(hdrNote);
+
+  const measure = settingSection(panel, $t('floor_and_dimensions'));
+  settingSwitch(measure, $t('show_floor'), false, on => viewer.setOverlay('floor', on));
+  settingSwitch(measure, $t('show_bounding_box'), false, on => viewer.setOverlay('bounds', on));
+  settingChoices(measure, $t('units'), [[$t('auto'), 'auto'], ['cm', 'cm'], ['m', 'm']], 'auto', viewer.setUnit);
+  const measurements = element('p', '', 'dimension'); measure.append(measurements);
 
   let syncTime = () => {}, syncPlay = () => {};
   if (clips.length) {
     const bar = element('div', '', 'stage-group clip-group'); bar.dataset.clip = ''; bar.tabIndex = 0;
-    const transport = row(), settingsRow = row(); bar.append(transport); panel.append(settingsRow);
+    const transport = row(), animation = settingSection(panel, $t('animation')); bar.append(transport);
     let looping = true, rate = 1;
-    const play = setIconButton(button(), 'play', '클립 재생', '클립 재생 (Space)');
+    const play = setIconButton(button(), 'play', $t('play_clip'), $t('play_clip_space'));
     bind(play, 'play', {play: viewer.toggleClip}); transport.append(play);
-    select('', clips.map((clip, i) => [`${clip.name || '이름 없음'} (${i + 1})`, i]), transport,
-      index => viewer.clipSelect(Number(index), {loop: looping, speed: rate})).setAttribute('aria-label', '애니메이션 클립');
-    const repeat = setIconButton(button('', () => {
-      looping = !looping; repeat.setAttribute('aria-pressed', String(looping)); viewer.clipLoop(looping);
-    }), 'repeat', '클립 반복');
-    repeat.setAttribute('aria-pressed', 'true'); settingsRow.append(repeat);
-    select('속도', [['0.5×', .5], ['1×', 1], ['2×', 2]], settingsRow, value => { rate = Number(value); viewer.clipSpeed(rate); }).value = 1;
-    const scrub = slider('', 0, 1, .001, transport, time => viewer.seek(time)); scrub.setAttribute('aria-label', '클립 탐색');
+    $attr(select('', clips.map((clip, i) => [$live(() => `${clip.name || $t('unnamed_2')} (${numberFormat().format(i + 1)})`), i]), transport,
+      index => viewer.clipSelect(Number(index), {loop: looping, speed: rate})), 'aria-label', $t('animation_clip'));
+    settingSwitch(animation, $t('loop_playback'), true, on => { looping = on; viewer.clipLoop(on); });
+    settingChoices(animation, $t('speed'), [['0.5×', .5], ['1×', 1], ['2×', 2]], 1,
+      value => { rate = value; viewer.clipSpeed(rate); });
+    const scrub = slider('', 0, 1, .001, transport, time => viewer.seek(time)); $attr(scrub, 'aria-label', $t('seek_in_clip'));
     scrub.onpointerdown = viewer.beginSeek; scrub.onlostpointercapture = viewer.endSeek;
     scrub.onpointerup = scrub.onpointercancel = viewer.endSeek;
     const time = element('output'); transport.append(time); overlay.append(bar);
-    syncTime = (now, total) => { scrub.max = total; scrub.value = now; time.value = `${now.toFixed(1)}/${total.toFixed(1)}s`; };
+    syncTime = (now, total) => {
+      scrub.max = total; scrub.value = now;
+      $prop(time, 'value', $live(() => `${clipSeconds.format(now)}/${clipSeconds.format(total)}s`));
+    };
     syncPlay = on => {
-      const label = on ? '클립 일시 정지' : '클립 재생';
-      setIconButton(play, on ? 'pause' : 'play', label, `${label} (Space)`);
+      const label = on ? $t('pause_clip') : $t('play_clip');
+      setIconButton(play, on ? 'pause' : 'play', label, $t(on ? 'pause_clip_space' : 'play_clip_space'));
     };
   }
   const tail = element('div', '', 'stage-tail'); host.append(tail);
   const capture = details('', tail, 'viewer-popover capture-menu'); capture.dataset.capture = '';
-  setIconButton(capture.firstChild, 'camera', 'PNG 캡처');
+  setIconButton(capture.firstChild, 'camera', $t('capture_png'));
   const captureBody = element('div', '', 'viewer-popover-body'), captureTools = row(); capture.append(captureBody); captureBody.append(captureTools);
-  const scale = select('해상도', [['1×', 1], ['2×', 2]], captureTools);
-  const crop = select('크롭', [['전체', 'all'], ['1:1', 'square'], ['16:9', 'wide']], captureTools);
-  const bg = checkbox('배경 포함', true, captureTools), helpers = checkbox('도우미 포함', false, captureTools);
+  const scale = select($t('resolution'), [['1×', 1], ['2×', 2]], captureTools);
+  const crop = select($t('crop'), [[$t('all'), 'all'], ['1:1', 'square'], ['16:9', 'wide']], captureTools);
+  const bg = checkbox($t('include_background'), true, captureTools), helpers = checkbox($t('include_helpers'), false, captureTools);
   const create = () => viewer.png({scale: Number(scale.value), crop: crop.value, includeBackground: bg.checked, includeHelpers: helpers.checked});
   captureTools.append(setIconButton(button('', async () => {
-    try { downloadBlob(await create(), `${file.name.replace(/\.[^.]+$/, '')}-preview.png`); notify('PNG를 다운로드했습니다.'); }
-    catch (error) { notify(error.message, true); }
-  }), 'download', 'PNG 다운로드'));
+    try { downloadBlob(await create(), `${file.name.replace(/\.[^.]+$/, '')}-preview.png`); notify($t('png_downloaded')); }
+    catch (error) { notify(errorText(error), true); }
+  }), 'download', $t('download_png')));
   if (window.ClipboardItem && navigator.clipboard?.write && ClipboardItem.supports?.('image/png') !== false) {
     captureTools.append(setIconButton(button('', async () => {
-      try { await navigator.clipboard.write([new ClipboardItem({'image/png': create()})]); notify('PNG를 복사했습니다.'); }
-      catch { notify('PNG를 복사하지 못했습니다. 다운로드를 사용하세요.', true); }
-    }), 'copy', 'PNG 복사'));
+      try { await navigator.clipboard.write([new ClipboardItem({'image/png': create()})]); notify($t('png_copied')); }
+      catch { notify($t('could_not_copy_the_png_download_it'), true); }
+    }), 'copy', $t('copy_png')));
   }
   tail.append(element('span', file.ext.toUpperCase(), 'format-pill'));
   return {
-    measure(text, source, known) { measurements.textContent = text; measurements.title = source; human.disabled = !known; human.title = known ? '180cm 사람 기준' : '180cm 사람 기준 · 단위를 먼저 지정하세요'; },
-    hdrStatus(text) { hdrNote.textContent = text; },
-    environment(on) { fallback.textContent = on ? '로컬 HDR 선택 없음 · 중립 조명 적용' : ''; },
-    diagnostic(text) { diagnostic.textContent = text; },
-    stats(text, title = '') { statsHud.textContent = text; statsHud.title = title; statsHud.hidden = !text; },
-    gridSize(value) { hud.textContent = `Grid: 1 cell = ${value}`; },
+    measure(text, source, known) { $text(measurements, text); $prop(measurements, 'title', source); human.disabled = !known; $prop(human, 'title', known ? $t('180_cm_person_for_scale') : $t('180_cm_person_for_scale_set_units')); },
+    hdrStatus(text) { $text(hdrNote, text); },
+    environment(on) { lightPreset(on); backdrop(on); },
+    diagnostic(text) { $text(diagnostic, text); },
+    stats(text, title = '') { $text(statsHud, text); $prop(statsHud, 'title', title); statsHud.hidden = !text; },
+    gridSize(value) { $text(hud, $t('grid_cell_size', {p1: value})); },
     bearing, turntable(on) { turn.checked = on; }, clipTime: syncTime, playing: syncPlay,
   };
 }

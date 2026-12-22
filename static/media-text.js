@@ -1,3 +1,4 @@
+import {t as $t, text as $text, joined, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
 
 function appendInline(parent, text) {
@@ -9,13 +10,13 @@ function appendInline(parent, text) {
     let node;
     if (code || strong || em) {
       node = document.createElement(code ? 'code' : strong ? 'strong' : 'em');
-      node.textContent = code ?? strong ?? em;
+      $text(node, code ?? strong ?? em);
     } else if (!image) {
       try {
         const url = new URL(href);
         if (['http:', 'https:', 'mailto:'].includes(url.protocol)) {
           node = document.createElement('a'); node.href = url.href;
-          node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = label;
+          node.target = '_blank'; node.rel = 'noopener noreferrer'; $text(node, label);
         }
       } catch { /* Unresolved and relative links stay text. */ }
     }
@@ -85,7 +86,7 @@ export function showText(surface, file, {api, copy}) {
   const panel = document.createElement('section'); panel.className = 'text-preview';
   const tools = document.createElement('div'); tools.className = 'actions';
   const message = document.createElement('p'); message.setAttribute('role', 'status');
-  message.textContent = '문서를 읽고 있습니다…';
+  $text(message, $t('loading_document'));
   const body = document.createElement('div'); body.className = 'text-body'; body.tabIndex = 0;
   panel.append(tools, message, body); surface.replaceChildren(panel);
   api('/api/text?' + new URLSearchParams({path: file.path}), {signal: cancel.signal}).then(data => {
@@ -94,21 +95,22 @@ export function showText(surface, file, {api, copy}) {
     let pretty, detail = '', view = 'raw', wrapped = false;
     if (file.ext === '.json' && !data.truncated) {
       try { pretty = prettyJSON(raw); view = 'formatted'; }
-      catch (error) { detail = error instanceof SyntaxError ? ' · JSON 구문 오류: 원문 표시' : ' · JSON 서식 한도: 원문 표시'; }
+      catch (error) { detail = error instanceof SyntaxError ? $t('invalid_json_showing_raw_text') : $t('json_formatting_limit_showing_raw_text'); }
     } else if (file.ext === '.md') view = 'formatted';
-    message.textContent = `${data.encoding} · ${data.size.toLocaleString()} bytes${data.truncated ? ' · 앞부분만 표시 (256 KiB 제한)' : ''}${detail}`;
+    $text(message, joined([`${data.encoding} · `, $t('bytes', {p1: data.size}),
+      data.truncated ? $t('showing_the_beginning_only_256_kib_limit') : '', detail], ''));
     function addButton(label, fn) {
-      const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+      const button = document.createElement('button'); button.type = 'button'; $text(button, label);
       button.onclick = fn; tools.append(button); return button;
     }
     const toggle = file.ext === '.md' || pretty !== undefined ? addButton('', () => {
       view = view === 'raw' ? 'formatted' : 'raw'; render();
     }) : null;
-    const wrap = addButton('줄바꿈', () => { wrapped = !wrapped; render(); });
-    setIconButton(addButton('', () => copy(raw, '원문을 복사했습니다.')), 'copy', data.truncated ? '표시 원문 복사' : '원문 복사');
+    const wrap = addButton($t('wrap_lines'), () => { wrapped = !wrapped; render(); });
+    setIconButton(addButton('', () => copy(raw, $t('raw_text_copied'))), 'copy', data.truncated ? $t('copy_visible_raw_text') : $t('copy_raw_text'));
     function render() {
       const md = file.ext === '.md' && view === 'formatted';
-      if (toggle) toggle.textContent = view === 'formatted' ? 'Raw' : file.ext === '.md' ? 'Markdown' : 'Pretty';
+      if (toggle) $text(toggle, view === 'formatted' ? 'Raw' : file.ext === '.md' ? 'Markdown' : 'Pretty');
       body.dataset.wrap = String(wrapped); wrap.hidden = md; wrap.setAttribute('aria-pressed', String(wrapped));
       const text = view === 'formatted' && pretty !== undefined ? pretty : raw;
       const lines = text.split(/\r\n|\n|\r/);
@@ -118,13 +120,16 @@ export function showText(surface, file, {api, copy}) {
         const list = document.createElement('ol'); list.className = 'code-lines';
         const items = document.createDocumentFragment();
         for (const line of shown) {
-          const item = document.createElement('li'); item.textContent = line || '\u200b'; items.append(item);
+          const item = document.createElement('li'); $text(item, line || '\u200b'); items.append(item);
         }
         list.append(items); body.replaceChildren(list);
       }
-      if (shown.length < lines.length) body.append('화면에는 처음 6,000줄만 표시합니다.');
+      if (shown.length < lines.length) {
+        const notice = document.createTextNode('');
+        $text(notice, $t('only_the_first_6_000_lines_are')); body.append(notice);
+      }
     }
     render();
-  }).catch(error => { if (!cancel.signal.aborted) message.textContent = error.message; });
+  }).catch(error => { if (!cancel.signal.aborted) $text(message, errorText(error)); });
   return () => cancel.abort();
 }
