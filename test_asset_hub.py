@@ -12,7 +12,7 @@ from http.client import HTTPConnection
 from io import BytesIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from queue import Queue
 import re
 import shutil
@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from types import SimpleNamespace
 from threading import Event, Thread
 import unittest
@@ -64,6 +65,17 @@ def fixture(root, path, data=b'asset'):
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(json.dumps(data, ensure_ascii=False).encode() if isinstance(data, dict) else data)
     return file
+
+
+def workflow_bash():
+    if os.name != 'nt':
+        return shutil.which('bash')
+    # PATH may find the WSL launcher first; use the shell that ships with Git.
+    git = shutil.which('git')
+    for folder in Path(git).resolve().parents if git else ():
+        if (folder / 'bin/bash.exe').is_file() and (folder / 'cmd/git.exe').is_file():
+            return str(folder / 'bin/bash.exe')
+    return None
 
 
 class HubUpdates(unittest.TestCase):
@@ -123,11 +135,119 @@ class HubUpdates(unittest.TestCase):
         now += update.RETRY_INTERVAL
         state.check()
         self.assertIsNone(state.offer())
-        for bad in ({'draft': True}, {'prerelease': True}, {'tag_name': 'v1.2.10-beta'},
-                    {'assets': []}, {'assets': [self.release['assets'][0],
-                    {'name': update.CHECKSUM, 'browser_download_url': 'https://other.invalid/asset'}]}):
+        for bad in ({'draft': True}, {'prerelease': True}, {'tag_name': 'v1.2.10-beta'}):
             self.assertIsNone(update.parse_release({**self.release, **bad}))
+        for unusable in ([], [self.release['assets'][0]], [self.release['assets'][0],
+                         {'name': update.CHECKSUM, 'browser_download_url': 'https://other.invalid/asset'}]):
+            self.assertTrue(update.parse_release({**self.release, 'assets': unusable})['incomplete'])
         self.assertFalse(update.newer(self.offer, '1.2.11'))
+
+    def test_release_without_download_files_is_explained_until_they_arrive(self):
+        documents = iter([{**self.release, 'assets': []}, self.release])
+        now = 100
+        state = update.UpdateState(self.state, self.home,
+                                   lambda *args, **kwargs: (json.dumps(next(documents)).encode(), {}), lambda: now)
+        worker = update.UpdateWorker(state, self.fail)
+        state.check()
+        status = worker.status()
+        self.assertIsNone(status['update'])
+        self.assertEqual(status['error'], msg('the_newer_release_has_no_download_files', p1='v1.2.10'))
+        with self.assertRaises(update.UpdateError):
+            worker.request()
+        now += update.CHECK_INTERVAL
+        state.check()
+        status = worker.status()
+        self.assertEqual((status['update'], status['error']), (self.offer, ''))
+
+    def test_automatic_update_reports_a_release_it_cannot_verify(self):
+        archive = self.root / 'bad.zip'
+        digest = self.make_zip(archive, 'unexpected.py')
+
+        def reader(url, limit, *, etag=None, output=None):
+            if url == update.LATEST:
+                return json.dumps(self.release).encode(), {}
+            if output is None:
+                return digest, {}
+            shutil.copyfile(archive, output)
+            return None, {}
+
+        class Stop(Exception):
+            pass
+
+        def stop_after_one_check(timeout):
+            raise Stop
+
+        worker = update.UpdateWorker(update.UpdateState(self.state, self.home, reader), self.fail)
+        worker.recheck = SimpleNamespace(clear=lambda: None, wait=stop_after_one_check)
+        worker.installing = True  # Skip the install loop; only the check loop is under test.
+        with patch.object(update, 'Thread') as thread:
+            worker.run()
+        with patch('sys.stderr'), self.assertRaises(Stop):
+            thread.call_args.kwargs['target']()
+        self.assertEqual(worker.status()['error']['id'], 'could_not_update')
+
+    def test_release_package_is_accepted_by_installed_1_2_hubs(self):
+        # Frozen from v1.2.0 hub_update.py. Installed copies keep these rules, so never edit them here.
+        required = {
+            '.assethub-release', 'VERSION', 'server.py', 'hub_update.py', 'mcp_server.py', 'catalog.py',
+            'hub_config.py', 'batch_tools.py', 'ai_bridge.py', 'image_headers.py', 'thumbnails.py',
+            'review_rounds.py', 'index_cache.py', 'language_packs.py', 'hub_i18n.py', 'launch_hub.bat',
+            'hub_config.example.json', 'README.md', 'README.ko.md', 'LICENSE', 'CHANGELOG.md', 'static/index.html',
+            'static/daylight-interior.hdr', 'static/i18n.js', 'static/locales/ko.json', 'static/locales/en.json',
+            'static/locales/ja.json', 'static/locales/zh.json'}
+        suffixes = {'.js', '.css', '.html', '.md', '.txt', '.json', '.svg', '.woff2'}
+        out = self.root / 'dist'
+        update.package_release(HERE, 'v' + update.version(HERE), out)
+        with ZipFile(out / update.ARCHIVE) as package:
+            names = set(package.namelist())
+        self.assertEqual(required - names, set())
+        self.assertEqual({name for name in names - required
+                          if not (name.startswith('static/') and PurePosixPath(name).suffix in suffixes)}, set())
+
+    @unittest.skipUnless(workflow_bash(), 'Running the release workflow step needs bash')
+    def test_publish_step_completes_an_existing_release_without_exposing_missing_files(self):
+        workflow = (HERE / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        step = dedent(workflow.split('        run: |\n')[-1])
+        fake = fixture(self.root, 'fake_gh.py', dedent('''
+            import json, pathlib, sys
+            _, command, tag, *args = sys.argv[1:]
+            store = pathlib.Path('release.json')
+            release = json.loads(store.read_text()) if store.exists() else None
+            if release is None and command != 'create':
+                sys.exit('release not found')
+            files = [pathlib.Path(arg).name for arg in args if arg.endswith(('.zip', '.sha256'))]
+            if command == 'create':
+                if release and not release['draft']:
+                    sys.exit('a release with the same tag name already exists: ' + tag)
+                release = {'draft': False, 'files': files}
+            elif command == 'upload':
+                release['files'] = sorted({*release['files'], *files})
+            elif command == 'edit':
+                release['draft'] = True if '--draft' in args else False if '--draft=false' in args else release['draft']
+            if command != 'view':
+                store.write_text(json.dumps(release))
+                with open('history.jsonl', 'a') as history:
+                    history.write(json.dumps(release) + '\\n')
+        ''').encode())
+        env = {**os.environ, 'GITHUB_REF_NAME': 'v1.2.10', 'FAKE_PYTHON': sys.executable, 'FAKE_GH': str(fake)}
+        complete = ['GameAssetHub.zip', 'GameAssetHub.zip.sha256']
+        for label, existing in (('none', None), ('published without files', {'draft': False, 'files': []}),
+                                ('draft', {'draft': True, 'files': []}),
+                                ('rerun', {'draft': False, 'files': complete})):
+            with self.subTest(release=label):
+                work = self.root / label
+                work.mkdir()
+                if existing:
+                    fixture(work, 'release.json', existing)
+                result = subprocess.run(
+                    [workflow_bash(), '--noprofile', '--norc', '-eo', 'pipefail', '-c',
+                     'gh() { "$FAKE_PYTHON" "$FAKE_GH" "$@"; }\n' + step],
+                    cwd=work, env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+                self.assertEqual(json.loads((work / 'release.json').read_text()), {'draft': False, 'files': complete})
+                for line in (work / 'history.jsonl').read_text().splitlines():
+                    state = json.loads(line)
+                    self.assertTrue(state['draft'] or state['files'] == complete, state)
 
     def make_zip(self, path, extra=None):
         with ZipFile(path, 'w') as archive:

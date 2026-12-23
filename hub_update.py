@@ -131,19 +131,20 @@ def write_object(path, data, *, indent=None):
 
 
 def parse_release(document):
+    """Return a stable release, marked incomplete when it lacks the files needed to install it."""
     tag = document.get('tag_name', '')
     if (document.get('draft') is not False or document.get('prerelease') is not False
             or not isinstance(tag, str) or not tag.startswith('v') or not version_key(tag[1:])):
         return None
-    assets = document.get('assets')
-    if not isinstance(assets, list):
-        return None
-    for name in (ARCHIVE, CHECKSUM):
-        matches = [item for item in assets if isinstance(item, dict) and item.get('name') == name]
-        if len(matches) != 1 or matches[0].get('browser_download_url') != asset_url(tag, name):
-            return None
     notes = document.get('body')
-    return {'tag': tag, 'notes': notes[:24000] if isinstance(notes, str) else ''}
+    release = {'tag': tag, 'notes': notes[:24000] if isinstance(notes, str) else ''}
+    assets = document.get('assets')
+    for name in (ARCHIVE, CHECKSUM):
+        matches = [item for item in assets if isinstance(item, dict) and item.get('name') == name] if isinstance(
+            assets, list) else []
+        if len(matches) != 1 or matches[0].get('browser_download_url') != asset_url(tag, name):
+            release['incomplete'] = True
+    return release
 
 
 def newer(release, current):
@@ -307,7 +308,14 @@ class UpdateState:
 
     def offer(self):
         release = self.data.get('release')
-        return release if newer(release, self.current) else None
+        return release if newer(release, self.current) and not release.get('incomplete') else None
+
+    def notice(self):
+        """Say why a newer release is not offered."""
+        release = self.data.get('release')
+        if newer(release, self.current) and release.get('incomplete'):
+            return msg('the_newer_release_has_no_download_files', p1=release['tag'])
+        return ''
 
     def check(self):
         now = int(self.clock())
@@ -389,6 +397,7 @@ class UpdateWorker:
         self.tabs = {}
         self.intent = None
         self.installing = False
+        self.download_error = ''
         self.writes = 0
         self.started = clock()
         self.source, self.refusal = None, ''
@@ -400,10 +409,11 @@ class UpdateWorker:
     def _status(self):
         with self.state.lock:
             release = self.state.offer()
+            error = update_issue(self.refusal or self.state.data.get('error')) or (
+                release and self.download_error) or self.state.notice()
             return dict(version=self.state.current, update=release, eligible=self.source is not None, managed=True,
                         auto=self.source is not None and self.state.data.get('auto', True),
-                        error=update_issue(self.refusal or self.state.data.get('error')), prepare=self.intent and self.intent[0],
-                        installing=self.installing)
+                        error=error, prepare=self.intent and self.intent[0], installing=self.installing)
 
     def automatic(self, value):
         if not isinstance(value, bool):
@@ -513,7 +523,12 @@ class UpdateWorker:
                             self.state.cache_git(candidate)
                         else:
                             self.state.cache_artifact(candidate)
+                        self.download_error = ''
                 except (OSError, ValueError, UpdateError, BadZipFile) as exc:
+                    # A release that fails verification stays unusable; a network error is just retried.
+                    if isinstance(exc, (UpdateError, BadZipFile)):
+                        self.download_error = msg('could_not_update', p1=exc.message if isinstance(exc, UpdateError)
+                                                  else msg('check_the_launcher_window'))
                     print(f'GameAssetHub update cache: {exc}', file=sys.stderr)
                 self.recheck.wait(60)
         Thread(target=check_loop, daemon=True).start()

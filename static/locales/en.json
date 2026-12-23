@@ -896,6 +896,7 @@
   "the_new_version_did_not_start_correctly": "The new version did not start correctly.",
   "check_the_launcher_window": "Check the launcher window.",
   "could_not_update": "Could not update. {p1}",
+  "the_newer_release_has_no_download_files": "{p1} is out, but it cannot be installed yet: its download files are missing from GitHub. This copy stays on its current version.",
   "running_the_previous_version_check_the_installation": "Running the previous version. Check the installation status.",
   "an_upload_name_cannot_include_a_path": "An upload name cannot include a path.",
   "check_the_file_name": "Check the file name.",

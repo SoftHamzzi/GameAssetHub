@@ -31,3 +31,7 @@ Search [existing issues](https://github.com/SoftHamzzi/GameAssetHub/issues) firs
 Keep pull requests focused, link the related issue, and report tests run and opt-in checks skipped. Include before and after screenshots for UI changes. Use shareable fixtures and redact secrets and private project paths. Reviewers check that the change solves the reported problem, that evidence covers the affected behavior, and that the patch fits the project principles above.
 
 For a user-visible change, add one short bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md). If the heading is missing, add it above the latest release. Say what someone can now do or what no longer goes wrong, not which code changed. For example: “Keep the selected asset visible when changing the sort order.” Internal-only changes do not need a line.
+
+## Releases
+
+Nobody creates a GitHub release by hand. Maintainers push a version tag and the tag workflow publishes the release with its files; follow [Publishing a release](README.md#publishing-a-release).

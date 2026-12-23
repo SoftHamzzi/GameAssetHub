@@ -896,6 +896,7 @@
   "the_new_version_did_not_start_correctly": "新版本未正确启动。",
   "check_the_launcher_window": "请检查启动窗口。",
   "could_not_update": "无法更新。{p1}",
+  "the_newer_release_has_no_download_files": "{p1} 已发布，但 GitHub 上缺少下载文件，暂时无法安装。当前仍使用现有版本。",
   "running_the_previous_version_check_the_installation": "正在运行旧版本。请检查安装状态。",
   "an_upload_name_cannot_include_a_path": "上传文件名不能包含路径。",
   "check_the_file_name": "请检查文件名。",

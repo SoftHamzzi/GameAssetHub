@@ -896,6 +896,7 @@
   "the_new_version_did_not_start_correctly": "新しいバージョンが正常に起動しませんでした。",
   "check_the_launcher_window": "起動ウィンドウを確認してください。",
   "could_not_update": "アップデートできませんでした。{p1}",
+  "the_newer_release_has_no_download_files": "{p1} が公開されていますが、GitHub にダウンロード用のファイルがないため、まだインストールできません。現在のバージョンのままになります。",
   "running_the_previous_version_check_the_installation": "前のバージョンで実行中です。インストールの状態を確認してください。",
   "an_upload_name_cannot_include_a_path": "アップロード名にパスを含めることはできません。",
   "check_the_file_name": "ファイル名を確認してください。",

@@ -896,6 +896,7 @@
   "the_new_version_did_not_start_correctly": "새 버전이 올바르게 시작되지 않았습니다.",
   "check_the_launcher_window": "실행 창을 확인해 주세요.",
   "could_not_update": "업데이트하지 못했습니다. {p1}",
+  "the_newer_release_has_no_download_files": "{p1} 버전이 나왔지만 아직 설치할 수 없습니다. GitHub에 내려받을 파일이 없습니다. 지금 버전을 계속 사용합니다.",
   "running_the_previous_version_check_the_installation": "이전 버전으로 실행 중입니다. 설치 상태를 확인해 주세요.",
   "an_upload_name_cannot_include_a_path": "업로드 이름에 경로를 넣을 수 없습니다.",
   "check_the_file_name": "파일 이름을 확인하세요.",

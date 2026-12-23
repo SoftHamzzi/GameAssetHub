@@ -68,9 +68,13 @@ git clone https://github.com/SoftHamzzi/GameAssetHub.git
 
 When a newer release is available, **Update** opens its release notes. Choose **Update now** or change **Settings → Automatic updates**. Automatic updates are on by default for official ZIP installs and eligible Git clones. The hub waits for open tabs to finish saving and restarts at the same URL. If a notice asks you to restart the hub or reload the page, follow the step it names. Reconnect any running MCP client after updating.
 
+Versions 1.0.0 and 1.1.0 cannot install 1.2.0 or later themselves. Update those once by hand: for a ZIP install, close the hub and extract the latest `GameAssetHub.zip` over its folder, replacing files; for a Git clone, run `git pull --ff-only`. Assets, hub configuration and reviews stay.
+
 The hub checks public GitHub release metadata without a token. An official ZIP install verifies the release's SHA-256 file before replacing program files and restores the previous files if the new server cannot start. An official Git clone must be clean and on a branch whose current commit is an ancestor of the published release tag. The hub fetches tags from the branch's configured remote (or `origin`) and fast-forwards only. Local changes, detached/diverged branches, nonofficial remotes, missing Git and copies bundled inside another repository disable updates; Settings shows what to do. Assets, hub configuration, and project state are not part of the update.
 
 ### Publishing a release
+
+**Never create the release by hand** (not on the GitHub website, not with `gh release create`). Pushing the tag is the whole job; the tag workflow is the only publisher.
 
 Change [`VERSION`](VERSION) and add a matching `## [x.y.z]` section to [`CHANGELOG.md`](CHANGELOG.md). Commit them with the release changes, then create and push the matching `v` tag, for example:
 
@@ -79,7 +83,15 @@ git tag -a v1.0.0 -m "GameAssetHub 1.0.0"
 git push origin v1.0.0
 ```
 
-The tag workflow runs tests on Windows and Linux and then publishes `GameAssetHub.zip`, its `.sha256` file, and the changelog section as the GitHub release notes. GitHub's generated source archives are not update packages.
+The tag workflow runs tests on Windows and Linux and then publishes `GameAssetHub.zip`, its `.sha256` file, and the changelog section as the GitHub release notes. If a release for the tag already exists, the workflow hides it as a draft, uploads both files and the notes, then publishes it as the latest release. If the run fails, fix the cause and re-run it; do not finish the release by hand. Then check that both files are listed:
+
+```sh
+gh release view v1.0.0 --json isDraft,assets --jq ".isDraft, .assets[].name"
+```
+
+GitHub's generated source archives are not update packages.
+
+Installed hubs check a package before installing it, and they are already on users' disks, so a later release cannot change that check. Versions 1.2.0 and later need every program file they shipped with to stay at the same path, and accept new files only under `static/` as `.js`, `.css`, `.html`, `.md`, `.txt`, `.json`, `.svg` or `.woff2`. A new Python module at the top level or a new binary file type would stop every installed hub from updating. The tests reject such a package.
 
 ## Multiple libraries
 

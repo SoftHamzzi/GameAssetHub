@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.2] - 2026-12-23
+
+**On 1.0.0 or 1.1.0, the Update button cannot install this version.** Update once by hand: for a ZIP install, close the hub, download `GameAssetHub.zip` from this release and extract it over the hub's folder, replacing files; for a Git clone, run `git pull --ff-only`. Your assets, settings and reviews stay. Later updates work from the hub again.
+
+**1.0.0·1.1.0 사용자:** **지금 업데이트**로는 설치되지 않습니다. 한 번만 직접 올려 주세요. ZIP으로 설치했다면 허브를 닫고 이 릴리스의 `GameAssetHub.zip`을 받아 허브 폴더에 덮어쓰고, Git 클론이라면 `git pull --ff-only`를 실행하세요. 애셋, 설정, 검토 기록은 그대로 남습니다.
+
+- 1.2.1 was published without its download files, so no install could update to it. It looked as if there was nothing newer.
+- When a newer release has no download files, **Settings → Version and updates** now says so instead of staying silent.
+- When an automatic update cannot use a release's files, Settings now shows why.
+- Includes everything listed under 1.2.1.
+
 ## [1.2.1] - 2026-12-23
 
 - Auto refresh no longer makes the page flicker: the hub reacts only to real changes, and a refresh (automatic or manual) updates just the files that changed while keeping the preview, scroll position, selection and anything you are typing.
