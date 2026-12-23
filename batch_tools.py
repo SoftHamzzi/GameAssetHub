@@ -23,7 +23,7 @@ STATE_LIMIT = 4 * 1024**2
 STATUS = frozenset(('', 'unreviewed', 'approved', 'changes', 'hold'))
 SORTS = frozenset(('name-asc', 'name-desc', 'mtime-desc', 'mtime-asc', 'size-desc', 'size-asc', 'status'))
 CATEGORIES = ART_CATEGORIES | {'', 'SourceAudio', 'ArtDocs', 'Tripo', 'Other'}
-KINDS = frozenset(('', 'model', 'image', 'audio', 'video', 'text'))
+KINDS = frozenset(('', 'model', 'effect', 'image', 'audio', 'video', 'text'))
 ORGANIZATION_FILES = {'collections': 'collections.json', 'filters': 'saved_filters.json'}
 
 

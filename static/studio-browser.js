@@ -2,7 +2,9 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, live as $live, dat
   nameOrder as $nameOrder, MessageError as $MessageError, catalogLabel, joined, number, numberFormat, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
 import {setText, syncChildren} from './dom-sync.js';
-import {roundBadge} from './review-round.js';
+import {soundThumbnail} from './audio-view.js';
+import {kindGlyphs, roundBadge} from './review-round.js';
+import {touch, phone, smaller, afar} from './touch.js';
 
 const $ = id => document.getElementById(id);
 const order = $nameOrder({numeric: true, sensitivity: 'base'});
@@ -11,14 +13,14 @@ const fullTime = $dateFormat({dateStyle: 'long', timeStyle: 'medium'});
 const monthDay = $dateFormat({month: 'short', day: 'numeric'});
 const storageSize = numberFormat({minimumFractionDigits: 1, maximumFractionDigits: 1});
 const fileGroups = new Map([
-  ['model', $t('file_group_3d')], ['image', $t('renders_images')], ['text', $t('documents')],
+  ['model', $t('file_group_3d')], ['effect', $t('effects')], ['image', $t('renders_images')], ['text', $t('documents')],
   ['audio', $t('audio')], ['other', $t('file_group_other')],
 ]);
 function fileGroup(file) {
   return file.kind === 'blend' ? 'model' : fileGroups.has(file.kind) ? file.kind : 'other';
 }
 const defaultSort = 'mtime-desc';
-const tones = {model: 'model', image: 'image', blend: 'blend', audio: 'audio', video: 'video', text: 'text'};
+const tones = {model: 'model', effect: 'video', image: 'image', blend: 'blend', audio: 'audio', video: 'video', text: 'text'};
 export const bytes = size => $live(() => size < 1024 ? `${number(size)} B` :
   size < 1024 ** 2 ? `${storageSize.format(size / 1024)} KB` : `${storageSize.format(size / 1024 ** 2)} MB`);
 
@@ -32,7 +34,7 @@ export function formatRelativeTime(mtime, now = Date.now() / 1000) {
   return monthDay.format(mtime * 1000);
 }
 
-export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, matches, narrowed, onSelect, onChange, onParent, watch, modelContext, preference, statuses}) {
+export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, matches, narrowed, onSelect, onChange, onTravel, onParent, onOpen, onAudition, watch, modelContext, preference, statuses}) {
   const grid = $('grid'), scope = $('search-scope'), sort = $('catalog-sort');
   const validSort = value => [...sort.options].some(option => option.value === value);
   let activeSort = preference('asset-hub-file-sort');
@@ -60,7 +62,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     schedule();
   }, {root: grid});
   const targets = new WeakMap();
-  function thumbURL(url) { return cacheEpoch && url?.startsWith('/api/thumb?') ? `${url}&cache=${cacheEpoch}` : url; }
+  function thumbURL(url) { return cacheEpoch && url?.startsWith('/api/thumb?') ? `${url}&cache=${cacheEpoch}` : smaller(url, 320); }
   const dropThumbnail = host => { for (const img of host.querySelectorAll('img')) img.remove(); };
   // The new picture loads underneath the old one, which leaves only once it can be replaced.
   function thumbnail(host, url) {
@@ -77,7 +79,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     }
   }
   async function runThumb() {
-    const [target, {file, host}] = queued.entries().next().value ?? [];
+    const [target, {file, host}] = queued.entries().next().value ?? [null, {}];
     if (!target || document.hidden) return;
     queued.delete(target); observer.unobserve(target);
     const request = new AbortController(), {signal} = request;
@@ -89,11 +91,15 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         else if (result.status === 204) { failed.add(file.thumb_url); dropThumbnail(host); }
         return;
       }
-      renderer ??= import('./thumb-renderer.js').then(module => module.createThumbRenderer(fileURL));
-      const engine = await renderer;
-      const asset = await modelContext(file, current, signal);
-      signal.throwIfAborted();
-      const blob = await engine.render(file, asset, signal);
+      let blob;
+      if (file.kind === 'audio') blob = await soundThumbnail(file, fileURL(file.path, file.version), signal);
+      else {
+        renderer ??= import('./thumb-renderer.js').then(module => module.createThumbRenderer(fileURL));
+        const engine = await renderer;
+        const asset = await modelContext(file, current, signal);
+        signal.throwIfAborted();
+        blob = await engine.render(file, asset, signal);
+      }
       signal.throwIfAborted();
       if (!blob) { failed.add(file.thumb_url); dropThumbnail(host); return; }
       const response = await fetch(file.thumb_url, {method: 'POST', signal,
@@ -223,14 +229,17 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   function select(file, folder = null, scroll = false) {
     selected = folder?.path ?? file?.path ?? null;
     selectedGroup = folder ? 'folder' : file && fileGroup(file);
-    const query = new URLSearchParams();
-    if (current.recent) query.set('view', 'recent');
-    else if (current.path) query.set('folder', current.path);
-    if (file && !folder && file.path !== current.hero?.path) query.set('file', file.path);
-    window.history.replaceState(null, '', location.pathname + (query.size ? `?${query}` : ''));
+    address(file && !folder && file.path !== current.hero?.path ? file.path : null);
     paintSelection();
     if (scroll) grid.querySelector(`[data-entry="${CSS.escape(selected)}"]`)?.scrollIntoView({block: 'nearest'});
     return onSelect(file, folder, current);
+  }
+  function address(file) {
+    const query = new URLSearchParams();
+    if (current.recent) query.set('view', 'recent');
+    else if (current.path) query.set('folder', current.path);
+    if (file) query.set('file', file);
+    window.history.replaceState(window.history.state, '', location.pathname + (query.size ? `?${query}` : ''));
   }
   const folderURL = (path, recursive) => '/api/folder?' + new URLSearchParams({path, recursive: Number(recursive)});
   async function navigate(path, {move, preferred, preserve = false, choose = true, recent = false, searchScope = scope.value} = {}) {
@@ -259,7 +268,10 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       if (local.hero && !index.has(local.hero.path)) index.set(local.hero.path, local.hero);
       for (const crumb of local.breadcrumbs) expanded.add(crumb.path);
       paintNav(); paint(moved, choose);
+      if (moved) onTravel();
       if (!choose) return;
+      // On a phone a file loads when it is opened, not with its folder.
+      if (phone.matches && !preferred) { if (moved) address(); return; }
       // A selection that is still listed stays mounted; its own changes are the caller's to apply.
       const listed = entry => entry.path === selected;
       if (preserve && !preferred && selected &&
@@ -303,16 +315,28 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     }
     paintSelection();
   }
+  // A name in two parts, so a narrow card shortens the middle: files of one set differ at the end.
+  function nameLabel(name) {
+    if (typeof name !== 'string') return el('strong', '', catalogLabel(name));
+    const letters = [...name], stem = name.includes('.') ? letters.lastIndexOf('.') : letters.length - 1;
+    let cut = letters.length, room = 12;
+    while (cut && (room -= letters[cut - 1] > '\u2e80' ? 2 : 1) >= 0) cut--;
+    if (cut) cut = letters.findIndex((letter, i) => i >= cut - 1 && i < stem && ' _-'.includes(letter)) + 1 || cut;
+    const node = el('strong');
+    node.append(el('span', '', letters.slice(0, cut).join('')), el('span', '', letters.slice(cut).join('')));
+    return node;
+  }
   // One tile per entry. Handlers read `file`, which every repaint moves forward.
   function createCard(file, folder) {
     const path = file.path, entry = el('article', 'file-tile'); entry.dataset.entry = path;
     if (folder) entry.dataset.folder = '';
     const open = button('', event => {
-      if (folder) { select(file.hero, file); return; }
+      if (folder) { if (touch.matches) openFolder(path); else select(file.hero, file); return; }
+      if (touch.matches && checks.size) { putCheck(file, event); return; }
       if (event.ctrlKey || event.metaKey || event.shiftKey) putCheck(file, event);
       else if (checks.size) checks.clear();
       if (!event.shiftKey) anchor = path;
-      select(file);
+      if (event.ctrlKey || event.metaKey || event.shiftKey) select(file); else onOpen(file, () => select(file));
     }, 'tile-open');
     if (folder) {
       open.ondblclick = () => openFolder(path);
@@ -323,7 +347,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     const badge = folder ? null : el('span', 'file-badge');
     media.append(glyph); if (badge) media.append(badge);
     const info = el('span', 'tile-lines'), meta = el('span', 'tile-meta'), amount = el('small');
-    meta.append(amount); info.append(el('strong', '', catalogLabel(file.name)), meta);
+    meta.append(amount); info.append(nameLabel(file.name), meta);
     open.append(media, info); entry.append(open);
     if (folder) {
       entry.append(setIconButton(button('', () => openFolder(path), 'tile-enter'), 'folderOpen', $t('open_folder_2', {p1: catalogLabel(file.name)})));
@@ -331,6 +355,15 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       const check = el('input', 'batch-checkbox'); check.type = 'checkbox'; $attr(check, 'aria-label', $t('select_for_batch_actions', {p1: file.name}));
       check.onclick = event => putCheck(file, event, check.checked); entry.append(check);
     }
+    const listen = !folder && file.kind === 'audio' ? button('', () => onAudition(file), 'tile-play') : null;
+    function sound(playing, fraction = 0) {
+      if (entry.hasAttribute('data-sounding') !== playing || !listen.firstChild) {
+        entry.toggleAttribute('data-sounding', playing);
+        setIconButton(listen, playing ? 'pause' : 'play', playing ? $t('sound_pause_card', {p1: file.name}) : $t('sound_play_card', {p1: file.name}));
+      }
+      entry.style.setProperty('--sounding', String(fraction));
+    }
+    if (listen) { sound(false); entry.append(listen); }
     const menu = setIconButton(button('', null, 'tile-menu'), 'more', $t('actions_for', {p1: file.name}));
     entry.append(menu);
     const context = {};
@@ -341,14 +374,16 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       Object.assign(context, folder ? {folder: file} : {id: file.asset_id, file});
       media.dataset.kind = folder ? 'folder' : tones[file.kind] ?? 'other';
       if (!folder) {
-        setText(glyph, ({model: '◇', blend: '◈', image: '▧', audio: '♫', video: '▷', text: '≡'})[file.kind] ?? '□');
+        setText(glyph, kindGlyphs[file.kind] ?? '□');
         setText(badge, file.ext.slice(1).toUpperCase() || $t('file'));
       }
       if (latest === file && !newest) { newest = el('span', 'latest-badge', $t('newest')); media.append(newest); }
       else if (latest !== file && newest) { newest.remove(); newest = null; }
       const thumbFile = folder ? file.hero : file;
       const url = folder ? (file.hero?.has_thumb ? file.hero.thumb_url : file.preview_url) : file.has_thumb ? file.thumb_url : null;
-      const missing = thumbFile?.thumb_url && !thumbFile.has_thumb && !failed.has(thumbFile.thumb_url) ? thumbFile : null;
+      // Drawing one needs the whole model or sound, which is too much for a phone's line; the PC draws them.
+      const drawable = thumbFile?.kind === 'blend' || !afar;
+      const missing = thumbFile?.thumb_url && !thumbFile.has_thumb && drawable && !failed.has(thumbFile.thumb_url) ? thumbFile : null;
       if (url) thumbnail(media, url);
       // A changed model keeps its old picture until the new one is rendered.
       else if (!missing) dropThumbnail(media);
@@ -386,7 +421,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         }
       } else if (parent) { parent.remove(); parent = null; }
     }
-    return {entry, update};
+    return {entry, update, sound, pick: () => folder ? select(file.hero, file) : select(file)};
   }
   const cardKey = (file, folder) => `${folder ? 'd' : 'f'}:${file.path}`;
   function card(file, options) {
@@ -515,6 +550,9 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     for (const [key, files] of groups) {
       if (files.length) blocks.push(groupSection(key, fileGroups.get(key), files, {showParent, latest, now}));
     }
+    // Touch cards are one height, so they all leave a line for reviews as soon as one of them needs it.
+    grid.toggleAttribute('data-reviews', matching.some(folder => folder.round_state || folder.review_status !== 'unreviewed') ||
+      [...groups.values()].flat().some(file => file.round_state));
     syncChildren(grid, blocks.length ? blocks : [emptyNote]);
     const kept = new Set(matching.map(file => cardKey(file, true)));
     for (const files of groups.values()) for (const file of files) kept.add(cardKey(file, false));
@@ -523,8 +561,44 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         !(selectedGroup === 'folder' ? shownFolders : shown).some(entry => entry.path === selected))) select();
     else paintSelection();
   }
+  // Arrow keys move the selection across the tiles as they are laid out, group by group.
+  grid.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !event.target.matches('.tile-open')) return;
+    const side = {ArrowLeft: -1, ArrowRight: 1}[event.key], row = {ArrowUp: -1, ArrowDown: 1}[event.key];
+    if (!side && !row) return;
+    event.preventDefault();
+    const tiles = [...grid.querySelectorAll('.file-group-items:not([hidden]) .tile-open')], from = tiles.indexOf(event.target);
+    let next = tiles[from + (side ?? row)];
+    if (row && next) {
+      const here = event.target.getBoundingClientRect(), centre = here.left + here.width / 2;
+      let top = null, best = Infinity;
+      for (let i = from + row; tiles[i]; i += row) {
+        const rect = tiles[i].getBoundingClientRect();
+        if (Math.abs(rect.top - here.top) < 2) continue;
+        top ??= rect.top;
+        if (Math.abs(rect.top - top) > 2) break;
+        const distance = Math.abs(rect.left + rect.width / 2 - centre);
+        if (distance < best) { best = distance; next = tiles[i]; }
+      }
+      if (top === null) return;
+    }
+    if (!next) return;
+    const tile = next.parentNode, folder = Object.hasOwn(tile.dataset, 'folder');
+    next.focus(); cards.get(cardKey({path: tile.dataset.entry}, folder)).pick();
+  });
+  function step(delta) {
+    const files = groups.get(selectedGroup) ?? [], next = files[files.findIndex(file => file.path === selected) + delta];
+    if (selected && next) select(next, null, true);
+  }
+  let soundingCard = null;
+  function sounding(path, playing, fraction) {
+    const tile = path && cards.get(cardKey({path}, false));
+    if (soundingCard && (soundingCard === tile) !== playing) { soundingCard.sound(false); soundingCard = null; }
+    if (playing && tile) { soundingCard = tile; tile.sound(true, fraction); }
+  }
   const openFolder = path => navigate(path, {searchScope: 'current'});
   const refresh = options => navigate(current.path, {recent: current.recent, searchScope: current.searchScope, ...options});
+  const travel = place => navigate(place.path, {...place, choose: false});
   function nav(which) {
     if (!current) return;
     if (which === 'up') { if (current.parent !== null) return openFolder(current.parent); return; }
@@ -558,7 +632,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   view(preference('asset-hub-file-view') === 'list' ? 'list' : 'grid');
   $('view-modes').onclick = event => { if (event.target.dataset.view) view(event.target.dataset.view); };
   return {
-    setTree, navigate, openFolder, refresh, paint, select, nav, setSort, sort: () => activeSort,
+    setTree, navigate, openFolder, refresh, paint, select, step, sounding, nav, travel, setSort, sort: () => activeSort,
     openInitial: () => navigate(first.get('folder') ?? '', {recent: first.get('view') === 'recent', preferred: first.get('file')}),
     current: () => current, visible: () => shown, hasChecked: () => checks.size > 0,
     file: path => index.get(path), folder: path => current?.folders.find(folder => folder.path === path),

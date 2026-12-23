@@ -1,5 +1,5 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
-  errorText, number, numberFormat} from './i18n.js';
+  errorText, joined, number, numberFormat} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {setIconButton} from './actions-menu.js';
 
@@ -119,7 +119,49 @@ function orientation(T, viewport, bind) {
   };
 }
 
-export function mountViewerControls(host, viewer, file, asset, {overlay, expand, notify, bind, clips, T, canToggleSkeleton}) {
+// What the redraw leaves out, as the exporter reported it.
+const effectLimits = {
+  lit: $t('effect_limit_lit'), time: $t('effect_limit_time'), dynamic_parameter: $t('effect_limit_parameters'),
+  scene_color: $t('effect_limit_distortion'), scene_depth: $t('effect_limit_depth'), flipbook_texture: $t('effect_limit_graph'),
+  blend_mode: $t('effect_limit_blend'), no_color: $t('effect_limit_graph'), empty_bake: $t('effect_limit_graph'),
+  renderer_not_recorded: $t('effect_limit_renderer'), ribbon_shape: $t('effect_limit_ribbon'),
+};
+const rendererNames = {sprite: $t('effect_sprites'), mesh: $t('effect_meshes'), ribbon: $t('effect_ribbons')};
+
+function effectControls(host, viewer, effect, notify, hud) {
+  const menu = details('', host, 'viewer-popover emitter-detail');
+  setIconButton(menu.firstChild, 'checkList', $t('emitters')).setAttribute('role', 'button');
+  const list = element('div', '', 'viewer-popover-body'); menu.append(list);
+  effect.emitters.forEach((emitter, index) => {
+    const types = [...new Set(effect.recording.emitters[index].renderers.map(item => item.type))];
+    const control = settingSwitch(list, emitter.name, true, on => viewer.setEmitter(index, on));
+    $prop(control.parentElement, 'title', joined(types.map(type => rendererNames[type]), ', '));
+  });
+  const {materials, notes = [], emitters} = effect.recording;
+  const limits = new Set([...[...materials, ...emitters.flatMap(item => item.renderers)].flatMap(item => item.notes ?? []), ...notes.map(item => item.note)]
+    .map(note => effectLimits[note]).filter(Boolean));
+  if (limits.size) {
+    list.append(element('p', $t('effect_redraw_differs'), 'dimension'));
+    for (const limit of limits) list.append(element('p', limit, 'dimension'));
+  }
+  let reference;
+  if (effect.hasReference) {
+    reference = setIconButton(button('', () => viewer.setReference(reference.getAttribute('aria-pressed') !== 'true')
+      .catch(error => notify(errorText(error), true))), 'image', $t('effect_engine_clip'), $t('effect_engine_clip_hint'));
+    reference.setAttribute('aria-pressed', 'false'); host.append(reference);
+  }
+  hud.hidden = false;
+  let last;
+  return {
+    showFrame(frame, frames, count) {
+      const key = `${frame}/${count}`;
+      if (key !== last) { last = key; $text(hud, $t('effect_frame_particles', {p1: frame, p2: frames, p3: count})); }
+    },
+    showReference: on => reference?.setAttribute('aria-pressed', String(on)),
+  };
+}
+
+export function mountViewerControls(host, viewer, file, asset, {overlay, expand, notify, bind, clips, T, canToggleSkeleton, effect}) {
   const overlayActions = element('div', '', 'overlay-buttons');
   const grow = setIconButton(button(), 'expand', $t('enlarge'), $t('enlarge_f'));
   bind(grow, 'large', {expand: () => expand(grow)});
@@ -140,7 +182,8 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
   }), 'wire', $t('wireframe'));
   wireMode.setAttribute('aria-pressed', 'false');
   wireSplit.append(wireMode);
-  host.append(wireSplit);
+  const surfaces = effect ? document.createDocumentFragment() : host;
+  surfaces.append(wireSplit);
   const wireDetail = details('', wireSplit, 'viewer-popover wire-detail');
   const wireToggle = setIconButton(wireDetail.firstChild, 'chevron', $t('wireframe_settings'));
   wireToggle.setAttribute('role', 'button');
@@ -157,7 +200,7 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
   ], 'quad', value => viewer.setWireTopology(value === 'tris'));
   $prop(edges.firstElementChild, 'title', $t('outlines_and_quads_show_outlines_and_edges'));
   $prop(edges.lastElementChild, 'title', $t('all_triangle_edges_show_every_edge_of'));
-  const view = segmented(host, $t('3d_display_mode'), [
+  const view = segmented(surfaces, $t('3d_display_mode'), [
     [$t('unlit'), 'Unlit', 'bulbOff'], [$t('lit'), 'Lit', 'bulb'],
     [$t('normals'), 'Normals', 'normal'], ['UV', 'UV Checker', 'checker'],
   ], 'Lit', value => {
@@ -171,6 +214,8 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     if (uvButton.getAttribute('aria-pressed') === 'true') view.querySelector('[data-value=Lit]').click();
     else selectUv();
   };
+  let showFrame = () => {}, showReference = () => {};
+  if (effect) ({showFrame, showReference} = effectControls(host, viewer, effect, notify, statsHud));
   if (canToggleSkeleton) {
     const skeleton = setIconButton(button('', () => {
       const on = skeleton.getAttribute('aria-pressed') !== 'true';
@@ -235,15 +280,17 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
   settingChoices(measure, $t('units'), [[$t('auto'), 'auto'], ['cm', 'cm'], ['m', 'm']], 'auto', viewer.setUnit);
   const measurements = element('p', '', 'dimension'); measure.append(measurements);
 
-  let syncTime = () => {}, syncPlay = () => {};
+  let syncTime = () => {}, syncPlay = () => {}, pickClip;
   if (clips.length) {
     const bar = element('div', '', 'stage-group clip-group'); bar.dataset.clip = ''; bar.tabIndex = 0;
     const transport = row(), animation = settingSection(panel, $t('animation')); bar.append(transport);
     let looping = true, rate = 1;
     const play = setIconButton(button(), 'play', $t('play_clip'), $t('play_clip_space'));
     bind(play, 'play', {play: viewer.toggleClip}); transport.append(play);
-    $attr(select('', clips.map((clip, i) => [$live(() => `${clip.name || $t('unnamed_2')} (${numberFormat().format(i + 1)})`), i]), transport,
-      index => viewer.clipSelect(Number(index), {loop: looping, speed: rate})), 'aria-label', $t('animation_clip'));
+    const names = select('', clips.map((clip, i) => [$live(() => `${clip.name || $t('unnamed_2')} (${numberFormat().format(i + 1)})`), i]), transport,
+      index => viewer.clipSelect(Number(index), {loop: looping, speed: rate}));
+    $attr(names, 'aria-label', $t('animation_clip'));
+    pickClip = index => { if (names.value !== String(index)) { names.value = index; names.onchange(); } };
     settingSwitch(animation, $t('loop_playback'), true, on => { looping = on; viewer.clipLoop(on); });
     settingChoices(animation, $t('speed'), [['0.5×', .5], ['1×', 1], ['2×', 2]], 1,
       value => { rate = value; viewer.clipSpeed(rate); });
@@ -286,6 +333,7 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     diagnostic(text) { $text(diagnostic, text); },
     stats(text, title = '') { $text(statsHud, text); $prop(statsHud, 'title', title); statsHud.hidden = !text; },
     gridSize(value) { $text(hud, $t('grid_cell_size', {p1: value})); },
-    bearing, turntable(on) { turn.checked = on; }, clipTime: syncTime, playing: syncPlay,
+    bearing, turntable(on) { turn.checked = on; }, clipTime: syncTime, playing: syncPlay, pickClip,
+    effectFrame: showFrame, reference: showReference,
   };
 }

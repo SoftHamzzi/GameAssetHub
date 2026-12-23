@@ -1,13 +1,20 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
-  MessageError as $MessageError, errorText, labelNode, joined, number, numberFormat} from './i18n.js';
+  MessageError as $MessageError, errorText, number, numberFormat} from './i18n.js';
 import {imageInspection, imageTools} from './image-inspect.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
 import {setIconButton} from './actions-menu.js';
+import {fingers} from './touch.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
-export function makeCompare(fileURL, notify, el, button) {
+const hints = {
+  image: [$t('compare_set_current_image_as_reference_a'), $t('compare_open_another_image_then_press_compare'), $t('compare_reference_a_and_current_image')],
+  audio: [$t('compare_set_current_sound_as_reference_a'), $t('compare_open_another_sound_then_press_compare'), $t('compare_reference_a_and_current_sound')],
+};
+
+// One reference A for the whole hub. Images open here, sounds in the comparison given as `sounds`.
+export function makeCompare(fileURL, notify, el, button, sounds) {
   const dialog = $('compare'), view = $('compare-view');
   const selects = [$('image-a'), $('image-b')], panes = [$('pane-a'), $('pane-b')];
   const images = panes.map(pane => pane.querySelector('img'));
@@ -27,7 +34,7 @@ export function makeCompare(fileURL, notify, el, button) {
     const action = setIconButton(button('', () => {
       const file = current();
       if (!file) return;
-      if (!held) hold(file);
+      if (held?.kind !== file.kind) hold(file);
       else if (held.path !== file.path) open(held, file, candidates());
     }), 'compare', $t('compare'));
     const name = el('span', 'image-compare-name');
@@ -35,15 +42,16 @@ export function makeCompare(fileURL, notify, el, button) {
     const clear = setIconButton(button('', () => { hold(null); action.focus(); }, 'quiet'), 'close', $t('clear_comparison_reference_a'));
     element.append(action, name, clear);
     function sync() {
-      const file = current();
+      const file = current(), [set, wait, both] = hints[file?.kind] ?? hints.image;
+      // A held image says nothing about a sound: the other kind starts over.
+      const reference = file && held?.kind !== file.kind ? null : held;
       action.disabled = !file;
-      action.setAttribute('aria-disabled', String(!file || held?.path === file.path));
-      $prop(action, 'title', !held ? $t('compare_set_current_image_as_reference_a') :
-        held.path === file?.path ? $t('compare_open_another_image_then_press_compare') : $t('compare_reference_a_and_current_image'));
-      element.toggleAttribute('data-held', Boolean(held));
-      name.hidden = clear.hidden = !held;
-      $text(name, held ? `A · ${held.name}` : '');
-      $prop(name, 'title', held?.name ?? '');
+      action.setAttribute('aria-disabled', String(!file || reference?.path === file.path));
+      $prop(action, 'title', !reference ? set : reference.path === file?.path ? wait : both);
+      element.toggleAttribute('data-held', Boolean(reference));
+      name.hidden = clear.hidden = !reference;
+      $text(name, reference ? `A · ${reference.name}` : '');
+      $prop(name, 'title', reference?.name ?? '');
     }
     controls.push(sync);
     sync();
@@ -119,6 +127,10 @@ export function makeCompare(fileURL, notify, el, button) {
   view.addEventListener('wheel', event => {
     event.preventDefault(); zoom(relative * Math.exp(-event.deltaY * (event.deltaMode ? .035 : .0017)), event);
   }, {passive: false});
+  fingers(view, {start() { pan = null; }, zoom(factor, px, py, dx, dy) {
+    const {left, top} = view.getBoundingClientRect(), point = {clientX: left + px, clientY: top + py};
+    x += dx; y += dy; zoom(relative * factor, {...point, target: document.elementFromPoint(point.clientX, point.clientY)});
+  }});
   view.onpointerdown = event => {
     if (event.button !== 0) return;
     const bounds = view.getBoundingClientRect();
@@ -159,7 +171,9 @@ export function makeCompare(fileURL, notify, el, button) {
     choices.clear();
     hold(null);
   };
+  sounds.dialog.addEventListener('close', () => hold(null));
   function open(a, b, candidates) {
+    if (a.kind === 'audio') { sounds.open(a, b, candidates); return; }
     choices.clear();
     for (const file of candidates) if (file.kind === 'image') choices.set(file.path, file);
     choices.set(a.path, a); choices.set(b.path, b);
@@ -171,7 +185,7 @@ export function makeCompare(fileURL, notify, el, button) {
     }
   }
   return {
-    control, hold, open, switchTo,
+    control, hold, open, switchTo, sounds,
     refresh(file) { if (held?.path === file.path) hold(file); },
   };
 }
@@ -180,18 +194,18 @@ function clock(seconds) {
   if (!Number.isFinite(seconds)) return '0:00';
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
-function syncPlayButton(control, paused) {
+export function syncPlayButton(control, paused) {
   const label = paused ? $t('play') : $t('pause');
   if (control.getAttribute('aria-label') !== label) setIconButton(control, paused ? 'play' : 'pause', label, `${label} (Space)`);
 }
-function buttonsFor(media, host, notify) {
+export function buttonsFor(media, host, notify) {
   const loop = setIconButton(document.createElement('button'), 'repeat', $t('loop_playback')); loop.type = 'button';
   const speed = document.createElement('select'); $attr(speed, 'aria-label', $t('playback_speed'));
   speed.append(...[.5, .75, 1, 1.25, 1.5, 2].map(rate => new Option(`${rate}×`, rate, rate === 1, rate === 1)));
   const volume = document.createElement('input'); volume.type = 'range'; volume.min = 0; volume.max = 1;
   volume.step = .01; volume.value = 1; $attr(volume, 'aria-label', $t('volume'));
   const mute = document.createElement('button'); mute.type = 'button';
-  host.append(loop, speed, volume, mute);
+  host.append(loop, speed, mute, volume);
   const muteToggle = () => { media.muted = !media.muted; };
   const sync = () => {
     const muted = String(media.muted);
@@ -211,153 +225,12 @@ function buttonsFor(media, host, notify) {
       if (error.name !== 'AbortError') notify(error.name === 'NotAllowedError' ? $t('press_play_to_start_playback_in_the') : $t('this_file_cannot_be_played'), true);
     });
   }
-  return {play, toggle() { if (media.paused) play(); else media.pause(); }, mute: muteToggle, muteButton: mute};
+  return {play, toggle() { if (media.paused) play(); else media.pause(); }, mute: muteToggle, muteButton: mute, loop, speed};
 }
 
 function release(media) { media.pause(); media.removeAttribute('src'); media.load(); }
 
-export function makeAudioDeck(fileURL, notify) {
-  const deck = $('audio-deck'), audio = $('audio'), canvas = $('wave'), seek = $('seek');
-  const info = $('audio-info'), note = $('wave-note'), slots = {a: null, b: null};
-  const host = $('audio-controls');
-  const controls = buttonsFor(audio, host, notify);
-  if ('preservesPitch' in audio) {
-    const label = document.createElement('label'), pitch = document.createElement('input'); pitch.type = 'checkbox';
-    pitch.checked = !audio.preservesPitch;
-    pitch.onchange = () => { audio.preservesPitch = !pitch.checked; };
-    label.append(pitch, labelNode($t('change_pitch_with_speed'))); host.append(label);
-  }
-  const graphics = canvas.getContext('2d');
-  let selected, active, request, peaks, context, drawing = 0, carry = 0, pcm, decodedRate, pointer;
-  const bins = 256, maxBytes = 20 * 1024 ** 2, maxSeconds = 180;
-  function metadata() {
-    if (!selected) return;
-    const labels = [];
-    if (pcm) labels.push($t('pcm_wav_header_hz_bit_channels', {p1: pcm.sample_rate, p2: pcm.bit_depth, p3: pcm.channels}));
-    if (decodedRate) labels.push($t('browser_decode_hz', {p1: decodedRate}));
-    if (audio.duration > 0 && Number.isFinite(audio.duration) && selected.size) {
-      labels.push($t('estimated_kb_s_by_file_size', {p1: Math.round(selected.size * 8 / audio.duration / 1000)}));
-    }
-    $text(info, joined(labels, ' · '));
-  }
-  function draw() {
-    if (deck.hidden || !selected) return;
-    const dpr = Math.min(devicePixelRatio, 1.5);
-    const width = Math.max(1, Math.round(canvas.clientWidth * dpr)), height = Math.max(1, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-    const fraction = audio.duration > 0 && Number.isFinite(audio.duration) ? audio.currentTime / audio.duration : 0;
-    seek.value = fraction; $text($('audio-time'), `${clock(audio.currentTime)} / ${clock(audio.duration)}`);
-    if (!graphics || !peaks) return;
-    graphics.clearRect(0, 0, width, height);
-    const col = width / bins;
-    for (let i = 0; i < bins; i++) {
-      graphics.fillStyle = i / bins < fraction ? '#b6b8ff' : '#586489';
-      const amplitude = Math.max(1, peaks[i] * height * .9);
-      graphics.fillRect(i * col, (height - amplitude) / 2, Math.max(.8, col * .78), amplitude);
-    }
-    graphics.fillStyle = '#c8ccff'; graphics.fillRect(Math.min(width - 1, fraction * width), 0, 1, height);
-  }
-  function sync() { syncPlayButton($('audio-play'), audio.paused); draw(); }
-  function unavailable(reason) { $text(note, $t('no_waveform_use_the_seek_bar', {p1: reason})); }
-  async function waveform(file, signal) {
-    if (file.size > maxBytes || !(audio.duration > 0 && audio.duration <= maxSeconds)) {
-      unavailable($t('20_mib_3_min_limit_or_unknown')); return;
-    }
-    $text(note, $t('loading_waveform'));
-    try {
-      context ??= new OfflineAudioContext(1, 1, 24000);
-      const response = await fetch(fileURL(file.path, file.version), {signal});
-      if (!response.ok || Number(response.headers.get('Content-Length')) > maxBytes) throw new Error();
-      const bytes = await response.arrayBuffer();
-      if (signal.aborted) return;
-      if (bytes.byteLength > maxBytes) throw new Error();
-      const data = await context.decodeAudioData(bytes);
-      if (signal.aborted) return;
-      const next = new Float32Array(bins);
-      for (let channel = 0; channel < data.numberOfChannels; channel++) {
-        const samples = data.getChannelData(channel);
-        for (let i = 0; i < bins; i++) {
-          const start = Math.floor(i * samples.length / bins), end = Math.floor((i + 1) * samples.length / bins);
-          const stride = Math.max(1, Math.floor((end - start) / 256));
-          for (let j = start; j < end; j += stride) next[i] = Math.max(next[i], Math.abs(samples[j]));
-        }
-      }
-      peaks = next; decodedRate = data.sampleRate; canvas.hidden = false; $text(note, '');
-      metadata(); draw();
-    } catch { if (!signal.aborted) unavailable($t('browser_decoding_failed')); }
-  }
-  function displaySlots() {
-    for (const name of ['a', 'b']) {
-      const btn = $(`play-${name}`);
-      $text(btn.querySelector('span'), slots[name]?.name ?? $t('empty'));
-      btn.setAttribute('aria-pressed', String(active === name)); btn.disabled = !slots[name];
-    }
-  }
-  function select(file, name = null, autoplay = false) {
-    deck.hidden = false;
-    if (file.path !== selected?.path || file.version !== selected?.version) {
-      carry = name && $('handoff').checked ? audio.currentTime : 0;
-      request?.abort(); request = new AbortController();
-      const {signal} = request;
-      peaks = pcm = decodedRate = null; canvas.hidden = true; seek.disabled = true;
-      selected = file; $text(note, $t('loading_audio_information')); metadata();
-      const rate = audio.playbackRate;
-      audio.src = fileURL(file.path, file.version);
-      audio.defaultPlaybackRate = audio.playbackRate = rate;
-      if (file.ext === '.wav') fetch('/api/audio-info?' + new URLSearchParams({path: file.path}), {signal})
-        .then(response => response.ok ? response.json() : null).then(result => {
-          if (!signal.aborted) { pcm = result?.pcm; metadata(); }
-        }).catch(() => {});
-    }
-    active = name; $text($('audio-name'), file.name); $prop($('audio-name'), 'title', file.path);
-    displaySlots(); if (autoplay) controls.play(); sync();
-  }
-  function switchTo(name) {
-    if (!slots[name]) return false;
-    select(slots[name], name, !audio.paused); return true;
-  }
-  function close() {
-    request?.abort(); selected = active = peaks = null; canvas.hidden = true;
-    deck.hidden = true; release(audio); $text(info, ''); $text(note, '');
-    if (drawing) cancelAnimationFrame(drawing); drawing = 0;
-  }
-  audio.onloadedmetadata = () => {
-    if (!selected) return;
-    seek.disabled = !(audio.duration > 0 && Number.isFinite(audio.duration));
-    if (carry && !seek.disabled) audio.currentTime = Math.min(carry, Math.max(0, audio.duration - .01));
-    carry = 0; metadata(); sync(); waveform(selected, request.signal);
-  };
-  audio.onplay = audio.onpause = audio.onended = audio.onseeked = sync;
-  audio.ontimeupdate = () => { if (!drawing) drawing = requestAnimationFrame(() => { drawing = 0; draw(); }); };
-  audio.onerror = () => { if (selected) { unavailable($t('cannot_open_file_or_codec')); notify($t('could_not_open_the_audio_file'), true); } };
-  seek.oninput = () => { if (!seek.disabled) audio.currentTime = Number(seek.value) * audio.duration; draw(); };
-  function seekCanvas(event) {
-    if (seek.disabled) return;
-    const bounds = canvas.getBoundingClientRect();
-    audio.currentTime = clamp((event.clientX - bounds.left) / bounds.width, 0, 1) * audio.duration; draw();
-  }
-  canvas.onpointerdown = event => {
-    if (event.button !== 0) return;
-    pointer = event.pointerId; canvas.setPointerCapture(pointer); seekCanvas(event);
-  };
-  canvas.onpointermove = event => { if (event.pointerId === pointer) seekCanvas(event); };
-  canvas.onlostpointercapture = () => { pointer = null; };
-  $('deck-hide').onclick = close;
-  new ResizeObserver(draw).observe(canvas.parentNode);
-  displaySlots();
-  return {select, switchTo, close, element: deck, toggle() { if (selected) controls.toggle(); },
-    mute: controls.mute, muteButton: controls.muteButton,
-    canSwitch: name => Boolean(slots[name]), isOpen: () => !deck.hidden,
-    assign(name, file) {
-      slots[name] = file;
-      if (!selected || name === active) select(file, name);
-      else { displaySlots(); draw(); }
-      notify($t('assigned_to_deck', {p1: name.toUpperCase(), p2: file.name}));
-    },
-  };
-}
-
-export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
+export function showVideo(surface, file, {fileURL, notify, stopAudio, bind, onplaying}) {
   const panel = document.createElement('section'); panel.className = 'video-preview';
   const video = document.createElement('video'); video.preload = 'metadata'; video.playsInline = true; video.tabIndex = 0;
   $attr(video, 'aria-label', file.name);
@@ -441,9 +314,11 @@ export function showVideo(surface, file, {fileURL, notify, stopAudio, bind}) {
       event.preventDefault(); video.currentTime = clamp(video.currentTime + delta, 0, video.duration);
     }
   };
-  video.onplay = () => { stopAudio(); sync(); };
-  video.ontimeupdate = video.onpause = video.onended = sync;
+  video.onplay = () => { stopAudio(); sync(); onplaying(true); };
+  video.onpause = video.onended = () => { sync(); onplaying(false); };
+  video.ontimeupdate = sync;
   video.src = fileURL(file.path, file.version);
   return {element: panel, toggle() { if (!play.disabled) controls.toggle(); }, mute: controls.mute, pause: () => video.pause(),
-    close() { lifetime.abort(); video.onerror = null; release(video); }};
+    play() { video.currentTime = 0; controls.play(); },
+    close() { lifetime.abort(); video.onerror = video.onpause = null; release(video); }};
 }

@@ -1,5 +1,6 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, joined} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
+import {fingers} from './touch.js';
 import {uvChannels, uvLayout, slotKey} from './uv-layout.js';
 
 const colors = ['#1d63d8', '#d1352b', '#0f8a45', '#9b34c4', '#c26100', '#007c91', '#c4186c', '#6d4c2f', '#4a4fd6', '#5f6f00'];
@@ -222,12 +223,19 @@ export function mountUvView(T, stage, {meshes, vDown, channel, setChannel, check
     event.preventDefault();
     if (!built) return;
     const box = sheet.getBoundingClientRect();
-    const x = event.clientX - box.left - width / 2, y = event.clientY - box.top - height / 2;
-    const next = Math.max(.2, Math.min(200, zoom * Math.exp(-event.deltaY * .0015)));
+    zoomAt(Math.exp(-event.deltaY * .0015), event.clientX - box.left, event.clientY - box.top);
+  }, {...opts, passive: false});
+  function zoomAt(factor, left, top) {
+    const x = left - width / 2, y = top - height / 2;
+    const next = Math.max(.2, Math.min(200, zoom * factor));
     const before = unitScale() * zoom, after = unitScale() * next;
     centerU += x / before - x / after; centerV += down * (y / before - y / after);
     zoom = next; draw();
-  }, {...opts, passive: false});
+  }
+  fingers(sheet, {...opts, start() { pan = null; }, zoom(factor, x, y, dx, dy) {
+    if (!built) return;
+    centerU -= dx / scale; centerV -= down * dy / scale; zoomAt(factor, x, y);
+  }});
   sheet.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !built) return;
     sheet.setPointerCapture(event.pointerId); pan = [event.clientX, event.clientY];

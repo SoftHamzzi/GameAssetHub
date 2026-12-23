@@ -2,22 +2,28 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#12151b">
   <title>GameAssetHub</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2327264c'/%3E%3Cpath d='M16 5l10 6v10l-10 6-10-6V11l10-6ZM6 11l10 6 10-6M16 17v10' fill='none' stroke='%23a8aaff' stroke-width='1.6'/%3E%3C/svg%3E">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/theme-christmas.css">
+  <link rel="stylesheet" href="/mobile.css" media="(pointer: coarse)">
   <script type="module" src="/app.js"></script>
+  <script type="module" src="/christmas.js"></script>
 </head>
 <body>
   <header class="chrome">
     <div class="chrome-main">
+      <button type="button" id="touch-back" class="touch-only"></button><h1 id="touch-title" class="touch-only"></h1>
       <div class="popover library-switch"><button class="chrome-pill" popovertarget="library-menu" data-msg-aria-label="choose_library"><span class="brand-mark" aria-hidden="true">▦</span> <span id="hub-title">GameAssetHub</span> ▾</button><div id="library-menu" class="popup" popover></div></div>
       <div class="nav-buttons" data-msg-aria-label="folder_navigation"><button data-nav="back" data-msg-title="back" data-msg-aria-label="back">←</button><button data-nav="forward" data-msg-title="forward" data-msg-aria-label="forward">→</button><button data-nav="up" data-msg-title="parent_folder" data-msg-aria-label="parent_folder">↑</button></div>
       <nav id="breadcrumb" class="breadcrumb" data-msg-aria-label="current_folder"></nav>
       <div class="chrome-spacer"></div>
       <span id="asset-count" class="loaded-count"></span>
-      <button type="button" id="hub-update" class="chrome-pill" aria-haspopup="dialog" hidden data-msg="update_2"></button>
+      <button type="button" id="hub-update" data-local class="chrome-pill" aria-haspopup="dialog" hidden data-msg="update_2"></button>
       <button id="disk-change" class="chrome-icon" data-msg-title="disk_changes_detected_refresh" data-msg-aria-label="disk_changes_detected_refresh" hidden>●</button>
       <div class="chrome-actions" role="group" data-msg-aria-label="workspace_tools">
         <button id="refresh" class="chrome-icon" data-msg-title="refresh" data-msg-aria-label="refresh">↻</button>
@@ -26,7 +32,7 @@
         <button id="hub-settings" class="chrome-icon" popovertarget="settings-menu" data-msg-title="settings" data-msg-aria-label="settings">⚙</button>
       </div>
       <div class="ai-delivery">
-        <button id="pending" class="primary" aria-controls="pending-dialog" aria-haspopup="dialog" data-msg-aria-label="ai_delivery_open_review_and_delivery" data-msg-title="ai_delivery_open_review_and_delivery" data-msg="ai_delivery"></button>
+        <button id="pending" class="primary" disabled aria-controls="review-list"></button>
         <span id="pending-badge" aria-hidden="true" hidden></span>
       </div>
       <div class="popup" id="settings-menu" popover data-msg-aria-label="settings">
@@ -34,7 +40,7 @@
           <h3 id="settings-display" data-msg="display"></h3>
           <label class="settings-row" for="language-select"><span data-msg="language"></span> <select id="language-select" aria-describedby="language-issues"></select></label>
           <div id="language-issues" class="language-issues" hidden></div>
-          <details id="language-add">
+          <details id="language-add" data-local>
             <summary data-msg="language_add"></summary>
             <form id="language-create" class="language-create">
               <label for="language-code" data-msg="language_code"></label>
@@ -53,17 +59,25 @@
             </div>
             <textarea id="language-prompt" rows="3" readonly data-msg-aria-label="language_copy_prompt" hidden></textarea>
           </div>
-          <p id="language-feedback" class="section-info" role="status" hidden></p>
           <label class="settings-row" for="theme-select"><span data-msg="theme"></span> <select id="theme-select"></select></label>
+          <label class="settings-row" for="snow-falling" data-msg-title="snow_in_christmas_theme"><span data-msg="snow_falling"></span> <input id="snow-falling" type="checkbox" role="switch"></label>
           <label class="settings-row" for="auto-refresh"><span data-msg="auto_refresh"></span> <input id="auto-refresh" type="checkbox"></label>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-app">
+          <h3 id="settings-app" data-msg="app_and_phone"></h3>
+          <div class="settings-tools">
+            <button id="app-install" class="primary" type="button" data-msg="app_install" hidden></button>
+            <button id="phone-open" type="button" data-local aria-haspopup="dialog" data-msg="phone_use"></button>
+          </div>
+          <p id="app-install-hint" class="section-info settings-help"></p>
         </section>
         <section class="settings-section" aria-labelledby="settings-version">
           <h3 id="settings-version" data-msg="version_and_updates"></h3>
           <div class="settings-row"><span data-msg="current_version"></span><span id="hub-version"></span></div>
-          <label class="settings-row" for="hub-update-auto"><span data-msg="automatic_updates"></span> <input id="hub-update-auto" type="checkbox" aria-describedby="hub-update-state" disabled></label>
-          <p id="hub-update-state" class="section-info settings-help" hidden></p>
+          <label class="settings-row" for="hub-update-auto" data-local><span data-msg="automatic_updates"></span> <input id="hub-update-auto" type="checkbox" aria-describedby="hub-update-state" disabled></label>
+          <p id="hub-update-state" class="section-info settings-state"></p>
         </section>
-        <section class="settings-section" aria-labelledby="settings-taste">
+        <section class="settings-section" aria-labelledby="settings-taste" data-local>
           <h3 id="settings-taste" data-msg="preference_log"></h3>
           <label class="settings-row" for="taste-enabled"><span data-msg="log_review_answers"></span> <input id="taste-enabled" type="checkbox" role="switch" aria-describedby="taste-help" disabled></label>
           <form id="taste-folder-form" class="settings-row">
@@ -74,8 +88,8 @@
               <button id="taste-folder-open" type="button" disabled data-msg="open"></button>
             </div>
           </form>
+          <a id="taste-link" class="settings-link" target="_blank" rel="noopener noreferrer" data-msg="open_the_preference_page" hidden></a>
           <p id="taste-help" class="section-info settings-help" data-msg="choices_answers_reasons_and_photo_links_are"></p>
-          <p id="taste-feedback" class="section-info settings-help" role="status" hidden></p>
         </section>
         <section class="settings-section" aria-labelledby="settings-tools">
           <h3 id="settings-tools" data-msg="tools"></h3>
@@ -83,15 +97,37 @@
             <div class="settings-tools" role="group" data-msg-aria-label="library_actions">
               <button id="quick-open" aria-haspopup="dialog" data-msg-title="find_actions_ctrl_k" data-msg="find_actions"></button>
               <button id="help-shortcuts" aria-haspopup="dialog" data-msg-title="shortcuts" data-msg="shortcuts_2"></button>
-              <button id="export-zip" disabled data-msg="export_zip_safely"></button><button id="contact-sheet" disabled data-msg="print_contact_sheet_2"></button>
-              <button id="inbox" class="icon-label" data-msg-title="upload_ai_generated_files" data-msg="upload_ai_generated_files"></button><button id="clear-thumbs" data-msg="clear_thumbnail_cache"></button>
-              <button id="find-duplicates" disabled data-msg="find_duplicates_sha_256"></button>
+              <button id="export-zip" data-local disabled data-msg="export_zip_safely"></button><button id="contact-sheet" disabled data-msg="print_contact_sheet_2"></button>
+              <button id="inbox" class="icon-label" data-local data-msg-title="upload_ai_generated_files" data-msg="upload_ai_generated_files"></button><button id="clear-thumbs" data-local data-msg="clear_thumbnail_cache"></button>
+              <button id="find-duplicates" data-local disabled data-msg="find_duplicates_sha_256"></button>
             </div>
           </div>
         </section>
+        <section class="settings-section" aria-labelledby="settings-plugins" data-local>
+          <div class="settings-row"><h3 id="settings-plugins" data-msg="plugins"></h3><button id="plugins-reload" class="quiet" type="button"></button></div>
+          <p class="section-info settings-help" data-msg="plugins_help"></p>
+          <p id="plugins-disabled" class="banner" data-msg="plugins_started_off" hidden></p>
+          <div id="plugin-list" class="plugin-list"></div>
+          <div class="settings-tools">
+            <button id="plugin-install" class="icon-label" type="button"><span data-msg="plugin_install_zip"></span></button>
+            <button id="plugins-open" class="icon-label" type="button"><span data-msg="plugins_open_folder"></span></button>
+            <input id="plugin-zip" type="file" accept=".zip,application/zip" data-msg-aria-label="plugin_install_zip" hidden>
+          </div>
+          <details id="plugin-new">
+            <summary data-msg="plugin_create"></summary>
+            <form id="plugin-create" class="language-create">
+              <label for="plugin-new-id" data-msg="plugin_id"></label>
+              <input id="plugin-new-id" type="text" required maxlength="48" pattern="[a-z0-9][a-z0-9\-]*[a-z0-9]" placeholder="my-plugin" autocomplete="off" spellcheck="false">
+              <label for="plugin-new-name" data-msg="plugin_name"></label>
+              <input id="plugin-new-name" type="text" required maxlength="64" autocomplete="off">
+              <button type="submit" data-msg="plugin_create_files"></button>
+            </form>
+          </details>
+          <a id="plugin-guide" class="settings-link" target="_blank" rel="noopener noreferrer" data-msg="plugin_guide"></a>
+        </section>
         <section class="settings-section" aria-labelledby="settings-ai">
           <h3 id="settings-ai" data-msg="ai_connections"></h3>
-        <details id="mcp-setup"><summary data-msg="mcp_connection_settings"></summary>
+        <details id="mcp-setup" data-local><summary data-msg="mcp_connection_settings"></summary>
           <p class="section-info" data-msg="add_this_to_your_ai_tools_configuration"></p>
           <div id="mcp-tabs" class="segmented" role="tablist" data-msg-aria-label="mcp_client"></div>
           <div id="mcp-panel" role="tabpanel">
@@ -107,6 +143,19 @@
         </details>
           <p id="settings-feedback" class="section-info" role="status" hidden></p>
         </section>
+        <div id="settings-notices" class="settings-notices">
+          <p id="language-feedback" role="status" hidden></p>
+          <p id="taste-feedback" role="status" hidden></p>
+          <p id="plugin-feedback" role="status" hidden></p>
+        </div>
+        <dialog id="plugin-about" class="batch-tools-dialog plugin-about" aria-labelledby="plugin-about-title">
+          <header class="compare-head"><h2 id="plugin-about-title"></h2><button id="plugin-about-close" class="quiet square" type="button" data-msg-aria-label="close">×</button></header>
+          <div id="plugin-about-body" class="batch-dialog-body"></div>
+          <footer>
+            <p id="plugin-about-feedback" class="section-info" role="status"></p>
+            <div id="plugin-about-actions" class="actions"></div>
+          </footer>
+        </dialog>
       </div>
     </div>
     <div class="chrome-sub">
@@ -148,6 +197,38 @@
         <small id="organization-warning" role="status"></small>
       </section>
     </aside>
+    <aside id="review-list" class="library review-list" data-msg-aria-label="review_requests">
+      <header class="review-list-head">
+        <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" data-msg-aria-label="ai_task_views">
+          <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="true" data-msg="review_queue"></button>
+          <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="false" tabindex="-1" data-msg="delivery_box"></button>
+        </div>
+        <button id="pending-close" class="quiet"></button>
+      </header>
+      <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
+        <div class="ai-list-status">
+          <p id="inbox-count" role="status"></p>
+          <button type="button" id="inbox-retry" class="quiet" hidden data-msg="try_again"></button>
+        </div>
+        <div id="inbox-cards" class="queue"></div>
+      </section>
+      <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery" hidden>
+        <div class="ai-list-status">
+          <p id="pending-count" role="status"></p>
+          <button type="button" id="delivery-retry" class="quiet" hidden data-msg="try_again"></button>
+        </div>
+        <div id="pending-cards" class="queue"></div>
+      </section>
+      <footer class="review-list-foot">
+        <div id="inbox-actions" class="actions ai-deliver-actions">
+          <button id="inbox-send" class="primary icon-label" disabled data-msg="send_to_ai"></button>
+          <button id="inbox-copy-prompt" class="icon-label" disabled data-msg="copy_results"></button>
+          <button id="inbox-mark-sent" class="quiet icon-label" hidden data-msg="mark_as_delivered_2"></button>
+        </div>
+        <p id="pending-feedback" class="section-info" role="status"></p>
+        <textarea id="pending-preview" rows="6" readonly data-msg-aria-label="revision_instructions_to_copy_into_chat" hidden></textarea>
+      </footer>
+    </aside>
     <div class="panel-divider left-divider">
       <div id="left-split" class="resizer" role="separator" data-msg-aria-label="folder_panel_width" aria-controls="library-panel" aria-orientation="vertical" tabindex="0"></div>
       <button id="left-tab" class="edge-tab side-tab" type="button" aria-controls="library-panel" aria-expanded="true"><span aria-hidden="true">←</span><span class="side-tab-label" data-msg="folder"></span></button>
@@ -157,6 +238,8 @@
         <div id="stage-viewport" class="stage-viewport"><div id="stage-surface" class="preview"><p class="preview-message" data-msg="select_a_folder_or_file"></p></div><div id="stage-overlay" class="stage-overlay"></div></div>
         <div id="stage-tools" class="stage-tools"></div><p id="stage-warning" class="viewer-warning banner" role="status" hidden></p>
       </section></div>
+      <section id="review-strip" class="review-strip" data-msg-aria-label="review_files"></section>
+      <p id="review-empty" class="review-empty" role="status"></p>
       <div class="panel-divider center-divider">
         <div id="stage-split" class="resizer horizontal" role="separator" data-msg-aria-label="preview_height" aria-controls="stage-home" aria-orientation="horizontal" tabindex="0"></div>
         <div class="edge-tab middle-tab" role="group" data-msg-aria-label="preview_and_file_list_layout">
@@ -178,6 +261,7 @@
           <input type="text" id="batch-tag" maxlength="32" data-msg-aria-label="batch_tags" data-msg-placeholder="tag">
           <button id="batch-add-tag" data-msg="add_tag_2"></button><button id="batch-remove-tag" data-msg="remove_tag_2"></button><button id="batch-star" data-msg="add_to_favorites"></button><button id="batch-unstar" data-msg="remove_from_favorites"></button>
           <button id="batch-copy" data-msg="copy_json_for_ai"></button>
+          <span id="batch-plugins" class="actions" role="group" data-msg-aria-label="plugins"></span>
         </div>
         <div class="catalog-banner banner" id="catalog-banner" hidden></div>
         <div id="grid" class="file-grid" data-view="grid" data-msg-aria-label="files_and_folders"><p class="empty" data-msg="loading_library"></p></div>
@@ -188,20 +272,23 @@
       <button id="right-tab" class="edge-tab side-tab" type="button" aria-controls="inspector" aria-expanded="true"><span aria-hidden="true">→</span><span class="side-tab-label" data-msg="details"></span></button>
     </div>
     <aside id="inspector" class="inspector" data-msg-aria-label="asset_details">
-      <div class="inspector-tabs" role="group" data-msg-aria-label="info_and_review"><button id="info-tab" aria-pressed="true" data-msg="info"></button><button id="review-tab" aria-pressed="false"><span data-msg="review"></span> <i id="review-dot" class="status-dot" hidden></i></button><button id="inspector-open-folder" hidden data-msg="open_folder_3"></button></div>
+      <div class="inspector-tabs" role="group" data-msg-aria-label="info_and_review"><button id="info-tab" aria-pressed="true" data-msg="info"></button><button id="review-tab" aria-pressed="false"><span data-msg="review"></span> <i id="review-dot" class="status-dot" hidden></i></button><button id="inspector-open-folder" data-local hidden data-msg="open_folder_3"></button></div>
       <div id="inspector-info" class="inspector-pane"></div><div id="inspector-review" class="inspector-pane" hidden></div>
+      <div id="review-sent" class="inspector-pane"></div>
+      <button id="review-next" class="review-next" hidden></button>
+      <div class="ai-connection">
+        <label for="ai-target"><i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i> <span data-msg="ai_connections"></span></label>
+        <select id="ai-target" data-msg-aria-label="ai_delivery_target" disabled></select>
+        <button id="ai-refresh" class="quiet"></button>
+        <p id="ai-connection-message" role="status" hidden></p>
+      </div>
     </aside>
   </div>
-  <section id="audio-deck" class="audio-deck" data-msg-aria-label="audio_comparison_decks" tabindex="0" hidden>
-    <div class="deck-title"><span class="eyebrow" data-msg="audio_comparison"></span><strong id="audio-name" data-msg="no_clip_selected"></strong></div>
-    <div id="deck-slots" class="deck-slots"><button id="play-a" data-msg-title="listen_to_deck_a_a">A <span data-msg="empty"></span></button><button id="play-b" data-msg-title="listen_to_deck_b_b">B <span data-msg="empty"></span></button></div>
-    <button id="audio-play" class="square primary" data-msg-aria-label="play_or_pause" data-msg-title="play_pause_space">▶</button>
-    <div class="wave-wrap"><canvas id="wave" width="512" height="44" aria-hidden="true" hidden></canvas><input id="seek" type="range" min="0" max="1" step="0.001" value="0" data-msg-aria-label="playback_position" disabled></div>
-    <span class="time" id="audio-time">0:00 / 0:00</span><label class="handoff"><input id="handoff" type="checkbox" checked> <span data-msg="keep_playback_position"></span></label><button id="deck-hide" class="quiet square" data-msg-aria-label="hide_audio_decks">×</button>
-    <div id="audio-controls" class="actions media-options"></div>
-    <div class="audio-metadata"><small id="audio-info"></small> <small id="wave-note" role="status"></small></div>
-    <audio id="audio" preload="metadata"></audio>
-  </section>
+  <nav id="touch-nav" class="touch-only" data-msg-aria-label="touch_sections">
+    <button type="button" data-screen="review"><span data-msg="touch_reviews"></span><b id="touch-badge" hidden></b></button>
+    <button type="button" data-screen="files"><span data-msg="touch_files"></span></button>
+    <button type="button" data-screen="folders"><span data-msg="folders"></span></button>
+  </nav>
   <dialog id="hub-update-notes" class="hub-update-dialog" aria-labelledby="hub-update-title">
     <header class="compare-head"><h2 id="hub-update-title" data-msg="update_2"></h2><button id="hub-update-close" class="quiet square" data-msg-aria-label="close_change_notes">×</button></header>
     <p class="section-info" data-msg="whats_changed"></p>
@@ -260,11 +347,11 @@
     <footer class="studio-foot">
       <div class="studio-feedback"><span id="studio-guide" data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="studio-pixel"></span><span id="studio-inspection-feedback"></span><span id="studio-status" role="status"></span></div>
       <div class="actions" id="studio-compare"></div>
-      <div class="actions" id="studio-save" hidden><button id="studio-markup" class="primary" data-msg-title="keep_original_and_attach_to_review" data-msg="save_as_review_attachment"></button><button id="studio-version" data-msg-title="save_png_copy_in_the_same_folder" data-msg="save_as_new_version"></button><button id="studio-overwrite" class="studio-danger" data-msg="overwrite_original"></button></div>
+      <div class="actions" id="studio-save" hidden><button id="studio-markup" class="primary" data-msg-title="keep_original_and_attach_to_review" data-msg="save_as_review_attachment"></button><button id="studio-version" data-local data-msg-title="save_png_copy_in_the_same_folder" data-msg="save_as_new_version"></button><button id="studio-overwrite" data-local class="studio-danger" data-msg="overwrite_original"></button></div>
     </footer>
   </dialog>
   <dialog id="model-dialog" class="model-dialog" aria-labelledby="model-title">
-    <header class="compare-head"><div class="studio-identity"><span class="eyebrow" data-msg="3d_studio"></span><h2 id="model-title"></h2></div><button id="model-close" class="quiet square" data-msg-aria-label="close_enlarged_3d_preview" autofocus>×</button></header>
+    <header class="compare-head"><div class="studio-identity"><span id="model-kind" class="eyebrow"></span><h2 id="model-title"></h2></div><button id="model-close" class="quiet square" data-msg-aria-label="close_enlarged_preview" autofocus>×</button></header>
     <div id="model-stage" class="model-stage"></div>
   </dialog>
   <dialog id="compare" class="compare" aria-labelledby="compare-title">
@@ -273,6 +360,13 @@
     <div class="actions image-options" id="compare-inspect"><small>A · <span id="compare-info-0"></span></small><small>B · <span id="compare-info-1"></span></small></div>
     <div class="compare-view" id="compare-view" data-mode="side" tabindex="0"><div class="compare-pane" id="pane-a"><img data-msg-alt="comparison_image_a" draggable="false"><span class="pane-label" data-msg="a_reference"></span></div><div class="compare-pane" id="pane-b"><img data-msg-alt="comparison_image_b" draggable="false"><span class="pane-label" data-msg="b_compare"></span></div><span class="compare-line" aria-hidden="true"></span></div>
     <footer class="compare-foot"><span data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="compare-pixel"></span><label id="overlay-control" hidden><span data-msg="split_position"></span> <input id="overlay-range" type="range" min="0" max="100" value="50" data-msg-aria-label="a_b_split_position"></label></footer>
+  </dialog>
+  <dialog id="sound-compare" class="compare sound-compare" aria-labelledby="sound-compare-title">
+    <div class="compare-head"><div><span class="eyebrow" data-msg="sound_review"></span><h2 id="sound-compare-title" data-msg="compare_sounds"></h2></div><button id="sound-compare-close" class="quiet square" data-msg-aria-label="close_comparison">×</button></div>
+    <div class="compare-choices"><label><b>A</b><select id="sound-a" data-msg-aria-label="sound_a"></select></label><button id="sound-swap" class="square" data-msg-aria-label="swap_a_and_b">⇄</button><label><b>B</b><select id="sound-b" data-msg-aria-label="sound_b"></select></label></div>
+    <div class="sound-lanes" id="sound-lanes"><div class="sound-heads" id="sound-heads"></div></div>
+    <div class="stage-tools" id="sound-transport"></div>
+    <footer class="compare-foot"><span data-msg="sound_compare_hint"></span></footer>
   </dialog>
   <input type="file" id="review-image-picker" accept="image/png,image/jpeg,image/webp" multiple hidden>
   <dialog id="reference-dialog" class="reference-dialog" aria-labelledby="reference-title">
@@ -283,46 +377,6 @@
       <p id="reference-status" role="status"></p>
       <div class="actions"><button id="reference-attach" class="primary" data-msg="attach_to_review_now"></button><button id="reference-sketch" data-msg="sketch_before_attaching"></button></div>
     </div>
-  </dialog>
-  <dialog id="pending-dialog" class="pending-dialog" aria-labelledby="pending-title">
-    <header class="compare-head"><h2 id="pending-title" data-msg="ai_review_and_delivery"></h2><button id="pending-close" class="quiet" autofocus></button></header>
-    <div class="handoff-top">
-      <div class="ai-connection">
-        <label for="ai-target"><i id="ai-connection-dot" class="status-dot" aria-hidden="true"></i> <span data-msg="ai_connections"></span></label>
-        <select id="ai-target" data-msg-aria-label="ai_delivery_target" disabled></select>
-        <button id="ai-refresh" class="quiet"></button>
-        <p id="ai-connection-message" role="status" hidden></p>
-      </div>
-      <div id="ai-mode-tabs" class="segmented ai-mode-tabs" role="tablist" data-msg-aria-label="ai_task_views">
-        <button id="ai-tab-inbox" role="tab" data-mode="inbox" aria-controls="ai-panel-inbox" aria-selected="true" data-msg="review_queue"></button>
-        <button id="ai-tab-delivery" role="tab" data-mode="delivery" aria-controls="ai-panel-delivery" aria-selected="false" tabindex="-1" data-msg="delivery_box"></button>
-      </div>
-    </div>
-    <div class="handoff-body">
-      <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
-        <div class="ai-list-status">
-          <p id="inbox-count" role="status"></p>
-          <button type="button" id="inbox-retry" class="quiet" hidden data-msg="try_again"></button>
-        </div>
-        <div id="inbox-cards" class="handoff-cards inbox-cards"></div>
-      </section>
-      <section id="ai-panel-delivery" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-delivery" hidden>
-        <div class="ai-list-status">
-          <p id="pending-count" role="status"></p>
-          <button type="button" id="delivery-retry" class="quiet" hidden data-msg="try_again"></button>
-        </div>
-        <div id="pending-cards" class="handoff-cards"></div>
-      </section>
-      <textarea id="pending-preview" rows="6" readonly data-msg-aria-label="revision_instructions_to_copy_into_chat" hidden></textarea>
-    </div>
-    <footer class="handoff-foot">
-      <div id="inbox-actions" class="actions ai-deliver-actions">
-        <button id="inbox-send" class="primary icon-label" disabled data-msg="send_to_ai"></button>
-        <button id="inbox-copy-prompt" class="icon-label" disabled data-msg="copy_results"></button>
-        <button id="inbox-mark-sent" class="quiet icon-label" hidden data-msg="mark_as_delivered_2"></button>
-      </div>
-      <p id="pending-feedback" class="section-info" role="status"></p>
-    </footer>
   </dialog>
   <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title"><header class="compare-head"><h2 id="shortcut-title" data-msg="shortcuts_2"></h2><button class="quiet square" data-msg-aria-label="close_shortcuts">×</button></header><dl></dl></dialog>
   <dialog id="quick-palette" class="batch-tools-dialog" aria-labelledby="quick-title">
@@ -335,6 +389,14 @@
   <dialog id="batch-tools-dialog" class="batch-tools-dialog" aria-labelledby="batch-tools-title">
     <header class="compare-head"><h2 id="batch-tools-title"></h2><button data-close class="quiet square" data-msg-aria-label="close">×</button></header>
     <div class="batch-dialog-body"><p id="batch-tools-scope"></p><div id="batch-tools-content"></div></div>
+  </dialog>
+  <dialog id="plugin-dialog" class="batch-tools-dialog plugin-dialog" aria-labelledby="plugin-dialog-title">
+    <header class="compare-head"><h2 id="plugin-dialog-title"></h2><button id="plugin-dialog-close" class="quiet square" data-msg-aria-label="close">×</button></header>
+    <div id="plugin-dialog-body" class="plugin-dialog-body"></div>
+  </dialog>
+  <dialog id="phone-setup" class="batch-tools-dialog phone-setup" aria-labelledby="phone-setup-title">
+    <header class="compare-head"><h2 id="phone-setup-title" data-msg="phone_use"></h2><button id="phone-setup-close" class="quiet square" data-msg-aria-label="close">×</button></header>
+    <div id="phone-setup-body" class="batch-dialog-body"></div>
   </dialog>
   <dialog id="build-notice" class="batch-tools-dialog" aria-labelledby="build-notice-title" aria-describedby="build-notice-message">
     <header class="compare-head"><h2 id="build-notice-title"></h2></header>

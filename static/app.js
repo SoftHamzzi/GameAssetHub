@@ -1,27 +1,36 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
-  locale as $locale, initLanguage, apiError, bound, joined, message, MessageError as $MessageError, errorText,
+  locale as $locale, catalogLabel, initLanguage, apiError, bound, joined, message, MessageError as $MessageError, errorText,
   refreshLanguagePacks, languagePacks, blockedLanguage} from './i18n.js';
-import {makeAudioDeck, makeCompare} from './review-media.js';
+import {makeCompare} from './review-media.js';
+import {makeAudioDeck, makeSoundCompare} from './audio-view.js';
 import {makeImageStudio} from './image-studio.js';
 import {hubIcon, makeActions, setIconButton} from './actions-menu.js';
 import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
-import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, previousReviewNote, reviewChoice} from './studio-inspector.js';
+import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
-import {lockRound, optionRecommendation, requestPictures, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unsavedAnswer} from './review-round.js';
+import {isPlaying, lockRound, markPlaying, optionRecommendation, requestCaption, requestPictures, requestRow, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
+import {answerOptions, reviewResult, settleResult} from './review-result.js';
 import {makeUpdates} from './updates.js';
+import {makePlugins} from './plugins.js';
+import {makePluginSettings} from './plugin-settings.js';
 import {setText} from './dom-sync.js';
+import {makeMobile} from './mobile.js';
+import {makePhoneSetup} from './phone-setup.js';
+import {touch, smaller, afar} from './touch.js';
 
 const $ = id => document.getElementById(id);
-await initLanguage(preference);
+// The address can start this page in another look, for a page that shows the hub in a frame. It is never saved.
+const start = new URLSearchParams(location.search), startHash = location.hash;
+await initLanguage(preference, start.get('lang'));
 const stageNames = {concept: $t('concept'), tripo: $t('ai_generation'), blender: 'Blender', render: $t('render'), audio: $t('audio'), engine: $t('engine_integration')};
 const statuses = {unreviewed: $t('unreviewed'), approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
 const categoryNames = {Props: $t('props'), Monsters: $t('monsters'), Character: $t('characters'), Environment: $t('environment'), UI: 'UI',
   Concept: $t('concept'), Fx: $t('effects'), SourceAudio: $t('audio'), ArtDocs: $t('art_documents'), Tripo: $t('ai_generation_inbox'), Other: $t('other_sources')};
-const reviewOrder = ['changes', 'approved', 'hold', 'unreviewed'];
-const kinds = {'': $t('all'), model: '3D', image: $t('images'), audio: $t('audio'), video: $t('video'), text: $t('documents')};
+const reviewResults = ['approved', 'changes', 'hold'];
+const kinds = {'': $t('all'), model: '3D', effect: $t('effects'), image: $t('images'), audio: $t('audio'), video: $t('video'), text: $t('documents')};
 const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', starred: false, members: null};
 const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
 const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
@@ -31,10 +40,29 @@ const roundEdits = new Map();
 const attachmentsAtSave = new Map();
 // The answer form the inspector shows: its draft and how to repaint it.
 let reviewForm = null;
+// What the screen showed before the review mode, while it is on.
+let reviewing = null;
+// Unsaved answers outlive a reload of this tab, and on a phone the app being closed in the background.
+const unsavedStore = touch.matches ? localStorage : sessionStorage;
+const unsavedKey = 'asset-hub-review-drafts', unsavedMaps = {drafts, roundEdits, attachmentsAtSave};
+try {
+  for (const [name, entries] of Object.entries(JSON.parse(unsavedStore.getItem(unsavedKey)) ?? {})) {
+    for (const [id, value] of entries) unsavedMaps[name].set(id, value);
+  }
+} catch { /* Tab storage is optional. */ }
+function keepUnsaved() {
+  try {
+    if (!drafts.size) unsavedStore.removeItem(unsavedKey);
+    else unsavedStore.setItem(unsavedKey, JSON.stringify(Object.fromEntries(
+      Object.entries(unsavedMaps).map(([name, map]) => [name, [...map]]))));
+  } catch { /* Tab storage is optional. */ }
+}
+window.addEventListener('pagehide', keepUnsaved);
+document.addEventListener('visibilitychange', () => { if (document.hidden) keepUnsaved(); });
 let assets = [], assetById = new Map(), collection;
 let selectedId = null, detail = null, selectedFile = null, selectedFolder = null, detailSeq = 0, detailRead;
 let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
-let batchWriting = new Set(), toastTimer, currentRead;
+let batchWriting = new Set(), toastTimer, currentRead, asksReason = false, tasteRevision = 0;
 let engine, markupPrefix;
 
 function el(tag, className, text) {
@@ -56,8 +84,9 @@ function dot(status) {
   $prop(node, 'title', statuses[status] ?? status);
   return node;
 }
-function fileURL(path, stamp) {
-  return '/api/file/' + path.split('/').map(encodeURIComponent).join('/') + (stamp ? `?v=${stamp}` : '');
+function fileURL(path, stamp, width) {
+  const url = '/api/file/' + path.split('/').map(encodeURIComponent).join('/') + (stamp ? `?v=${stamp}` : '');
+  return width ? smaller(url, width) : url;
 }
 let pageBuild, buildCheck;
 const buildNotice = $('build-notice');
@@ -110,8 +139,8 @@ async function copy(text, message) {
   try { await navigator.clipboard.writeText(text); notify(message); return true; }
   catch { notify($t('clipboard_access_is_unavailable_copy_the_text'), true); return false; }
 }
-const compare = makeCompare(fileURL, notify, el, button);
-const audio = makeAudioDeck(fileURL, notify);
+const compare = makeCompare(fileURL, notify, el, button, makeSoundCompare({fileURL, notify, el, button}));
+const audio = makeAudioDeck({fileURL, notify, el, button, onstate(...state) { browser.sounding(...state); markPlaying(...state); }});
 function images() {
   const rows = detail?.files.filter(f => f.kind === 'image') ?? browser.current()?.files.filter(f => f.kind === 'image') ?? [];
   return selectedFile?.kind === 'image' && !rows.some(f => f.path === selectedFile.path) ? [selectedFile, ...rows] : rows;
@@ -120,7 +149,9 @@ function* comparisonCandidates() {
   yield* browser.current()?.files ?? [];
   yield* detail?.files ?? [];
 }
-function isComparePair(files) { return files.length === 2 && files.every(file => file.kind === 'image'); }
+function isComparePair(files) { return files.length === 2 && files[0].kind === files[1].kind && ['image', 'audio'].includes(files[0].kind); }
+// A new version of the held reference A replaces the one it was taken from.
+function refreshCompare() { for (const file of comparisonCandidates()) compare.refresh(file); }
 const studio = makeImageStudio({
   fileURL,
   compare: compare.control,
@@ -137,24 +168,22 @@ const studio = makeImageStudio({
   async saved(assetId, file, mode, result, size) {
     if (mode === 'markup') {
       const ref = `#${result.markups.length}`;
-      if (inboxSketch === assetId) {
-        inboxSketch = null;
-        aiDelivery.returnSketch(assetId, ref);
-        return 'close';
-      }
       const target = inspectorSketch;
       inspectorSketch = null;
       if (detail?.id === assetId) {
         insertImageRef(choiceInput($('review-panel'), target?.id === assetId ? target.key : undefined),
           ref, target?.id === assetId ? target.caret : null);
       }
-      return;
+      // A sketch started from an answer field goes back to it.
+      return target ? 'close' : null;
     }
     const next = {...file, ...result, size, name: result.path.split('/').at(-1),
       ext: mode === 'new_version' ? '.png' : file.ext};
     if (mode === 'overwrite') compare.refresh(next);
     await readCatalog();
-    if (selectedId === assetId) {
+    if (reviewing) {
+      if (selectedFile?.path === file.path) await showPicture(await readPicture(next.path));
+    } else if (selectedId === assetId) {
       const owner = assets.find(asset => asset.thumbnail === next.path)?.id ?? assetId;
       await jumpToAsset(owner, next.path, false);
     }
@@ -165,15 +194,17 @@ const studio = makeImageStudio({
   },
 });
 function previewImage() { return selectedFile?.kind === 'image' ? selectedFile : images()[0]; }
+// While reviewing, whatever is attached belongs to the request on show, also from a linked file of another asset.
 function attachmentOwner(file) {
-  const id = file?.asset_id ?? detail?.id;
+  if (aiDelivery.delivered()) return null;
+  const id = reviewing ? selectedId : file?.asset_id ?? detail?.id;
   return assetById.has(id) ? id : null;
 }
 function openImage(file = previewImage(), drawing = false) {
   if (file) studio.open(images(), file, attachmentOwner(file), drawing);
 }
-// Asset whose sketch was started from a review inbox card; saving it returns to that card.
-let inboxSketch = null, inspectorSketch = null;
+// The answer field a sketch was started from; its number goes back into that field.
+let inspectorSketch = null;
 function openSketch(blob, file, kind, label) {
   const id = attachmentOwner(file);
   if (id) studio.open([{name: $live(() => `${file.name} · ${label}`), blob, attachment: {kind, source: file.path}}], null, id, true);
@@ -200,14 +231,22 @@ const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, n
 const modelActive = () => stage.modelActive();
 const viewerFocus = target => Boolean(target?.closest('[data-viewer]'));
 function mediaFocus(target) {
-  if (!target || target.tagName === 'BUTTON' && target.dataset.action !== 'play') return null;
-  if (audio.isOpen() && audio.element.contains(target)) return audio;
+  if (!target) return null;
+  const tile = target.closest('.tile-open')?.parentNode;
+  if (tile && selectedFile?.kind === 'audio' && tile.dataset.entry === selectedFile.path) return audio;
+  if (target.tagName === 'BUTTON' && target.dataset.action !== 'play') return null;
+  const {sounds} = compare;
+  if (sounds.dialog.open) return sounds;
+  if (audio.isOpen() && (audio.contains(target) || target === document.body)) return audio;
   const video = stage.video(), viewer = stage.viewer();
   if (video?.element.contains(target)) return video;
+  if (stage.flipbook()?.element.contains(target)) return stage.flipbook();
   if (target.closest('[data-clip]') && viewer?.hasClip()) return {toggle: viewer.toggleClip};
   return null;
 }
 function activeMute(target) {
+  const modal = activeModal();
+  if (modal && modal !== modelDialog) return modal === compare.sounds.dialog ? compare.sounds.mute : null;
   return mediaFocus(target)?.mute ?? (audio.isOpen() ? audio.mute : stage.video()?.mute);
 }
 function largePreview() { stage.grow(); }
@@ -217,17 +256,17 @@ function closeTop(modal) {
   else modal.close();
 }
 const actionRegistry = makeActions([
-  {id: 'find', label: $t('go_to_search'), key: '/', run: () => $('search').focus()},
+  {id: 'find', label: $t('go_to_search'), key: '/', when: () => !reviewing, run: () => $('search').focus()},
   {id: 'palette', label: $t('find_actions'), key: 'Ctrl+K / ⌘K', match: ['Ctrl+K', 'Meta+K'], aria: 'Control+K Meta+K',
     run: () => batchTools.openPalette()},
-  {id: 'view-toggle', label: $t('switch_grid_list'), run: () => browser.toggleView()},
+  {id: 'view-toggle', label: $t('switch_grid_list'), when: () => !reviewing, run: () => browser.toggleView()},
   {id: 'navigate-folder', label: $t('open_folder'), icon: 'folder', run: ({path}) => browser.openFolder(path)},
   {id: 'lightbox', label: $t('enlarge_image'), when: () => Boolean(previewImage()), run: () => openImage()},
   {id: 'draw', label: $t('open_drawing_editing_studio'), when: () => Boolean(previewImage()), run: () => openImage(previewImage(), true)},
   {id: 'model-expand', label: $t('enlarge_3d_preview'), when: modelActive, run: largePreview},
-  {id: 'zip', label: $t('export_zip'), when: () => deliveryAvailable('zip'), run: () => batchTools.run('zip')},
+  {id: 'zip', label: $t('export_zip'), when: () => !afar && deliveryAvailable('zip'), run: () => batchTools.run('zip')},
   {id: 'contact', label: $t('print_contact_sheet'), when: () => deliveryAvailable('contact'), run: () => batchTools.run('contact')},
-  {id: 'duplicates', label: $t('find_exact_duplicates_sha_256'), when: () => deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
+  {id: 'duplicates', label: $t('find_exact_duplicates_sha_256'), when: () => !afar && deliveryAvailable('duplicates'), run: () => batchTools.run('duplicates')},
   {id: 'large', label: $t('enlarge'), key: 'F', modal: true, when: ({modal, expand}) => Boolean(expand || (!modal || modal === modelDialog) && selectedFile?.previewable),
     run: ({expand}) => expand ? expand() : largePreview()},
   {id: 'fit', label: $t('fit_to_view'), key: 'Shift+F', modal: true, when: ({modal}) => (!modal || modal === modelDialog) && (modelActive() || selectedFile?.kind === 'image'),
@@ -238,16 +277,24 @@ const actionRegistry = makeActions([
     id: `view${index}`, label, key: String(index + 1), scope: $t('focus_3d_view'), modal: true,
     when: ({target}) => modelActive() && viewerFocus(target), run: () => stage.viewer().pointCamera(index),
   })),
-  ...['a', 'b'].map((slot, index) => ({id: `deck-${slot}`, label: $t('switch_to', {p1: slot.toUpperCase()}), key: slot.toUpperCase(), modal: true,
-    scope: $t('compare_images_audio_decks'), when: ({modal}) => modal?.id === 'compare' || !modal && audio.canSwitch(slot),
-    run: ({modal}) => modal?.id === 'compare' ? compare.switchTo(index) : (stage.video()?.pause(), audio.switchTo(slot)),
+  ...['A', 'B'].map((side, index) => ({id: `compare-${side.toLowerCase()}`, label: $t('switch_to', {p1: side}), key: side, modal: true,
+    scope: $t('compare_images_or_sounds'), when: ({modal}) => modal?.id === 'compare' || modal === compare.sounds.dialog,
+    run: ({modal}) => (modal.id === 'compare' ? compare : compare.sounds).switchTo(index),
   })),
+  ...[['previous', '↑', 'ArrowUp', -1], ['next', '↓', 'ArrowDown', 1]].map(([side, key, match, step]) => ({
+    id: `sound-${side}`, label: side === 'next' ? $t('next_file') : $t('previous_file'), key, match, aria: match, scope: $t('sound_waveform'),
+    when: ({target}) => audio.isOpen() && audio.contains(target), run: () => reviewing ? stepRequestFile(step) : browser.step(step),
+  })),
+  {id: 'request-file', label: $t('open_and_play_request_file'), key: '1–9', match: ['1', '2', '3', '4', '5', '6', '7', '8', '9'],
+    aria: '1 2 3 4 5 6 7 8 9', scope: $t('open_review_request'),
+    when: ({key, target}) => Boolean(requestRow(Number(key), target, currentPicture())),
+    run: ({key, target}) => requestRow(Number(key), target, currentPicture()).click()},
   {id: 'play', label: $t('play_pause'), key: 'Space', match: ' ', modal: true, scope: $t('focus_media_3d_clip'),
     when: ({target, play}) => Boolean(play || mediaFocus(target)), run: ({target, play}) => (play ?? mediaFocus(target).toggle)()},
-  {id: 'mute', label: $t('mute_media'), key: 'M', scope: $t('open_audio_video'),
+  {id: 'mute', label: $t('mute_media'), key: 'M', modal: true, scope: $t('open_audio_video'),
     when: ({target, mute}) => Boolean(mute || activeMute(target)), run: ({target, mute}) => (mute ?? activeMute(target))()},
   {id: 'save-review', label: $t('save_review'), key: 'Ctrl+Enter',
-    when: ({save}) => Boolean(save || document.querySelector('#save-review:enabled')),
+    when: ({save}) => Boolean(save || !aiDelivery.delivered() && document.querySelector('#save-review:enabled')),
     run: ({save}) => save ? save() : $('save-review').click()},
   {id: 'help', label: $t('keyboard_shortcut_help'), key: '?', aria: 'Shift+/', modal: true,
     when: ({modal}) => modal?.id !== 'shortcut-help', run: ({help}) => (help ?? actionRegistry.showHelp)()},
@@ -263,6 +310,7 @@ const actionRegistry = makeActions([
     const capture = document.querySelector('[data-capture]');
     if (capture) { capture.open = true; capture.querySelector('summary').focus(); }
   }},
+  {id: 'plugin', icon: 'plugin', run: ({plugin}) => plugin()},
 ], {
   getContext: () => ({target: document.activeElement, modal: activeModal()}),
   getModal: activeModal, closeModal: closeTop, items: contextItems, notify,
@@ -321,9 +369,10 @@ async function jumpToAsset(id, path, reset = true) {
   if ($('search-scope').value === 'all') $('search-scope').value = 'current';
   if (!path && asset && !asset.writable) path = asset.thumbnail ?? (await api('/api/asset?' + new URLSearchParams({id}))).files[0].path;
   const place = path ? path.slice(0, Math.max(0, path.lastIndexOf('/'))) : asset.folder;
+  mobile.openFile();
   return browser.navigate(place, {preferred: path});
 }
-let pictureRead, reviewOrigin;
+let pictureRead, requestRead, reviewOrigin;
 const currentPicture = () => selectedFile?.path;
 function paintReviewPictures() {
   for (const control of document.querySelectorAll('[data-review-picture]')) {
@@ -331,27 +380,41 @@ function paintReviewPictures() {
   }
 }
 
-async function openReviewPicture(id, fallback, path, dock) {
+// In a review, opening a file also plays it, and opening the one that plays stops it.
+async function openPlaying(path, caption, open) {
+  if (isPlaying(path)) { stage.pause(); return; }
+  const forget = stage.playNext(path, caption);
+  try { return await open(); }
+  finally { forget(); }
+}
+async function openReviewPicture(id, fallback, path, caption) {
   pictureRead?.abort();
+  return openPlaying(path, caption, () => openPicture(id, fallback, path, caption));
+}
+const readPicture = (path, options) => api('/api/review-picture?' + new URLSearchParams({path}), options);
+// Puts another file on the stage; the asset under review stays the same.
+function showPicture(file) {
+  selectedFile = file; selectedFolder = null;
+  paintReviewPictures();
+  currentRead = stage.show(file, null, browser.current(), Promise.resolve(file.asset_id === detail?.id ? detail : null));
+  return currentRead;
+}
+async function openPicture(id, fallback, path, caption) {
   const {signal} = pictureRead = new AbortController();
   try {
-    const file = await api('/api/review-picture?' + new URLSearchParams({path}), {signal});
+    const file = await readPicture(path, {signal});
     if (signal.aborted) return;
     pictureRead = null;
-    dock?.();
     if ($('stage-home').hidden) setCenter('split');
-    if (file.asset_id !== id && reviewOrigin?.id !== id) {
-      reviewOrigin = {id, path: selectedId === id ? currentPicture() ?? fallback : fallback, inbox: Boolean(dock)};
+    if (!reviewing) mobile.openFile();
+    if (!reviewing && file.asset_id !== id && reviewOrigin?.id !== id) {
+      reviewOrigin = {id, path: selectedId === id ? currentPicture() ?? fallback : fallback};
       $('review-return').hidden = false;
     }
-    if (selectedId !== id || file.asset_id !== id) {
+    if (!reviewing && (selectedId !== id || file.asset_id !== id)) {
       await jumpToAsset(file.asset_id, path);
-    } else if (currentPicture() !== path) {
-      selectedFile = file; selectedFolder = null;
-      paintReviewPictures();
-      currentRead = stage.show(file, null, browser.current(), Promise.resolve(detail));
-      await currentRead;
-    }
+    } else if (currentPicture() !== path) await showPicture(file);
+    else stage.play(caption);
     return file;
   } catch (error) {
     if (!signal.aborted) notify(errorText(error), true);
@@ -364,15 +427,92 @@ $('review-return').onclick = async () => {
   $('review-return').hidden = true;
   await jumpToAsset(origin.id, origin.path);
   setSide('right', true);
-  if (!origin.inbox || !$('pending-dialog').open) {
+  $('review-tab').click();
+  $('review-tab').focus();
+};
+
+// Review notes are plain text, so a moment in a sound is written into the note the way a person would.
+async function noteMoment(file, moment) {
+  await detailRead;
+  if (selectedFile?.path !== file.path) return;
+  setSide('right', true); $('review-tab').click();
+  const input = choiceInput($('review-panel'));
+  if (!input || input.disabled || input.readOnly || input.closest('[inert]')) { notify($t('sound_note_unavailable'), true); return; }
+  const several = detail.files.filter(item => item.kind === file.kind).length > 1;
+  insertImageRef(input, several ? `${file.name} ${moment}` : moment);
+}
+
+/* The review mode puts the requests, their files and the answer where the library was. The library behind it
+   never moves, so leaving only has to show again what was on screen. */
+const keptScroll = ['grid', 'categories', 'inspector-info', 'inspector-review'];
+function layout({left, right, center}) {
+  showSide('left', left === 'open'); showSide('right', right === 'open'); setCenter(center);
+  for (const split of splits) split();
+}
+function paintRequestFiles({asset_id: id, path, preview_file: preview, request_files: files}) {
+  const name = assetById.get(id)?.name ?? path.split('/').at(-1);
+  const open = button('', () => jumpToAsset(id, selectedFile?.asset_id === id ? currentPicture() : preview ?? files[0]?.path),
+    'quiet icon-label');
+  open.append(el('strong', '', name), hubIcon('external'));
+  $prop(open, 'title', $t('show_in_library', {p1: path}));
+  $('review-strip').replaceChildren(open, inspectorPictures({id})(files).strip() ?? '');
+}
+function stepRequestFile(step) {
+  const files = [...$('review-strip').querySelectorAll('[data-review-picture]')];
+  files[files.findIndex(node => node.dataset.reviewPicture === currentPicture()) + step]?.click();
+}
+const reviewMode = {
+  selected: () => selectedId,
+  enter() {
+    const {left, right, center} = workspace.dataset;
+    reviewing = {file: selectedFile, folder: selectedFolder, id: selectedId, view: stage.view(),
+      answering: !$('inspector-review').hidden, scroll: keptScroll.map(id => $(id).scrollTop), sides: {left, right, center}};
+    workspace.dataset.mode = 'review';
+    mobile.entered();
     $('review-tab').click();
-    $('review-tab').focus();
-  } else $('pending-close').focus();
+    layout({left: 'open', right: 'open', center: 'split'});
+  },
+  // Opening a request plays nothing, even right after another sound.
+  async show(row) {
+    requestRead?.abort();
+    const {signal} = requestRead = new AbortController(), path = row.request_files[0]?.path ?? row.preview_file;
+    audio.pause();
+    mobile.caption(row.name ?? row.path.split('/').at(-1));
+    paintRequestFiles(row);
+    // Until the file is read the answer of the request before is still there; a press would go to that one.
+    if ($('review-panel')) $('review-panel').inert = true;
+    const file = path ? await readPicture(path, {signal}).catch(error => {
+      if (!signal.aborted) notify(errorText(error), true);
+    }) : null;
+    if (!signal.aborted) await showEntry(file ?? null, null, browser.current(), row.asset_id);
+  },
+  empty(text) {
+    $text($('review-empty'), text);
+    $('review-strip').replaceChildren();
+    mobile.emptied();
+    return showEntry(null, null, browser.current(), null);
+  },
+  async leave(restore) {
+    const before = reviewing;
+    reviewing = null;
+    delete workspace.dataset.mode; delete workspace.dataset.review;
+    mobile.left();
+    layout(before.sides);
+    if (!before.answering) $('info-tab').click();
+    if (!restore) return;
+    $('pending').focus({preventScroll: true});
+    const shown = showEntry(before.file, before.folder, browser.current(), before.id), seq = detailSeq;
+    const scroll = () => keptScroll.forEach((id, index) => { $(id).scrollTop = before.scroll[index]; });
+    scroll();
+    await Promise.all([shown, currentRead]);
+    if (seq !== detailSeq) return;
+    stage.setView(before.view); scroll();
+  },
 };
 
 function inspectorPictures(data) {
   return files => requestPictures({el, button, fileURL, current: currentPicture,
-    open: path => openReviewPicture(data.id, files?.[0]?.path, path)}, files);
+    open: (path, caption) => openReviewPicture(data.id, files?.[0]?.path, path, caption)}, files);
 }
 
 function updateDelivery() {
@@ -382,28 +522,29 @@ function updateDelivery() {
 
 async function contextItems({id, file, folder}, signal) {
   if (folder) return [
-    {id: 'navigate-folder', context: {path: folder.path}}, {id: 'open-folder', context: {path: folder.path}},
+    {id: 'navigate-folder', context: {path: folder.path}}, ...(afar ? [] : [{id: 'open-folder', context: {path: folder.path}}]),
     {id: 'copy-path', context: {path: folder.path}},
   ];
   const path = file.path;
   let result;
-  if (id && file.media_url) {
+  if (!afar && id && file.media_url) {
     try { result = await api('/api/file-context?' + new URLSearchParams({id, path}), {signal}); }
     catch (error) { if (signal.aborted) throw error; }
   }
   const choices = [
     {id: 'open-file', context: {id, file}},
-    {id: 'open-folder', context: {path: file.folder}},
+    ...(afar ? [] : [{id: 'open-folder', context: {path: file.folder}}]),
     ...(result ? [{id: 'copy-path', label: $t('copy_absolute_path'), context: {path: result.absolute}}] : []),
     {id: 'copy-path', label: $t('copy_repository_relative_path'), context: {path}},
   ];
-  if (file?.kind === 'model') choices.push({id: 'capture', context: {id, file}});
-  return choices;
+  if (file?.kind === 'model' || file?.kind === 'effect') choices.push({id: 'capture', context: {id, file}});
+  return [...choices, ...plugins.menu(file)];
 }
 async function openContextFile(id, file) {
+  if (afar) return jumpToAsset(id, file.path);
   if (file.kind === 'blend') return action('blender', file.path);
   if (['image', 'text', 'manifest', 'audio', 'video'].includes(file.kind)) return action('open', file.path);
-  if (file.kind !== 'model') return action('explorer', file.path);
+  if (file.kind !== 'model' && file.kind !== 'effect') return action('explorer', file.path);
   return jumpToAsset(id, file.path);
 }
 
@@ -474,12 +615,22 @@ function modelContext(file, local, signal) {
   if (local?.path === file.folder) return {...local, folder: local.path};
   return api('/api/folder?' + new URLSearchParams({path: file.folder}), {signal}).then(data => ({...data, folder: data.path}));
 }
-async function selectEntry(file, folder, local) {
+function selectEntry(file, folder, local) {
+  // Something picked in the library takes the place of the request.
+  aiDelivery.close(false);
+  if (file && !folder) {
+    recents = [{name: file.name, path: file.path, asset_id: file.asset_id}, ...recents.filter(entry => entry.path !== file.path)].slice(0, 12);
+    preference('asset-hub-recents', JSON.stringify(recents)); renderRail();
+  }
+  return showEntry(file, folder, local, folder ? folder.asset_id : file?.asset_id ?? local.asset_id);
+}
+async function showEntry(file, folder, local, assetId) {
   const seq = ++detailSeq;
-  pictureRead?.abort(); pictureRead = null;
+  pictureRead?.abort(); requestRead?.abort(); pictureRead = null;
   selectedFile = file; selectedFolder = folder; detail = null;
+  if (!reviewing) mobile.caption(catalogLabel((folder ?? file)?.name) ?? '');
   paintReviewPictures();
-  selectedId = folder ? folder.asset_id : file?.asset_id ?? local.asset_id;
+  selectedId = assetId;
   let pending = Promise.resolve(null);
   if (assetById.has(selectedId)) {
     const id = selectedId, writing = reviewWrite;
@@ -492,10 +643,6 @@ async function selectEntry(file, folder, local) {
       pending.catch(() => { if (modelDetails.get(id) === pending) modelDetails.delete(id); });
     }
   }
-  if (file && !folder) {
-    recents = [{name: file.name, path: file.path, asset_id: file.asset_id}, ...recents.filter(entry => entry.path !== file.path)].slice(0, 12);
-    preference('asset-hub-recents', JSON.stringify(recents)); renderRail();
-  }
   updateDelivery();
   inspector.show(file, folder, local, pending);
   currentRead = stage.show(file, folder, local, pending.catch(() => null)).catch(error => {
@@ -504,7 +651,7 @@ async function selectEntry(file, folder, local) {
   detailRead = pending.then(data => {
     if (seq === detailSeq) {
       detail = data;
-      for (const image of images()) compare.refresh(image);
+      refreshCompare();
     }
   }, () => {});
   await detailRead;
@@ -548,7 +695,7 @@ async function refreshSelection() {
   if (selectedFolder && !folder) return;
   let file = folder ? folder.hero : selectedFile && browser.file(selectedFile.path);
   // A review picture can be on show from outside the current listing.
-  if (!folder && selectedFile) file ??= await api('/api/review-picture?' + new URLSearchParams({path: selectedFile.path})).catch(() => null);
+  if (!folder && selectedFile) file ??= await readPicture(selectedFile.path).catch(() => null);
   const data = assetById.has(id) ? await api('/api/asset?' + new URLSearchParams({id})).catch(() => null) : null;
   if (seq !== detailSeq || !folder && selectedFile && !file) return;
   // A folder shows its newest file, so its preview follows that file too.
@@ -575,7 +722,7 @@ async function refreshSelection() {
   });
   else if (review) await repaintInspector();
   else if (files) await repaintInspector(inspector.updateFiles);
-  if (review || files) for (const image of images()) compare.refresh(image);
+  if (review || files) refreshCompare();
 }
 const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
   owner: id => assetById.get(id), matches: fileMatches, narrowed, onSelect: selectEntry, onChange: syncSelection,
@@ -584,13 +731,32 @@ const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
     setFilter({...defaultFilter, sort: browser.sort()});
     return browser.openFolder(path);
   },
+  onTravel: () => mobile.travelled(),
+  onOpen(file, open) {
+    mobile.openFile();
+    const caption = requestCaption(file.path);
+    return caption === undefined ? open() : openPlaying(file.path, caption, open);
+  },
+  onAudition(file) { stage.video()?.pause(); audio.audition(file); },
   watch: actionRegistry.watch, modelContext, preference, statuses});
-const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner,
-  compare: compare.control, candidates: comparisonCandidates, action, jump: jumpToAsset,
-  modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args)});
-const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, uploadSection,
+const plugins = makePlugins({el, button, section, api, jsonPost, notify, copy, mutate: mutateReviews,
+  getAsset: id => assetById.get(id), open: path => jumpToAsset(null, path)});
+const stage = makeStage({el, button, api, fileURL, notify, copy, bind, audio, openImage, openSketch, canAttach: attachmentOwner, plugins,
+  compare: compare.control, candidates: comparisonCandidates, action,
+  jump: (id, path) => reviewing ? openReviewPicture(id, null, path) : jumpToAsset(id, path),
+  modelContext, onGeometry: (...args) => inspector.setGeometry(...args), onImage: (...args) => inspector.setImage(...args),
+  onEnlarge: () => mobile.enlarge(), onSwipe: direction => reviewing ? stepRequestFile(direction) : browser.step(direction), onNote: noteMoment, onPlaying: markPlaying});
+const inspector = makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, uploadSection, plugins,
   stageNames, mutate: mutateReviews, action, getEngine: () => engine,
   star: id => mutateReviews([id], {starred: !assetById.get(id)?.starred}), getAsset: id => assetById.get(id)});
+plugins.batch(() => browser.checked());
+plugins.onChange(repaint => {
+  // A plugin can only preview what the hub cannot, so nothing else on the stage depends on it.
+  if (!repaint || !selectedFile || selectedFile.previewable) return;
+  currentRead = stage.show(selectedFile, selectedFolder, browser.current(), Promise.resolve(detail));
+});
+window.addEventListener('hub-languagechange', () => plugins.repaint());
+makePluginSettings({el, button, plugins});
 const batchTools = makeBatchTools({
   el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,
   selection: selectedIds, getFilter: snapshotFilter, applyFilter, jump: jumpToAsset, showFolder: path => action('folder', path),
@@ -602,36 +768,21 @@ const batchTools = makeBatchTools({
 });
 
 let unsentReviews = 0;
-const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference,
-  beforeSend: () => reviewWrite,
+const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
+  beforeSend: () => reviewWrite, hasDraft: id => drafts.has(id),
+  onDismissed(id) { drafts.delete(id); attachmentsAtSave.delete(id); },
   onDelivered() { attachmentsAtSave.clear(); return refreshReviewStates(); },
   onControls: () => reviewForm?.paint(),
+  mayChoose: () => mobile.shows(),
   countsChanged(count) {
     unsentReviews = count;
     const stamp = $('review-save-status');
     if (stamp?.dataset.saved === 'true') $text(stamp, savedReviewMessage());
   },
-  jumpToAsset: (id, path) => jumpToAsset(id, path),
-  openReviewPicture, currentPicture, revealInspector: () => setSide('right', true),
-  async openEditor(row) {
-    await jumpToAsset(row.asset_id, row.preview_file);
-    inspectorSketch = null;
-    inboxSketch = row.asset_id;
-    if (selectedFile?.kind === 'image') openImage(selectedFile, true);
-    else notify($t('set_the_angle_sketch_with_the_pencil'));
-  },
-  async onReviewSaved(id, saved) {
-    drafts.delete(id); roundEdits.delete(id); attachmentsAtSave.delete(id);
-    applyReview(id, saved);
-    if (detail?.id === id) { detail.review = saved; inspector.updateReview(detail); }
-    await browser.refresh({choose: false});
-    renderRail();
-  },
-  uploadAttachment: (id, blob, options) => changeAttachments(id, () => attachments.upload(id, blob, options)),
-  removeAttachment: (id, item) => attachments.remove(id, item),
-  openAttachments: (entries, index, id) => attachments.openFiles(entries, index, id),
-  dropZone,
+  openReviewPicture, currentPicture,
 });
+const mobile = makeMobile({browser, delivery: aiDelivery, reviewing: () => Boolean(reviewing)});
+makePhoneSetup({el, button, api, jsonPost, copy});
 function savedReviewMessage() { return $t('saved_pending_delivery_to_ai', {p1: unsentReviews}); }
 async function refreshReviewStates() {
   const id = detail?.id, seq = detailSeq;
@@ -657,12 +808,13 @@ async function readCatalog(manual = false) {
   try {
     if (reviewWrite) await reviewWrite;
     if (ticket !== catalogSeq) return;
-    const reviewRevision = aiDelivery.revision();
+    const reviewRevision = aiDelivery.revision(), taste = tasteRevision;
     const [data, tree] = await Promise.all([api('/api/assets'), api('/api/tree')]);
     if (ticket !== catalogSeq) return;
     aiDelivery.setCounts(data, reviewRevision);
     assets = data.assets; assetById = new Map(assets.map(asset => [asset.id, asset]));
     for (const asset of assets) updateSearch(asset);
+    if (taste === tasteRevision) setAsksReason(data.taste_enabled);
     signature = data.signature; modelDetails.clear();
     $('disk-change').hidden = true;
     $prop(document, 'title', data.title || 'GameAssetHub');
@@ -676,10 +828,13 @@ async function readCatalog(manual = false) {
     renderRail();
     const location = browser.current();
     if (!location) {
+      for (const id of drafts.keys()) if (!assetById.has(id)) drafts.delete(id);
       await browser.openInitial();
-      applyDeepLink();
+      aiDelivery.ready();
+      applyDeepLink(startHash);
+      mobile.arrive({file: start.get('file'), folder: start.has('folder') || start.has('view'), request: /^#inbox=./.test(startHash)});
     } else {
-      await browser.refresh({preserve: true, choose: !protectsInspector()});
+      await browser.refresh({preserve: true, choose: !reviewing && !protectsInspector()});
       await refreshSelection();
     }
   } catch (error) {
@@ -690,18 +845,26 @@ async function readCatalog(manual = false) {
     if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
   }
 }
+// The answer form follows the preference log, also when another window switches it. A form with a save on its way waits,
+// and an answer the server gave before this window's own switch (`tasteRevision`) counts for nothing.
+function setAsksReason(enabled) {
+  if (enabled === asksReason || reviewWrite) return;
+  asksReason = enabled;
+  if (detail && $('review-panel')) inspector.updateReview(detail);
+}
 let reviewDiskRevision;
 async function pollDisk() {
   if (document.hidden || polling || catalogReading || !signature) return;
-  const ticket = catalogSeq, reviewRevision = aiDelivery.revision();
+  const ticket = catalogSeq, reviewRevision = aiDelivery.revision(), taste = tasteRevision;
   polling = true;
   try {
     const result = await api('/api/catalog/signature');
     if (ticket !== catalogSeq || document.hidden) return;
     aiDelivery.setCounts(result, reviewRevision);
+    if (taste === tasteRevision) setAsksReason(result.taste_enabled);
     if (result.review_revision !== reviewDiskRevision && !reviewWrite) {
       await refreshReviewStates();
-      await aiDelivery.refreshInbox();
+      await aiDelivery.refreshList();
       reviewDiskRevision = result.review_revision;
     }
     const changed = result.signature !== signature;
@@ -746,36 +909,29 @@ async function changeAttachments(id, work, redraw = true) {
   return queueReviewWrite(async () => {
     if (detail?.id === id && !attachmentsAtSave.has(id)) attachmentsAtSave.set(id, detail.review.markups ?? []);
     const result = await work();
-    const statusChanged = assetById.get(id)?.status !== result.review.status;
     aiDelivery.setCounts(result); applyReview(id, result.review);
     const draft = drafts.get(id);
     // A form without edits has no stored draft but saves from the same base.
     for (const form of [draft, reviewForm?.id === id ? reviewForm.draft : null]) {
       if (form && form.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
     }
-    const promoteDraft = result.attachment && draft?.status === 'unreviewed';
-    if (promoteDraft) draft.status = 'changes';
     if (detail?.id === id) {
       detail.review = result.review;
-      if (statusChanged || promoteDraft) inspector.updateReview(detail);
-      else {
-        const list = $('review-markups');
-        if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
-        if (reviewForm?.id === id) reviewForm.refresh();
-      }
+      const list = $('review-markups');
+      if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
+      if (reviewForm?.id === id) reviewForm.refresh();
     }
-    if (statusChanged) await browser.refresh({choose: false});
     return result;
   });
 }
-function mutateReviews(ids, fields) {
+function mutateReviews(ids, fields, {path = '/api/reviews/batch', ...sender} = {}) {
   if (!ids.length || reviewBusy()) return;
   if (ids.some(id => drafts.has(id))) { notify($t('save_the_selected_assets_review_draft_first'), true); return; }
   batchWriting = new Set(ids);
   if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
   return writeReview(async () => {
     try {
-      const result = await api('/api/reviews/batch', jsonPost({asset_ids: ids, ...fields}));
+      const result = await api(path, jsonPost({...sender, asset_ids: ids, ...fields}));
       const {reviews, updated} = result; aiDelivery.setCounts(result);
       for (const [id, review] of Object.entries(reviews)) applyReview(id, review);
       if (detail && Object.hasOwn(reviews, detail.id)) {
@@ -823,7 +979,7 @@ function pastReviewRounds(history, pictures) {
     const delivered = sentRound({el, fileURL, pictures}, entry.sent_copy);
     if (delivered) round.append(delivered);
     const notes = choice?.option_notes ?? {};
-    for (const {key, label} of request?.options ?? []) {
+    for (const {key, label} of answerOptions(request?.options, choice?.picked ?? [])) {
       const note = Object.hasOwn(notes, key) ? notes[key] : '';
       const selected = choice?.picked?.includes(key), recommended = request.recommended?.includes(key);
       const option = view.text('p', '', `${label} (${selected ? $t('selected') : $t('not_selected')})`);
@@ -833,7 +989,7 @@ function pastReviewRounds(history, pictures) {
     }
     if (choice?.other || choice?.other_checked) round.append(el('p', '', $t('other', {p1: choice.other ? `: ${choice.other}` : $t('selected_2')})));
     if (choice?.reason) round.append(el('p', '', $t('reason', {p1: choice.reason})));
-    if (entry.notes) round.append(previousReviewNote(el, entry.notes));
+    if (entry.notes) round.append(reviewNote(el, entry.notes, entry.status));
     if (entry.markups?.length) {
       const files = el('div', 'attachment-chips');
       for (const [index, item] of entry.markups.entries()) {
@@ -874,7 +1030,8 @@ function reviewSection(data) {
     reply.append(lockRound(el, form, button($t('edit_answer'), () => {
       roundEdits.set(data.id, info.sent_at);
       inspector.updateReview(data);
-      choiceInput($('review-panel'))?.focus();
+      const panel = $('review-panel'), input = choiceInput(panel);
+      (input?.checkVisibility({visibilityProperty: true}) ? input : panel.querySelector('.review-buttons button')).focus();
     }, 'quiet round-edit')));
   } else {
     const delivered = sentRound({el, fileURL, pictures}, data.review.sent_copy);
@@ -882,9 +1039,24 @@ function reviewSection(data) {
     reply.append(form);
   }
   box.append(reply);
-  const draft = (!locked && drafts.get(data.id)) || {status: shown.status ?? 'unreviewed', notes: shown.notes ?? '',
-    tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
-    request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
+  const options = answerOptions(request.options), stored = shown.status ?? 'unreviewed';
+  // `decided`: he pressed the result himself. A stored result that its choice alone would give keeps following the choice.
+  const fresh = () => {
+    const answer = {status: stored, notes: shown.notes ?? '',
+      tags: [...(data.review.tags ?? [])], pendingTag: '', base_updated_at: data.review.updated_at ?? null,
+      request, ...choiceDraft(shown.choice, request.recommended, shown.choice || answered)};
+    answer.decided = stored !== 'unreviewed' && (!options.length || stored !== reviewResult(options, answer));
+    return answer;
+  };
+  let draft = locked ? null : drafts.get(data.id);
+  if (draft && draft.request.requested_at !== request.requested_at) {
+    // A newer request replaced the one this was written for: its words stay, its choice does not.
+    draft = Object.assign(fresh(), {reason: draft.reason, notes: draft.notes});
+    drafts.set(data.id, draft);
+  }
+  draft ??= fresh();
+  if (!locked && (drafts.has(data.id) || stored === 'unreviewed')) settleResult(draft);
+  const waiting = () => data.review.round_state?.state === 'waiting';
   const unsaved = () => {
     const pending = draft.pendingTag.trim();
     const tags = pending && !draft.tags.includes(pending) ? [...draft.tags, pending] : draft.tags;
@@ -892,17 +1064,21 @@ function reviewSection(data) {
       attachmentsAtSave.get(data.id) ?? data.review.markups);
   };
   function paintStamp() {
-    const stored = Boolean(draft.base_updated_at);
-    const dirty = drafts.has(data.id) || stored && unsaved();
-    stamp.dataset.saved = String(!dirty && stored); stamp.dataset.error = false;
-    $text(stamp, dirty ? $t('unsaved_changes') : stored ? savedReviewMessage() : $t('not_saved_yet'));
+    const saved = Boolean(draft.base_updated_at) && !waiting();
+    const dirty = drafts.has(data.id) || saved && unsaved() || unfinishedAnswer(data.review);
+    box.dataset.answer = dirty ? 'edited' : data.review.round_state?.deliverable ? 'saved' : '';
+    stamp.dataset.saved = String(!dirty && saved); stamp.dataset.error = false;
+    $text(stamp, dirty ? $t('unsaved_changes') : saved ? savedReviewMessage() : $t('not_saved_yet'));
   }
   // Only a form that differs from the stored answer is a draft: reverting an edit drops it.
+  const written = answer => JSON.stringify([answer.decided, answer.tags, answer.pendingTag, choiceFields(answer)]);
   function remember() {
-    if (unsaved()) drafts.set(data.id, draft);
+    settleResult(draft); renderResult();
+    if (draft.base_updated_at && !waiting() ? unsaved() : written(draft) !== written(fresh())) drafts.set(data.id, draft);
     else drafts.delete(data.id);
-    paintStamp(); submits?.paint();
+    paintStamp(); submits?.paint(); aiDelivery.paintDrafts();
   }
+  let answer;
   const list = el('div', 'review-buttons');
   list.role = 'group'; $attr(list, 'aria-label', $t('review_status'));
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
@@ -910,14 +1086,25 @@ function reviewSection(data) {
   stamp.id = 'review-save-status'; stamp.role = 'status';
   let submits;
   paintStamp();
-  const statusButtons = reviewOrder.map(key => {
-    const node = button('', () => { draft.status = key; renderStatus(); remember(); });
+  const statusButtons = reviewResults.map(key => {
+    const node = button('', () => { Object.assign(draft, {status: key, decided: true}); remember(); });
     const indicator = dot(key); indicator.setAttribute('aria-hidden', 'true');
     node.append(indicator, el('span', '', statuses[key])); node.dataset.status = key;
     return node;
   });
-  function renderStatus() { for (const node of statusButtons) pressed(node, draft.status === node.dataset.status); }
-  list.append(...statusButtons); renderStatus();
+  list.append(...statusButtons);
+  // Empty until a save finds no result.
+  const line = el('p', 'review-result');
+  line.id = 'review-result'; line.role = 'status';
+  let missing = false;
+  function renderResult() {
+    if (draft.status !== 'unreviewed') missing = false;
+    for (const node of statusButtons) pressed(node, draft.status === node.dataset.status);
+    form.toggleAttribute('data-missing', missing);
+    $text(line, missing ? $t('pick_a_result') : '');
+    answer?.paint();
+  }
+  renderResult();
   const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
   async function attachIntoChoice(files, key, caret) {
     const images = filterImageFiles(files);
@@ -961,36 +1148,37 @@ function reviewSection(data) {
   renderTags(); tagLine.append(tagInput, setIconButton(button('', addTag), 'add', $t('add_review_tag')));
   function persist(andSend) {
     const focused = data.files.find(file => file.path === selectedFile?.path);
-    const sent = {status: draft.status, tags: [...draft.tags], base_updated_at: draft.base_updated_at,
-      base_requested_at: draft.request.requested_at ?? null, focused_file: focused?.path ?? null, ...choiceFields(draft)};
+    const answer = () => ({status: draft.status, tags: draft.tags.join('\0'), ...choiceFields(draft)});
+    const sent = answer(), body = {asset_id: data.id, ...sent, tags: [...draft.tags], base_updated_at: draft.base_updated_at,
+      base_requested_at: draft.request.requested_at ?? null, focused_file: focused?.path ?? null};
     return queueReviewWrite(async () => {
-      const saved = await aiDelivery.postReview({asset_id: data.id, ...sent});
-      const currentChoice = choiceFields(draft);
-      const changedInFlight = draft.status !== sent.status ||
-        draft.tags.join('\0') !== sent.tags.join('\0') || Boolean(draft.pendingTag.trim()) ||
-        currentChoice.picked !== sent.picked || currentChoice.other !== sent.other || currentChoice.reason !== sent.reason ||
-        currentChoice.option_notes !== sent.option_notes || currentChoice.other_checked !== sent.other_checked ||
-        currentChoice.used_precheck !== sent.used_precheck;
+      const saved = await aiDelivery.postReview(body);
+      const changedInFlight = Boolean(draft.pendingTag.trim()) ||
+        Object.entries(answer()).some(([key, value]) => value !== sent[key]);
       draft.base_updated_at = saved.updated_at; data.review = saved;
       attachmentsAtSave.delete(data.id);
       if (!changedInFlight) { drafts.delete(data.id); roundEdits.delete(data.id); paintStamp(); }
       applyReview(data.id, saved);
-      if (!changedInFlight && data === detail) inspector.updateReview(data);
+      if (!changedInFlight && data === detail) { inspector.updateReview(data); $('review-panel').dataset.fresh = ''; }
       await browser.refresh({choose: false}); renderRail();
       if (!andSend) notify(message(saved.warning) || $t('review_saved'), Boolean(saved.warning));
       return saved;
     });
   }
-  submits = reviewSaveButtons({el, button, labelled: true, keys: 'Ctrl+Enter', unsaved,
-    answered: () => draft.status !== 'unreviewed',
+  submits = reviewSaveButtons({el, button, keys: 'Ctrl+Enter', unsaved: () => waiting() || unsaved(),
     deliverable: () => Boolean(data.review.round_state?.deliverable),
     busy: () => aiDelivery.working(),
     hasTarget: () => aiDelivery.hasTarget(),
     submit(andSend, dirty) {
       if (reviewBusy() || dirty && !addTag()) return;
-      const status = () => $('review-save-status') ?? undefined;
+      // An answer without a result could never be delivered, so it is not stored either.
+      if (dirty && draft.status === 'unreviewed') {
+        missing = true; renderResult();
+        statusButtons[0].focus();
+        return;
+      }
       aiDelivery.submitReview({assetId: data.id, name: assetById.get(data.id).name, andSend,
-        save: dirty ? () => persist(andSend) : null, saveLine: status, deliveryLine: status});
+        save: dirty ? () => persist(andSend) : null, line: () => $('review-save-status') ?? undefined});
     },
   });
   bind(submits.saveButton, 'save-review', {save: submits.save});
@@ -999,33 +1187,26 @@ function reviewSection(data) {
   attachments.render(markups, locked ? {...data, review: shown} : data, strip);
   const handoff = setIconButton(button('', () => copyAssetHandoff(data.id), 'quiet'), 'copy', $t('copy_this_assets_revision_instructions'));
   function startSketch(key, caret) {
-    inboxSketch = null;
     remember();
     inspectorSketch = {id: data.id, key, caret};
-    if (selectedFile?.asset_id === data.id && stage.sketch(selectedFile.path)) return true;
+    if (attachmentOwner(selectedFile) === data.id && stage.sketch(selectedFile?.path)) return true;
     const image = previewImage();
     if (image && attachmentOwner(image) === data.id) { openImage(image, true); return true; }
     inspectorSketch = null;
     return false;
   }
   const attach = attachments.zone(data.id, () => startSketch(draft.activeField, null));
-  const answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: view.text,
+  answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: view.text,
     sketch(key, caret) { if (!startSketch(key, caret)) notify($t('select_a_photo_or_model_to_sketch'), true); },
-    remember() {
-      if (draft.status === 'unreviewed' && (draft.reason.trim() || draft.otherChecked ||
-          draft.picked.length || Object.values(draft.optionNotes).some(text => text.trim()))) {
-        draft.status = 'changes'; renderStatus();
-      }
-      remember();
-    }}, draft.request, draft, {locked});
-  form.append(list);
-  if (draft.notes) form.append(previousReviewNote(el, draft.notes));
-  form.append(strip, answer, markups);
+    remember}, {options, recommended: draft.request.recommended}, draft, {locked, reasons: asksReason});
+  form.append(list, answer.node, strip, markups);
   if (!locked) {
-    const actions = el('div', 'actions review-save-row');
+    const actions = el('div', 'actions review-save-row'), bar = el('div', 'review-submit');
     actions.append(submits.saveButton, submits.sendButton);
-    form.append(actions, stamp, reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff));
-    reviewForm = {id: data.id, draft, paint: submits.paint, refresh() { paintStamp(); submits.paint(); }};
+    const status = el('div', 'review-status'); status.append(line, stamp);
+    bar.append(actions, status);
+    form.append(reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff), bar);
+    reviewForm = {id: data.id, draft, paint: submits.paint, refresh: () => remember()};
     aiDelivery.ensureTargets();
   } else reviewForm = null;
   return {editor: box, extras};
@@ -1079,6 +1260,10 @@ function bindSettings(id, actionId) {
   const control = bind($(id), actionId), invoke = control.onclick;
   control.onclick = () => { $('settings-menu').hidePopover(); invoke(); };
 }
+// A notice lies over the end of the settings, so the next press anywhere else puts it away.
+$('settings-menu').addEventListener('pointerdown', ({target}) => {
+  if (!$('settings-notices').contains(target)) for (const notice of $('settings-notices').children) notice.hidden = true;
+});
 const languageForm = $('language-create'), languageList = $('language-issues'), languageFeedback = $('language-feedback');
 let translationPath, languageBusy = false, announcedBlock;
 
@@ -1104,7 +1289,7 @@ function paintLanguageIssues() {
     const row = el('article');
     row.append(el('strong', '', $t('language_blocked_option', {p1: pack.name})),
       el('p', 'section-info', joined(pack.reasons.map(message), ' ')));
-    if (pack.can_export) row.append(button($t('language_export_updates'), event => languageAction(event.currentTarget, async () => {
+    if (pack.can_export && !afar) row.append(button($t('language_export_updates'), event => languageAction(event.currentTarget, async () => {
       showTranslationFile(await api('/api/settings/languages/export', jsonPost({code: pack.code})));
       await loadLanguagePacks();
     })));
@@ -1182,15 +1367,18 @@ async function tasteAction(run, success) {
     tasteFeedback.hidden = false;
   } finally {
     if (tastePreferences) {
+      tasteRevision++; setAsksReason(tastePreferences.enabled);
       tasteEnabled.checked = tastePreferences.enabled;
       $prop(tasteFolder, 'placeholder', tastePreferences.default_folder);
+      $('taste-link').hidden = !tastePreferences.url;
+      $('taste-link').href = tastePreferences.url;
       if (updated) tasteFolder.value = tastePreferences.folder;
       for (const control of tasteControls) control.disabled = false;
     }
     tasteBusy = false;
   }
 }
-$('settings-menu').addEventListener('toggle', event => {
+if (!afar) $('settings-menu').addEventListener('toggle', event => {
   if (event.newState === 'open') tasteAction(async () => {
     tastePreferences = await api('/api/settings/taste');
   });
@@ -1220,7 +1408,7 @@ $('star-filter').onclick = () => {
 };
 $('select-filtered').onclick = () => { $('filter-menu').hidePopover(); browser.selectAll(); };
 $('clear-selection').onclick = () => browser.clearSelection();
-setIconButton($('batch-compare'), 'compare', $t('compare'), $t('compare_two_selected_images'));
+setIconButton($('batch-compare'), 'compare', $t('compare'), $t('compare_two_selected_files'));
 $('batch-compare').onclick = () => {
   const files = browser.checked();
   if (isComparePair(files)) compare.open(files[0], files[1], comparisonCandidates());
@@ -1265,9 +1453,10 @@ $('auto-refresh').onchange = event => {
 document.addEventListener('visibilitychange', pollDisk);
 setInterval(pollDisk, 5000);
 bindSettings('help-shortcuts', 'help');
-bind($('audio-play'), 'play', {play: audio.toggle});
-bind(audio.muteButton, 'mute', {mute: audio.mute});
-for (const slot of ['a', 'b']) bind($(`play-${slot}`), `deck-${slot}`);
+for (const source of [audio, compare.sounds]) {
+  bind(source.playButton, 'play', {play: source.toggle});
+  bind(source.muteButton, 'mute', {mute: source.mute});
+}
 async function copyAssetHandoff(id) {
   try {
     if (reviewWrite) await reviewWrite;
@@ -1284,18 +1473,19 @@ dropZone($('inbox'), files => ingest(files, {target: 'inbox'}));
 window.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
 window.addEventListener('drop', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
 const workspace = $('workspace');
-const themes = ['cyberpunk', 'dark', 'forest', 'gray', 'light', 'midnight', 'mint-gum', 'pastel', 'vampire'];
+const themes = ['christmas', 'cyberpunk', 'dark', 'forest', 'gray', 'light', 'midnight', 'mint-gum', 'pastel', 'vampire'];
 function theme(value) {
   const next = themes.includes(value) ? value : 'dark';
-  document.documentElement.dataset.theme = next; preference('asset-hub-theme', next);
+  document.documentElement.dataset.theme = next;
   $('theme-select').value = next;
+  document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.querySelector('.chrome')).backgroundColor;
   if (modelActive()) stage.viewer().refreshLighting();
 }
 $('theme-select').append(...themes.map(id => opt(id, $t(`theme_${id.replaceAll('-', '_')}`))));
-$('theme-select').onchange = event => theme(event.target.value);
-theme(preference('asset-hub-theme'));
-const sides = {left: ['library-panel', 'left-split'], right: ['inspector', 'resizer']};
-function setSide(side, show) {
+$('theme-select').onchange = event => { theme(event.target.value); preference('asset-hub-theme', event.target.value); plugins.repaint(); };
+theme(themes.includes(start.get('theme')) ? start.get('theme') : preference('asset-hub-theme'));
+const sides = {left: ['library-panel', 'left-split', 'folders'], right: ['inspector', 'resizer', 'details']};
+function showSide(side, show) {
   const [panel, handle] = sides[side], tab = $(`${side}-tab`);
   const [arrow, label] = tab.children;
   $(panel).hidden = $(handle).hidden = !show;
@@ -1304,11 +1494,11 @@ function setSide(side, show) {
   const description = $t('panel', {p1: bound(label), p2: show ? $t('collapse') : $t('expand')});
   $prop(tab, 'title', description);
   $attr(tab, 'aria-label', description); tab.setAttribute('aria-expanded', String(show));
-  preference(`asset-hub-panel-${side}`, show);
 }
+function setSide(side, show) { showSide(side, show); if (!reviewing) preference(`asset-hub-panel-${side}`, show); }
 for (const side of Object.keys(sides)) {
   $(`${side}-tab`).onclick = () => setSide(side, workspace.dataset[side] === 'closed');
-  setSide(side, preference(`asset-hub-panel-${side}`) !== 'false');
+  showSide(side, touch.matches || start.get(sides[side][2]) !== '0' && preference(`asset-hub-panel-${side}`) !== 'false');
 }
 
 function setCenter(state) {
@@ -1320,7 +1510,7 @@ function setCenter(state) {
   $text($('center-up'), previewOnly ? $t('show_both') : $t('files_only'));
   $text($('center-down'), filesOnly ? $t('show_both_2') : $t('preview_only'));
   if (filesOnly) { stage.viewer()?.turntable(false); stage.video()?.pause(); }
-  preference('asset-hub-panel-center', state);
+  if (!reviewing) preference('asset-hub-panel-center', state);
 }
 for (const [dir, state] of [['up', 'files'], ['down', 'preview']]) {
   $(`center-${dir}`).onclick = () => {
@@ -1330,17 +1520,18 @@ for (const [dir, state] of [['up', 'files'], ['down', 'preview']]) {
   };
 }
 const centerPreference = preference('asset-hub-panel-center');
-setCenter(['files', 'preview'].includes(centerPreference) ? centerPreference : 'split');
-function splitter(id, prop, fallback, min, max, position, axis, reverse = false) {
-  const node = $(id);
-  let preferred = Number(preference(`asset-hub-split-${id}`)) || fallback;
-  let value;
+setCenter(!touch.matches && ['files', 'preview'].includes(centerPreference) ? centerPreference : 'split');
+// Every splitter's way to take its size again. The review mode keeps sizes of its own.
+const splits = [];
+function splitter(id, prop, fallback, min, max, position, axis, reverse = false, reviewFallback = fallback) {
+  const node = $(id), key = () => `asset-hub-split-${id}${reviewing ? '-review' : ''}`;
+  let preferred, value;
   function set(next, save = true) {
     const ceiling = max(), floor = Math.min(min, ceiling);
     value = Math.max(floor, Math.min(ceiling, Math.round(next)));
     workspace.style.setProperty(prop, `${value}${axis === 'y' ? '%' : 'px'}`);
     node.setAttribute('aria-valuenow', value); node.setAttribute('aria-valuemin', floor); node.setAttribute('aria-valuemax', ceiling);
-    if (save) { preferred = value; preference(`asset-hub-split-${id}`, preferred); }
+    if (save) { preferred = value; preference(key(), preferred); }
   }
   let offset;
   node.onpointerdown = event => {
@@ -1354,14 +1545,15 @@ function splitter(id, prop, fallback, min, max, position, axis, reverse = false)
     const key = (axis === 'y' ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight']).indexOf(event.key);
     if (key !== -1) { event.preventDefault(); set(value + (key ? 1 : -1) * (reverse ? -1 : 1) * (axis === 'y' ? 4 : 16)); }
   };
-  set(preferred, false); window.addEventListener('resize', () => set(preferred, false));
+  function load() { preferred = Number(preference(key())) || (reviewing ? reviewFallback : fallback); set(preferred, false); }
+  load(); splits.push(load); window.addEventListener('resize', () => set(preferred, false));
 }
 function sideLimit(side, limit) {
   const layout = getComputedStyle(workspace);
   return Math.min(limit, Math.floor(workspace.clientWidth * Number(layout.getPropertyValue(`--${side}-share`))));
 }
-splitter('left-split', '--left', 250, 120, () => sideLimit('left', 430), event => event.clientX, 'x');
-splitter('resizer', '--right', 340, 182, () => sideLimit('right', 620), event => innerWidth - event.clientX, 'x', true);
+splitter('left-split', '--left', 250, 120, () => sideLimit('left', 430), event => event.clientX, 'x', false, 290);
+splitter('resizer', '--right', 340, 182, () => sideLimit('right', 620), event => innerWidth - event.clientX, 'x', true, 420);
 splitter('stage-split', '--stage', 63, 32, () => 79, event => {
   const rect = $('catalog').getBoundingClientRect(); return 100 * (event.clientY - rect.top) / rect.height;
 }, 'y');
@@ -1371,23 +1563,32 @@ $('clear-thumbs').onclick = async () => {
   catch (error) { notify(errorText(error), true); }
 };
 document.addEventListener('keydown', event => {
-  if (!event.altKey || event.ctrlKey || event.metaKey || activeModal() || event.target.matches('input, textarea, select')) return;
+  if (reviewing || !event.altKey || event.ctrlKey || event.metaKey || activeModal() || event.target.matches('input, textarea, select')) return;
   const direction = {ArrowLeft: 'back', ArrowRight: 'forward', ArrowUp: 'up'}[event.key];
   if (direction) { event.preventDefault(); browser.nav(direction); }
 });
-function applyDeepLink() {
-  const hash = location.hash || '';
+// Esc closes one thing at a time: what is open on top, then the field he types in, then the review mode.
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !reviewing || event.defaultPrevented || event.isComposing || activeModal() ||
+      document.querySelector(':popover-open') || document.fullscreenElement) return;
+  if (event.target.matches('textarea, select, input:not([type=checkbox], [type=range])')) event.target.blur();
+  else if (!aiDelivery.working()) aiDelivery.close();
+});
+function applyDeepLink(hash) {
   const queryAsset = new URLSearchParams(location.search).get('asset');
-  if (hash === '#inbox') {
-    aiDelivery.open('inbox');
+  if (hash === '#delivered') {
+    aiDelivery.open('delivery');
+  } else if (/^#inbox(?:=|$)/.test(hash)) {
+    aiDelivery.open('inbox', decodeURIComponent(hash.slice('#inbox='.length)));
   } else if (hash.startsWith('#asset=')) {
     const id = decodeURIComponent(hash.slice('#asset='.length));
     if (id && assetById.has(id)) jumpToAsset(id);
   } else if (queryAsset && assetById.has(queryAsset)) {
     jumpToAsset(queryAsset);
-  }
+  } else aiDelivery.close();
 }
-window.addEventListener('hashchange', applyDeepLink);
+// A step through the app's own history says itself what to show.
+window.addEventListener('hashchange', () => { if (!history.state?.screen) applyDeepLink(location.hash); });
 for (const [icon, selectors] of Object.entries({
   settings: '#hub-settings',
   refresh: '#refresh, #disk-change, #ai-refresh',
@@ -1399,7 +1600,6 @@ for (const [icon, selectors] of Object.entries({
   trash: '#clear-thumbs, #collection-delete',
   pencil: '#collection-rename, #studio-draw',
   crop: '#studio-crop',
-  play: '#audio-play',
   reset: '#clear-filters',
   checkList: '#select-filtered, #find-duplicates',
   tagOff: '#batch-remove-tag',
@@ -1408,7 +1608,7 @@ for (const [icon, selectors] of Object.entries({
   zoomOut: '#collection-remove',
   copy: '#batch-copy, #mcp-copy, #settings-json-copy, #pending-markdown-copy',
   add: '#collection-add, #collection-create',
-  close: '#pending-close, #reference-close, #model-close, #deck-hide, #clear-selection, #shortcut-help header button, #quick-palette [data-close], #batch-tools-dialog [data-close]',
+  close: '#pending-close, #phone-setup-close, #reference-close, #model-close, #clear-selection, #shortcut-help header button, #quick-palette [data-close], #batch-tools-dialog [data-close]',
   grid: '#view-modes [data-view=grid]',
   list: '#view-modes [data-view=list]',
   back: 'button[data-nav=back], #studio-prev',
@@ -1423,7 +1623,8 @@ for (const [icon, selectors] of Object.entries({
 document.querySelector('.search>span').replaceChildren(hubIcon('search'));
 $('inbox').prepend(hubIcon('upload'));
 makeUpdates({api, jsonPost, notify, dirty: () => Boolean(
-  drafts.size || reviewWrite || batchWriting.size || uploadActive || aiDelivery.busy() ||
+  drafts.size || reviewWrite || batchWriting.size || uploadActive || aiDelivery.working() ||
   $('image-studio').open || $('batch-tag').value.trim()
 )});
 renderFilters(); readCatalog();
+plugins.refresh().catch(error => notify(errorText(error), true));

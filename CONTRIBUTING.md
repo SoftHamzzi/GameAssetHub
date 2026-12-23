@@ -17,7 +17,7 @@ Keep the hub local-only: use the Python standard library and plain static HTML, 
 ## Test
 
 ```sh
-python -B -m unittest test_asset_hub
+python -B -m unittest test_asset_hub test_phone
 ```
 
 - The default suite needs neither a browser nor Blender. With Node.js on `PATH`, it also runs the browser-module checks.

@@ -24,19 +24,22 @@ VIDEO_TYPES = {'.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quickt
 TEXT = frozenset('.json .md .txt .py .ini .log .csv .yaml .yml'.split())
 TEXT_NAMES = frozenset(('readme', 'license', 'licence', 'copying', 'notice'))
 MODELS = frozenset('.glb .gltf .fbx .obj'.split())
+EFFECTS = frozenset(('.fxrec',))
 MESH_SUPPORT = frozenset('.mtl .bin .tga .dds .ktx2 .hdr'.split())
-INGEST = IMAGES | AUDIO | VIDEO_TYPES.keys() | MODELS | MESH_SUPPORT | {'.blend', '.zip', '.7z'}
+INGEST = IMAGES | AUDIO | VIDEO_TYPES.keys() | MODELS | EFFECTS | MESH_SUPPORT | {'.blend', '.zip', '.7z'}
 IMAGE_SOURCES = {'.exr', '.tif', '.tiff'}
 FILES = INGEST | TEXT | IMAGE_SOURCES
 BROWSE_KINDS = {'blend': 'model', 'manifest': 'text'}
 # Text sources are sent as downloads; the bounded JSON endpoint serves inline text.
-BROWSER_MEDIA = IMAGES | AUDIO | VIDEO_TYPES.keys() | MODELS | MESH_SUPPORT
+BROWSER_MEDIA = IMAGES | AUDIO | VIDEO_TYPES.keys() | MODELS | EFFECTS | MESH_SUPPORT
 ENGINE_STAGE = 'engine'
 STAGES = ('concept', 'tripo', 'blender', 'render', 'audio', ENGINE_STAGE)
 AI_GENERATORS = ('tripo', 'meshy')
 AI_INBOX_DIR = '_Tripo'
 AI_INBOX_LABEL = msg('ai_generation_inbox')
 ART_CATEGORIES = frozenset(('Props', 'Monsters', 'Character', 'Environment', 'UI', 'Concept', 'Fx'))
+LOCAL_ORIGIN = re.compile(r'http://(?:127\.0\.0\.1|localhost):([1-9][0-9]{0,4})')
+WEB_ADDRESS = re.compile(r'https?://[^\s/][^\s]*')
 SKIP = frozenset(('_assethub', '_shared', 'tools', '__pycache__', 'node_modules'))
 UNREAL_PACKAGE = re.compile(r'/Game(?:/[\w-]+)+(?:\.[\w-]+)?\Z')
 MESH_NAME = re.compile(r'(?:SM|SK)_[\w-]+\Z')
@@ -45,7 +48,7 @@ SIDECARS = (re.compile(r'licen[cs]e|copying|notice', re.I), re.compile(r'readme'
 LEGACY_LIBRARIES = {'source_art': 'SourceArt', 'source_audio': 'SourceAudio', 'art_docs': 'ArtDocs'}
 REVIEW_RANK = {'unreviewed': 0, 'approved': 1, 'hold': 2, 'changes': 3}
 FILE_KINDS = {ext: kind for kind, extensions in (
-    ('model', MODELS), ('image', IMAGES), ('audio', AUDIO), ('video', VIDEO_TYPES), ('blend', ('.blend',)),
+    ('model', MODELS), ('effect', EFFECTS), ('image', IMAGES), ('audio', AUDIO), ('video', VIDEO_TYPES), ('blend', ('.blend',)),
     ('text', TEXT), ('archive', ('.zip', '.7z')),
 ) for ext in extensions}
 PHYSICAL_KINDS = frozenset(FILE_KINDS.values()) | {'other'}
@@ -147,7 +150,8 @@ class Paths:
         self.repo = Path(repo).resolve()
         config = {} if config is None else config
         if not isinstance(config, dict) or config.keys() - (LEGACY_LIBRARIES.keys() | {
-                'roots', 'qa', 'content', 'engine', 'engine_extensions', 'engine_prefix', 'title', 'state_dir', 'ai_dispatch'}):
+                'roots', 'qa', 'content', 'engine', 'engine_extensions', 'engine_prefix', 'title', 'state_dir', 'ai_dispatch',
+                'embed_origins', 'taste_url'}):
             raise ValueError('Invalid hub_config.json keys.')
         legacy = config.keys() & LEGACY_LIBRARIES.keys()
         if 'roots' in config and legacy:
@@ -185,6 +189,14 @@ class Paths:
             raise ValueError('title must be non-empty text on one line.')
         self.title = title.strip()
         self.ai_dispatch = config.get('ai_dispatch')
+        self.embed_origins = config.get('embed_origins', [])
+        if not isinstance(self.embed_origins, list) or any(
+                not isinstance(origin, str) or not (match := LOCAL_ORIGIN.fullmatch(origin)) or int(match[1]) > 65535
+                for origin in self.embed_origins):
+            raise ValueError('embed_origins accepts only http://127.0.0.1:<port> and http://localhost:<port>.')
+        self.taste_url = config.get('taste_url', '')
+        if not isinstance(self.taste_url, str) or self.taste_url and not WEB_ADDRESS.fullmatch(self.taste_url):
+            raise ValueError('taste_url must be an http:// or https:// address.')
         state = config.get('state_dir', '.assethub')
         if not isinstance(state, str) or not state.strip():
             raise ValueError('state_dir must be a directory path.')
@@ -662,7 +674,7 @@ def newest(file):
 
 
 def hero_score(file):
-    return file['kind'] in ('model', 'blend', 'image'), *newest(file)
+    return file['kind'] in ('model', 'effect', 'blend', 'image'), *newest(file)
 
 
 class FolderBrowser:
@@ -739,10 +751,10 @@ class FolderBrowser:
         stamp = str(info.st_mtime_ns)
         ext = path.suffix.lower()
         kind = FILE_KINDS.get(ext) or ('text' if is_text(path) else 'other')
-        previewable = kind in ('model', 'blend', 'audio', 'video', 'text', 'image')
+        previewable = kind in ('model', 'effect', 'blend', 'audio', 'video', 'text', 'image')
         version = {'v': stamp, 'size': info.st_size}
         media = '/api/file/' + quote(source) + '?' + urlencode(version)
-        thumb = '/api/thumb?' + urlencode({'path': source, **version}) if kind in ('model', 'blend') else None
+        thumb = '/api/thumb?' + urlencode({'path': source, **version}) if kind in ('model', 'effect', 'blend', 'audio') else None
         asset_id, old = self.file_owners.get(source, (node.asset_id, None))
         asset = self.assets.get(asset_id)
         if old is None and asset is not None:
@@ -864,6 +876,8 @@ class Catalog:
                 stages.append('concept')
         elif ext in MODELS:
             kind = 'model'
+        elif ext in EFFECTS:
+            kind = 'effect'
         elif ext in AUDIO:
             kind = 'audio'
             stages.append('audio')

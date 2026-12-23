@@ -1,0 +1,30 @@
+{
+  "id": "my-plugin",
+  "name": "My plugin",
+  "version": "0.1.0",
+  "api_version": 1,
+  "min_hub_version": "1.2.2",
+  "author": "You",
+  "description": "Shows the size of the open file and its group.",
+  "entry": "main.js",
+  "permissions": {
+    "clipboard": "Copies the file path when you press the button."
+  },
+  "contributes": {
+    "panel": {
+      "title": "My plugin"
+    }
+  },
+  "settings": [
+    {
+      "key": "unit",
+      "type": "choice",
+      "label": "Size unit",
+      "default": "KB",
+      "options": [
+        {"value": "KB", "label": "KB"},
+        {"value": "MB", "label": "MB"}
+      ]
+    }
+  ]
+}

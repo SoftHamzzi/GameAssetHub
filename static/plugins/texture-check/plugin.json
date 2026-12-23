@@ -1,0 +1,94 @@
+{
+  "id": "texture-check",
+  "name": {"en": "Texture Check", "ko": "텍스처 검사", "ja": "テクスチャチェック", "zh": "纹理检查"},
+  "version": "1.0.0",
+  "api_version": 1,
+  "min_hub_version": "1.2.2",
+  "author": "GameAssetHub",
+  "description": {
+    "en": "Finds textures that are too large, not a power of two, or named without your prefix.",
+    "ko": "너무 크거나, 크기가 2의 거듭제곱이 아니거나, 정한 접두어로 시작하지 않는 텍스처를 찾습니다.",
+    "ja": "大きすぎる、2の累乗でない、決めた接頭辞で始まらないテクスチャを見つけます。",
+    "zh": "找出过大、尺寸不是 2 的幂，或名称没有指定前缀的纹理。"
+  },
+  "entry": "main.js",
+  "permissions": {
+    "files": {
+      "en": "Reads the width and height from the image header.",
+      "ko": "이미지 머리글에서 가로와 세로 크기를 읽습니다.",
+      "ja": "画像のヘッダーから幅と高さを読みます。",
+      "zh": "从图像文件头读取宽度和高度。"
+    },
+    "tags": {
+      "en": "Tags the assets with problems when you press the button.",
+      "ko": "버튼을 누르면 문제가 있는 에셋에 태그를 붙입니다.",
+      "ja": "ボタンを押すと、問題のあるアセットにタグを付けます。",
+      "zh": "按下按钮后为有问题的资源添加标签。"
+    },
+    "clipboard": {
+      "en": "Copies the result as text.",
+      "ko": "검사 결과를 글자로 복사합니다.",
+      "ja": "結果を文字でコピーします。",
+      "zh": "将结果复制为文字。"
+    }
+  },
+  "contributes": {
+    "panel": {
+      "title": {"en": "Texture check", "ko": "텍스처 검사", "ja": "テクスチャチェック", "zh": "纹理检查"},
+      "extensions": [".png", ".jpg", ".jpeg", ".webp"]
+    },
+    "actions": [
+      {
+        "id": "copy",
+        "label": {"en": "Copy texture check", "ko": "텍스처 검사 결과 복사", "ja": "テクスチャチェックをコピー", "zh": "复制纹理检查结果"},
+        "extensions": [".png", ".jpg", ".jpeg", ".webp"]
+      }
+    ],
+    "batch": [
+      {
+        "id": "report",
+        "label": {"en": "Check textures", "ko": "텍스처 검사", "ja": "テクスチャをチェック", "zh": "检查纹理"},
+        "dialog": true
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "max_size",
+      "type": "choice",
+      "label": {"en": "Largest size", "ko": "최대 크기", "ja": "最大サイズ", "zh": "最大尺寸"},
+      "default": "4096",
+      "options": [
+        {"value": "512", "label": "512"},
+        {"value": "1024", "label": "1024"},
+        {"value": "2048", "label": "2048"},
+        {"value": "4096", "label": "4096"},
+        {"value": "8192", "label": "8192"}
+      ]
+    },
+    {
+      "key": "power_of_two",
+      "type": "boolean",
+      "label": {"en": "Power of two", "ko": "2의 거듭제곱", "ja": "2の累乗", "zh": "2 的幂"},
+      "default": true
+    },
+    {
+      "key": "prefix",
+      "type": "text",
+      "label": {"en": "Name prefix", "ko": "이름 접두어", "ja": "名前の接頭辞", "zh": "名称前缀"},
+      "help": {
+        "en": "For example T_. Leave it empty to skip this check.",
+        "ko": "예: T_. 비워 두면 검사하지 않습니다.",
+        "ja": "例: T_。空欄ならチェックしません。",
+        "zh": "例如 T_。留空则不检查。"
+      },
+      "default": ""
+    },
+    {
+      "key": "tag",
+      "type": "text",
+      "label": {"en": "Problem tag", "ko": "문제 태그", "ja": "問題のタグ", "zh": "问题标签"},
+      "default": "texture-check"
+    }
+  ]
+}

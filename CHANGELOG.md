@@ -1,10 +1,45 @@
 # Changelog
 
+## [1.3.0] - 2026-12-24
+
+- **Works on phones and tablets.** The phone has its own layout with **Reviews**, **Files** and **Folders** at the bottom, one screen at a time. Swipe between a request's files, pinch into a picture or UV layout, turn a 3D model with a finger, play sounds, answer and deliver. The save buttons stay above the keyboard, and the back button closes what is open before it leaves a screen. A tablet shows two panels. The layout on a computer has not changed.
+- **Installs as an app** on a computer, phone or tablet: **Settings → App and phone**. When the computer is off, the app says so instead of showing old contents.
+- **Use on a phone** in the same place sets up a private address through Tailscale after showing what it will do, draws a code for the phone's camera, and can remove that address again. [Step by step](README.md#use-it-as-an-app).
+- **Phone access is off until you turn it on for the project**, even if you already made a Tailscale address for the hub yourself. Press **Turn on phone access** once and that address works again. Only `https://` addresses made with `tailscale serve` work; plain `http://` ones and addresses opened with Funnel are refused.
+- Another device can look at assets, save reviews, deliver them, and keep collections and searches. Uploads, settings, plugins, updates and opening files work only on the computer that runs the hub.
+- An effect recording that takes more than 64 MB on a phone or 512 MB on a computer, packed or unpacked, is refused before it fills the memory.
+- On a phone, text is sent compressed and pictures arrive in a smaller size until you zoom in (needs Pillow). An answer you have not saved survives the phone closing the app.
+- An address that cannot be opened shows a readable page with a link to the hub.
+- The hub's page is now at `/assethub/`. Links and bookmarks to the old address are passed on.
+- Visual effects have their own place in the library. Record a Niagara effect from the open Unreal editor and the hub plays it on the 3D stage: turn around it, stop, scrub, loop, change the speed, switch emitters off, and compare with the engine's own picture. Notes and sketches work on the frame you see. [How to record, limits and file format](docs/fxrec.md).
+- A sprite sheet such as `Blast_8x8.png` plays as a flipbook. Grid, frame count, speed, background and additive blending can be changed and are remembered for each file.
+- **Settings → Plugins** installs plugins made by anyone, from a ZIP or a folder. A plugin starts off and shows what it can do before you turn it on. Two examples are included: a texture check and an Aseprite preview. [Make your own](docs/plugins.md) from the starter files Settings can create.
+- Start with `--no-plugins` to open the hub without any plugin.
+- A dashboard on the same computer can show the hub in a frame when you name it with `embed_origins` or `--embed-origin`.
+- The address can choose how the page starts: `lang`, `theme`, `folders=0` and `details=0`. Your saved settings stay as they are.
+- **Settings → Preference log** links to your own page for these records when you set `taste_url` in `hub_config.json`.
+- The preference log lists a reviewed sound under `sounds` instead of `images`.
+- On a busy Windows computer the page no longer stays blank because some of its files were refused.
+- Sounds compare the same way pictures do: press **Compare** on one sound to hold it as A, open another and press it again, or select two sound cards and press **Compare**. Both waveforms share one time scale and one playhead; switch with **A** and **B** at the same position, swap them, or match their loudness. This replaces the Comparison deck A and B buttons.
+- A sound's waveform now fills the preview, with each stereo channel, the original format, peak and loudness (LUFS). Click to seek, drag the ruler to loop a part, scroll to zoom.
+- Audio cards show their waveform and have a play button. Once a sound is playing, moving to the next file with the arrow keys plays that one too.
+- A button beside **Compare** adds the current time, or the looped part, to the review note.
+- Files in a review request are named by what they are: sound, picture, video, 3D model, effect or file, in one count.
+- In a review, pressing a file opens it and plays it at once: sounds, videos, model animations (the clip its caption names, or the first) and effects. Press it again to stop, or another to hear that one from its beginning. Keys **1** to **9** do the same.
+- **Reviews** at the top right, formerly **AI delivery**, turns the whole screen into a review and then reads **Assets**: requests on the left, the files large in the middle with the request's other files below, your answer on the right. A saved request has a tinted background, a check and **Saved**, in the list and in the answer; an unsaved one says **Not saved**. The next request is one press away. **Esc**, the button or × returns you to the folder, file, camera and scroll position you left. It replaces the AI window.
+- An answer you have not saved stays through a reload, and while you look at other requests.
+- **Approve**, **Changes requested** and **Hold** are always in the answer form, with or without options, and start with none pressed. Choosing an option lights the matching one; the one you press always wins, and text or pictures never change it.
+- Every request with options now offers **None of these** and **Other** after its own options. An option can carry `"result": "changes"` when choosing it asks for rework.
+- The answer has one text box. It asks **What to fix**, and is folded to **+ Note** next to **Approve**. While the preference log is on it asks for the **Reason** instead; open forms follow the switch. Text already written in the other box still shows and is still delivered.
+- Pressing a switch, a checkbox or a verdict no longer moves what is around it, in Settings and in the answer form. Each plugin is one row: its permissions, options and removal are in a dialog under **Details**, and a plugin you allowed before turns on without asking again.
+- An answer can no longer be saved without a result, which left its request waiting and sent nothing.
+- The preview's fold buttons no longer cover the controls above and below them.
+
 ## [1.2.2] - 2026-12-23
 
 **On 1.0.0 or 1.1.0, the Update button cannot install this version.** Update once by hand: for a ZIP install, close the hub, download `GameAssetHub.zip` from this release and extract it over the hub's folder, replacing files; for a Git clone, run `git pull --ff-only`. Your assets, settings and reviews stay. Later updates work from the hub again.
 
-**1.0.0·1.1.0 사용자:** **지금 업데이트**로는 설치되지 않습니다. 한 번만 직접 올려 주세요. ZIP으로 설치했다면 허브를 닫고 이 릴리스의 `GameAssetHub.zip`을 받아 허브 폴더에 덮어쓰고, Git 클론이라면 `git pull --ff-only`를 실행하세요. 애셋, 설정, 검토 기록은 그대로 남습니다.
+**1.0.0·1.1.0 사용자:** **지금 업데이트**로는 설치되지 않습니다. 한 번만 직접 올려 주세요. ZIP으로 설치했다면 허브를 닫고 이 릴리스의 `GameAssetHub.zip`을 받아 허브 폴더에 덮어쓰고, Git 클론이라면 `git pull --ff-only`를 실행하세요. 에셋, 설정, 검토 기록은 그대로 남습니다.
 
 - 1.2.1 was published without its download files, so no install could update to it. It looked as if there was nothing newer.
 - When a newer release has no download files, **Settings → Version and updates** now says so instead of staying silent.

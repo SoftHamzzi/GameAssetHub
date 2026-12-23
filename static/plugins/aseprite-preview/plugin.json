@@ -1,0 +1,58 @@
+{
+  "id": "aseprite-preview",
+  "name": {"en": "Aseprite Preview", "ko": "Aseprite 미리보기", "ja": "Asepriteプレビュー", "zh": "Aseprite 预览"},
+  "version": "1.0.0",
+  "api_version": 1,
+  "min_hub_version": "1.2.2",
+  "author": "GameAssetHub",
+  "description": {
+    "en": "Shows and plays Aseprite pixel art files, and saves them as a PNG sprite sheet.",
+    "ko": "Aseprite 픽셀 아트 파일을 보고 재생하며, PNG 스프라이트 시트로 저장합니다.",
+    "ja": "Asepriteのドット絵ファイルを表示、再生し、PNGスプライトシートとして保存します。",
+    "zh": "显示并播放 Aseprite 像素画文件，并可保存为 PNG 精灵表。"
+  },
+  "entry": "main.js",
+  "permissions": {
+    "files": {
+      "en": "Reads the Aseprite file you open.",
+      "ko": "연 Aseprite 파일을 읽습니다.",
+      "ja": "開いたAsepriteファイルを読みます。",
+      "zh": "读取您打开的 Aseprite 文件。"
+    },
+    "download": {
+      "en": "Saves the sprite sheet you ask for.",
+      "ko": "요청한 스프라이트 시트를 저장합니다.",
+      "ja": "指定したスプライトシートを保存します。",
+      "zh": "保存您要求的精灵表。"
+    }
+  },
+  "contributes": {
+    "viewer": {"extensions": [".aseprite", ".ase"]},
+    "actions": [
+      {
+        "id": "sheet",
+        "label": {"en": "Save PNG sprite sheet", "ko": "PNG 스프라이트 시트로 저장", "ja": "PNGスプライトシートを保存", "zh": "保存 PNG 精灵表"},
+        "extensions": [".aseprite", ".ase"]
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "autoplay",
+      "type": "boolean",
+      "label": {"en": "Play when opened", "ko": "열면 바로 재생", "ja": "開いたら再生", "zh": "打开时播放"},
+      "default": true
+    },
+    {
+      "key": "background",
+      "type": "choice",
+      "label": {"en": "Background", "ko": "배경", "ja": "背景", "zh": "背景"},
+      "default": "checker",
+      "options": [
+        {"value": "checker", "label": {"en": "Checker", "ko": "체크무늬", "ja": "市松模様", "zh": "棋盘格"}},
+        {"value": "dark", "label": {"en": "Dark", "ko": "어둡게", "ja": "暗い", "zh": "深色"}},
+        {"value": "light", "label": {"en": "Light", "ko": "밝게", "ja": "明るい", "zh": "浅色"}}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,252 @@
+/* Phones and tablets. This file loads only where a finger is the main pointer, so a window on a PC never changes.
+   A phone (the same test as `phone` in touch.js) shows one panel; a tablet shows a list beside what is open. */
+:root {font-size:15px;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+body {display:grid;grid-template:auto minmax(0,1fr) / auto minmax(0,1fr);height:calc(100dvh - var(--keyboard,0px));overscroll-behavior:none;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+.chrome {grid-area:1/1/auto/-1}
+.workspace.workspace {grid-area:2/2}
+#touch-nav {grid-area:2/1;display:flex;flex-direction:column;gap:4px;padding:8px 4px;border-right:1px solid var(--border);background:var(--panel)}
+#touch-nav button {position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-width:64px;min-height:56px;
+  padding:4px 2px;border:0;border-radius:10px;background:none;color:var(--muted);font-size:13px}
+#touch-nav button[aria-current=true] {background:var(--accent-soft);color:var(--accent-text);font-weight:700}
+#touch-nav {--icon-size:22px}
+#touch-badge {position:absolute;top:3px;left:calc(50% + 6px);min-width:18px;padding:0 5px;border-radius:9px;background:var(--danger);color:var(--panel);font-size:12px;line-height:18px}
+
+/* Sizes for a finger */
+button,.button,select,summary,.chrome-sub :is(select,button),.settings-row,.popup>:is(button,label),.asset-menu button,
+  .browser-bar .nav-buttons button,.segmented>button,.batch-bar :is(button,select,input),.tree-toggle,.tree-indent,.tree-choice,.collection-create,
+  .meta-path button,.section-head button,.organization-list button,.collection-admin button,.ai-list-status button,.attachment-card button,.attachment-drop button,.studio-tools button,.studio-foot button,.sound-range,.sound-pitch,.stage-tools .segmented>button,
+  .review-extra>summary,.attachment-manage>summary,.viewer-row label,.review-strip>button,.rail-dock summary,.crumb-pill,.file-group-toggle {min-height:44px;touch-action:manipulation}
+button:not(.axis-tip) {min-width:44px}
+.review-option .review-other {min-height:44px}
+.icon-button,.icon-button.icon-button {--icon-button-size:44px;--icon-size:20px}
+.chrome-icon,.nav-buttons>button,.square,.browser-bar .nav-buttons button {width:44px;min-width:44px;height:44px}
+.studio-icon-btn {width:44px;min-width:44px;height:44px;min-height:44px}
+summary {display:flex;align-items:center}
+input:not([type=checkbox],[type=range],[type=color],[type=radio]),select,textarea,.search input,.chrome-sub select,.sound-transport>select,.viewer-row select,.video-preview select,.attachment-edit input,.attachment-top select {font-size:16px}
+input:not([type=checkbox],[type=range],[type=color],[type=radio]) {min-height:44px}
+input[type=checkbox] {width:22px;height:22px;flex:none}
+input[type=range] {height:44px}
+:is(.rail-head,.rail-dock summary,.rail-dock summary>span,.tree-count,.file-group-toggle,.file-group-toggle small,.tile-lines small,.tile-meta time,.tile-parent,.file-badge,.latest-badge,.browser-bar>output,
+  .queue-line,.queue-state,.review-strip .request-picture>span:last-child,.review-label,.review-note-link,.review-note-photos,.review-buttons button,.section-head h3,.section-head small,.section-info,.dimension,.inspector-section h3,
+  .meta-path code,.meta-field dt,.meta-field dd,.tag-chip,.license-title,.license-box pre,.handoff-status,.time,.format-pill,.stats-hud,.image-stage-info,.sound-facts,.viewer-row label,.video-preview label,
+  .studio-identity small,.studio-feedback,.studio-settings label,.studio-note,.ai-connection>p,.round-badge,.tile-review,.stage-tools .segmented>button,.attachment-badge,.sound-head small,.compare-foot,.eyebrow,
+  .plugin-list,.plugin-list small,.phone-setup code,.phone-setup pre) {font-size:13px}
+.tile-lines strong,.review-extra>summary,.attachment-manage>summary,.review-choice-options legend,.sound-head strong {font-size:14px}
+.review-prose,.review-heading,.round-question,.phone-setup .batch-dialog-body {font-size:15px}
+.search {min-height:44px;border-radius:22px;padding-inline:12px}
+.search input {height:44px;margin-block:-1px}
+.search kbd,.panel-divider,.browser-bar,.ai-delivery,#pending-close,.library-switch,.loaded-count,#card-sizes,#help-shortcuts,#studio-guide,.compare-foot>span:first-child,[data-nav=back],[data-nav=forward],.compare-foot kbd {display:none}
+/* Rows answer the finger at once; nothing waits for a pointer to hover. */
+:is(button,.tile-open,.queue-open):active {background-color:var(--accent-soft)}
+
+/* Bars */
+.chrome-main {height:auto;min-height:52px;padding-inline:6px;gap:4px}
+.chrome-sub {height:auto;flex-wrap:wrap;gap:6px;padding:5px 8px}
+.chrome-actions {gap:0;padding:0;border:0}
+.breadcrumb {flex:1 1 auto;max-width:none;padding:0;border:0;background:none;overflow-x:auto;scrollbar-width:none}
+.chrome .breadcrumb button {min-height:44px;flex:none;max-width:52vw;min-width:44px;font-size:15px}
+.breadcrumb button[aria-current] {font-size:17px}
+.chrome-sub .search {flex:1 1 220px;width:auto}
+.chrome-sub>.popover {order:-1}
+.chrome-sub>.search {order:-2}
+.chrome-spacer {display:none}
+.chrome-pill {border-radius:22px}
+
+/* Panels: a list on the left, what is open on the right */
+.workspace.workspace {display:grid;overflow:hidden;grid-template:42% auto minmax(0,1fr) / clamp(270px,36vw,360px) minmax(0,1fr)}
+.workspace.workspace>.center {display:contents}
+.workspace.workspace>.library,.browser {grid-area:1/1/-1/2;max-height:none;border:0;border-right:1px solid var(--border)}
+.stage-home {grid-area:1/2;border-bottom:1px solid var(--border)}
+.workspace .review-strip {grid-area:2/2}
+.workspace.workspace>.inspector {grid-area:3/2;display:flex;min-height:0}
+.workspace .review-empty {grid-area:1/2/-1/3}
+.workspace.workspace[data-review=empty]>.inspector {display:none}
+.workspace.workspace .inspector-pane:not([hidden]) {flex:1;overflow:hidden auto;overscroll-behavior:contain}
+:root[data-screen=files] #library-panel,:root[data-screen=folders] .browser {visibility:hidden}
+.queue,.category-tree,.file-grid {overscroll-behavior:contain}
+[data-typing] .workspace.workspace {grid-template-rows:0 0 minmax(0,1fr)}
+[data-typing] :is(.stage-home,.review-strip) {visibility:hidden}
+@media(min-width:900px) and (min-height:501px) {
+  .workspace.workspace {grid-template:minmax(0,1fr) auto / 290px minmax(0,1fr) clamp(320px,31vw,440px)}
+  .workspace.workspace>.inspector {grid-area:1/3/-1/4;border-left:1px solid var(--border)}
+  [data-typing] .workspace.workspace {grid-template-rows:minmax(0,1fr) auto}
+  [data-typing] :is(.stage-home,.review-strip) {visibility:visible}
+}
+
+/* Files */
+.file-grid {--tile:112px;--file-columns:repeat(auto-fill,minmax(var(--tile),1fr))}
+.file-tile {contain-intrinsic-size:auto 160px}
+.tile-lines strong {display:flex}
+.tile-lines strong span {overflow:hidden;text-overflow:ellipsis;white-space:pre}
+.tile-lines strong span:last-child {flex:none;max-width:100%}
+.tile-lines :is(.round-badge,.tile-review) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile-parent {min-height:44px;margin:0;border:9px solid transparent;border-inline-width:0;background-clip:padding-box}
+/* Every card has the same lines, whatever it has to say: two for the name, one for a detail, one for reviews if any card has one.
+   The controls stay in the corners of the picture. */
+.file-grid:not([data-view=list]) .file-tile {container-type:inline-size}
+.file-grid:not([data-view=list]) .tile-lines {grid-template-rows:37px 18px;gap:1px}
+.file-grid[data-reviews]:not([data-view=list]) .tile-lines {grid-template-rows:37px 18px 21px}
+.file-grid:not([data-view=list]) .tile-lines strong {flex-wrap:wrap;align-content:start}
+.file-grid:not([data-view=list]) .tile-meta {flex-wrap:nowrap}
+.file-grid:not([data-view=list]) .file-tile[data-folder] time,.file-grid:not([data-view=list]) .file-tile:not([data-folder]) small:has(+time) {display:none}
+.file-grid:not([data-view=list]) .file-tile :is(.tile-play,.tile-menu.tile-menu) {top:calc((100cqw - 11px) / 1.13 - 38px);right:auto;bottom:auto;left:4px;
+  border:7px solid transparent;border-radius:50%;background:color-mix(in srgb,var(--panel) 82%,transparent) padding-box;color:var(--accent-text)}
+.file-grid:not([data-view=list]) .file-tile .tile-menu.tile-menu {left:auto;right:4px}
+.file-grid:not([data-view=list]) .latest-badge {top:26px;right:3px;bottom:auto;left:auto}
+.pills button {min-width:44px}
+.studio-view-tools button {min-width:44px}
+.tile-menu,.tile-play,.batch-checkbox {opacity:1}
+.tile-enter {display:none}
+input.batch-checkbox {top:0;left:0;width:44px;height:44px;appearance:none;border:0;background:none}
+.batch-checkbox::before {content:'';position:absolute;top:9px;left:9px;width:18px;height:18px;border:1.5px solid var(--border);border-radius:5px;background:color-mix(in srgb,var(--panel) 80%,transparent)}
+.batch-checkbox:checked::before {content:'\2713';display:grid;place-items:center;border-color:var(--accent);background:var(--accent);color:var(--panel);font-weight:800;font-size:14px}
+[data-view=list] .file-tile {contain-intrinsic-size:auto 58px}
+[data-view=list] .tile-open {min-height:58px;padding:4px 48px 4px 44px}
+[data-view=list] .tile-media {width:56px;height:44px}
+[data-view=list] .tile-media[data-kind=audio] .file-badge {display:none}
+[data-view=list] .tile-lines {display:grid;grid-template:19px 18px / minmax(0,1fr);gap:1px;padding:0}
+[data-view=list][data-reviews] .tile-lines {grid-template-rows:19px 18px 21px}
+[data-view=list] .tile-lines>:is(.round-badge,.tile-review) {order:3;margin:0}
+[data-view=list] .tile-meta {display:flex;flex-wrap:nowrap;align-items:center;justify-content:start;gap:10px;margin:0;text-align:start}
+[data-view=list] .tile-menu.tile-menu {top:7px;right:0;border:0;background:none;color:var(--muted)}
+[data-view=list] .file-tile:has(.tile-parent) {grid-template:auto / minmax(0,1fr);gap:0}
+[data-view=list] .tile-parent {margin:0 8px 0 100px;justify-self:start}
+[data-view=list] .batch-checkbox {top:7px;left:0}
+[data-view=list] .batch-checkbox::before {top:13px;left:13px}
+[data-view=list] .tile-play {top:7px;left:50px;border:0;background:color-mix(in srgb,var(--panel) 82%,transparent)}
+.category-tree li>ul {margin-left:20px}
+.tree-toggle,.tree-indent {flex-basis:44px;width:44px;height:44px}
+.asset-menu {max-height:70dvh;overflow:auto;font-size:15px}
+.asset-menu button {min-width:210px;padding-inline:12px}
+
+/* A request and its answer */
+.queue-open {gap:11px;padding:9px 8px}
+.queue-open .picture-thumb {width:56px;height:56px}
+.queue-text strong {font-size:15px}
+.review-list-foot .ai-connection {margin:0;padding:0;border:0}
+.ai-connection>select {width:100%}
+.ai-deliver-actions>button {flex:1 1 auto;justify-content:center;min-height:48px}
+.review-strip .request-pictures {scroll-snap-type:x proximity;overscroll-behavior-x:contain}
+.review-strip .request-picture {scroll-snap-align:center}
+.review-choice-options label {align-items:center;gap:11px;min-height:44px;padding-block:4px;font-size:15px}
+.review-note-link {align-items:center;padding-left:33px}
+.review-buttons {gap:8px}
+.review-buttons button {min-height:48px;font-size:15px}
+.review-choice textarea {resize:none;padding:9px 11px}
+.review-submit {bottom:0;margin-inline:-14px;padding:8px 14px calc(8px + env(safe-area-inset-bottom))}
+.review-save-row>.icon-label {min-height:48px;font-size:16px}
+.inspector-pane.inspector-pane {padding:0 14px}
+.inspector-pane:not(#inspector-review) {padding-bottom:calc(16px + env(safe-area-inset-bottom))}
+#inspector-review {scroll-padding-bottom:96px}
+.review-next {flex:none;min-height:48px;white-space:normal;font-size:15px}
+.request-picture {min-height:44px}
+.attachment-thumb {width:88px}
+.attachment-thumb img {height:66px}
+.attachment-chips,.handoff-thumbs {gap:16px;padding:14px 14px 4px 6px}
+/* The mark stays small; the room around it takes the finger. */
+.attachment-remove {top:-18px;right:-18px;width:44px;height:44px;border:11px solid transparent;background-clip:padding-box}
+.attachment-remove {--icon-size:14px}
+.attachment-ref {top:-18px;left:-18px;min-width:44px;height:44px;padding:0!important;border:11px solid transparent;background-clip:padding-box;font-size:12px!important}
+.inspector-tabs>button {min-width:76px;min-height:44px}
+
+/* What is open */
+.stage-tools {flex-wrap:wrap;gap:6px;padding:4px 8px}
+.stage-tools .clip-group {flex-wrap:wrap}
+.overlay-buttons {top:6px;right:6px}
+.wave-view .wave-scroll {touch-action:none}
+.popup {max-width:min(440px,94vw)}
+.settings-tools {justify-content:flex-start}
+.settings-tools>button {flex:1 1 auto}
+.segmented>button {padding-inline:11px}
+.toast {top:calc(58px + env(safe-area-inset-top));bottom:auto;width:max-content;max-width:92vw;font-size:15px}
+.studio-settings input[type=color] {width:44px;height:44px}
+#studio-swatches button {width:44px;height:44px;border-radius:50%;border:9px solid transparent;background-clip:padding-box;box-shadow:inset 0 0 0 1px #8888}
+.snow i:nth-child(n+11) {display:none}
+dialog,.popup,.asset-menu {overscroll-behavior:contain}
+
+:root[data-screen=review] #touch-title {display:block;flex:1;padding-inline:8px;font-size:18px}
+
+/* Phone */
+@media(max-width:640px),(max-height:500px) {
+  .touch-only {display:revert}
+  .workspace.workspace {grid-template:39% auto minmax(0,1fr) / minmax(0,1fr)}
+  .workspace.workspace>.library,.browser {grid-area:1/1/-1/2;border:0}
+  .stage-home,.workspace .review-strip,.workspace.workspace>.inspector,.workspace .review-empty {grid-column:1}
+  .workspace .review-empty {pointer-events:none}
+  .category-tree {flex:none;overflow:visible}
+  #library-panel {overflow:hidden auto;overscroll-behavior:contain}
+  .rail-dock {max-height:none;overflow:visible}
+  :root:not([data-detail]) .workspace :is(.stage-home,.review-strip,.inspector),
+  :root[data-detail] :is(#library-panel,.browser,#review-list) {visibility:hidden}
+
+  #touch-back svg {margin:auto}
+  #touch-title {flex:1;min-width:0;padding-inline:6px;overflow:hidden;font-size:18px;text-overflow:ellipsis;white-space:nowrap}
+  :root[data-detail] #touch-title {font-size:16px}
+  .chrome-main .breadcrumb {flex:1;max-width:none}
+  :root:not([data-detail]) #touch-back,:root[data-screen=files]:not([data-detail]) #touch-title,
+  :root:is([data-detail],[data-screen=folders],[data-screen=review]) :is(.breadcrumb,.chrome-main>.nav-buttons,.chrome-sub,#star-filter),
+  :root[data-detail] :is(#refresh,#hub-settings,#hub-update,#touch-nav) {display:none}
+  .chrome-sub select {flex:1 1 0;min-width:100px}
+  .workspace .review-strip>button {display:none}
+  /* One row of tools; it slides sideways when there are more. */
+  .workspace:not([data-big]) .stage-tools {flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  .workspace:not([data-big]) .stage-tools>* {flex:none}
+  .stage-tools .viewer-popover-body {position:fixed;inset:auto 0 0;z-index:6;width:auto!important;max-height:60dvh;padding:16px 16px calc(16px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:18px 18px 0 0}
+
+  .popup {position:fixed;inset:auto 0 0;width:auto!important;max-width:none;max-height:min(84dvh,100dvh - var(--keyboard,0px) - 20px);margin:0;position-area:none;
+    padding:18px 18px calc(18px + env(safe-area-inset-bottom));border-width:1px 0 0;border-radius:18px 18px 0 0;overflow:auto;transform:translateY(calc(-1*var(--keyboard,0px)))}
+  .popup::backdrop {background:#0008}
+  .settings-row {flex-wrap:wrap}
+  dialog:is(.studio,.compare,.model-dialog,.batch-tools-dialog,.reference-dialog):not(#build-notice) {width:100vw;height:calc(100dvh - var(--keyboard,0px));max-width:none;max-height:none;margin:0;border:0;border-radius:0;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  .compare-head {flex-wrap:wrap;gap:6px;padding:4px 8px}
+  .compare-head>div {min-width:0}
+  .studio-nav .counter {display:none}
+  .image-options {padding:4px 8px}
+  .studio-identity,.studio:has(.studio-tools:not([hidden]))>.image-options {display:none}
+  .studio-head {justify-content:space-between}
+  .studio-tools {gap:4px;padding:4px 8px}
+  .studio-settings {gap:4px 10px}
+  .studio-foot {padding:4px 8px}
+  .phone-setup .batch-dialog-body {align-content:start}
+  .phone-code {grid-template-columns:minmax(0,1fr);justify-items:center}
+  .shortcut-help dl {font-size:14px}
+
+  /* The open picture, sound or model takes the whole screen. */
+  .workspace.workspace[data-big] {grid-template:minmax(0,1fr) 0 0 / minmax(0,1fr)}
+  .workspace[data-big] :is(.review-strip,.inspector) {visibility:hidden}
+}
+@media(max-width:640px) {
+  .chrome-sub>.search {flex-basis:60%}
+  body {grid-template:auto minmax(0,1fr) auto / minmax(0,1fr)}
+  .workspace.workspace {grid-area:2/1}
+  #touch-nav {grid-area:3/1;flex-direction:row;gap:0;padding:0 0 env(safe-area-inset-bottom);border:0;border-top:1px solid var(--border)}
+  #touch-nav button {flex:1;border-radius:0}
+  #touch-nav button[aria-current=true] {background:none;box-shadow:inset 0 3px var(--accent)}
+  [data-typing] #touch-nav {display:none}
+}
+@media(max-height:500px) {
+  /* A phone on its side: the picture on the left, the answer on the right. */
+  :root {--bar:44px}
+  body {grid-template-rows:auto minmax(0,1fr)}
+  .chrome {display:flex}
+  .chrome-main {flex:1 1 44%;min-width:0;min-height:44px}
+  .chrome-sub {flex:1 1 56%;min-width:0;flex-wrap:nowrap;padding-block:0;border-left:1px solid var(--border)}
+  .chrome-sub>.search {flex:2 1 90px}
+  .chrome-sub #search-scope {display:none}
+  #touch-nav button {min-height:48px}
+  .workspace.workspace {grid-template:minmax(0,1fr) auto / minmax(0,1fr) clamp(300px,42vw,400px)}
+  .workspace.workspace>.library,.browser {grid-area:1/1/-1/-1}
+  .workspace.workspace>.inspector {grid-area:1/2/-1/3;border-left:1px solid var(--border)}
+  .workspace .review-strip {grid-row:2;padding-block:2px}
+  .stage-home {grid-area:1/1}
+  /* The AI choice and its buttons share a row, so more of the list shows. */
+  .review-list-foot {grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;padding-block:3px}
+  .review-list-foot>:is(p,textarea) {grid-column:1/-1}
+  .ai-connection>p:not([data-error=true]) {display:none}
+  [data-typing] .workspace.workspace {grid-template:0 minmax(0,1fr) / 0 minmax(0,1fr)}
+  [data-typing][data-detail] .chrome {display:none}
+  [data-typing] .review-submit {position:static}
+  .workspace.workspace[data-big] {grid-template:minmax(0,1fr) 0 / minmax(0,1fr) 0}
+}

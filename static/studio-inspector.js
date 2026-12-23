@@ -3,6 +3,8 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, live as $live, num
 import {bytes} from './studio-browser.js';
 import {optionRecommendation} from './review-round.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
+import {afar} from './touch.js';
+import {asksForFixes, noteHint, noteLabel} from './review-result.js';
 import {caretOf, clipboardImages, dropImageRef} from './review-attachments.js';
 const $ = id => document.getElementById(id);
 const time = $dateFormat({dateStyle: 'medium', timeStyle: 'short'});
@@ -11,34 +13,42 @@ const colors = {0: $t('grayscale'), 2: 'RGB', 3: $t('indexed_color'), 4: $t('gra
 const sidecar = /^(?:licen[cs]e|readme|copying|notice)(?:\.|$)|(?:manifest|export[_. -]?report).*\.json$/i;
 const closeOption = new WeakMap();
 document.addEventListener('click', event => {
+  // An open note keeps its place while the answer around it is pressed: only another note or an empty spot folds it.
+  if (event.target.closest('.review-option>label, .review-buttons, .review-submit')) return;
   const control = event.target.closest('.review-choice-field, .review-note-link');
   for (const option of document.querySelectorAll('.review-option[data-note-open]')) {
     if (!option.contains(control)) closeOption.get(option)();
   }
 });
 
+/* Fields of the answer form that are not a note on one option. The hub asks for the reason only while it keeps a
+   preference log, and otherwise for what to fix. Text already in the other one stays until it is emptied. */
+const FIX = '', REASON = ':reason';
+
 export function choiceDraft(choice, recommended, saved) {
   return {picked: saved ? choice?.picked ?? [] : recommended ?? [], other: choice?.other ?? '', reason: choice?.reason ?? '',
     otherChecked: Boolean(choice?.other || choice?.other_checked), optionNotes: choice?.option_notes ?? {},
-    usedPrecheck: saved ? choice?.used_precheck === true : Boolean(recommended?.length), activeField: '', openNote: null};
+    usedPrecheck: saved ? choice?.used_precheck === true : Boolean(recommended?.length), activeField: null, openNote: null, noteOpen: false};
 }
 
 export function choiceFields(draft) {
-  return {picked: draft.picked, other: draft.otherChecked ? draft.other : '', reason: draft.reason,
+  return {notes: draft.notes, picked: draft.picked, other: draft.otherChecked ? draft.other : '', reason: draft.reason,
     option_notes: draft.optionNotes, other_checked: draft.otherChecked, used_precheck: draft.usedPrecheck};
 }
 
-export function choiceInput(host, key = host?.querySelector('.review-choice')?.dataset.activeField ?? '') {
-  return host?.querySelector(`textarea[data-choice-field="${CSS.escape(key)}"]`);
+export function choiceInput(host, key = host?.querySelector('.review-choice')?.dataset.activeField) {
+  return (key == null ? null : host?.querySelector(`textarea[data-choice-field="${CSS.escape(key)}"]`)) ??
+    host?.querySelector('.review-text textarea');
 }
 
-export function choiceText(draft, key) {
-  return key ? (Object.hasOwn(draft.optionNotes, key) ? draft.optionNotes[key] : '') : draft.reason;
+function choiceText(draft, key) {
+  return key === FIX ? draft.notes : key === REASON ? draft.reason : Object.hasOwn(draft.optionNotes, key) ? draft.optionNotes[key] : '';
 }
 
-export function setChoiceText(draft, key, text) {
-  if (key) draft.optionNotes = {...draft.optionNotes, [key]: text};
-  else draft.reason = text;
+function setChoiceText(draft, key, text) {
+  if (key === FIX) draft.notes = text;
+  else if (key === REASON) draft.reason = text;
+  else draft.optionNotes = {...draft.optionNotes, [key]: text};
 }
 
 export function dropChoiceRef(host, number) {
@@ -51,9 +61,9 @@ export function dropChoiceRef(host, number) {
   }
 }
 
-export function reviewChoice({el, button, dropZone, upload, sketch, remember, save, requestText = el}, {options, recommended}, draft, {locked = false} = {}) {
+export function reviewChoice({el, button, dropZone, upload, sketch, remember, requestText = el}, {options, recommended}, draft, {locked = false, reasons = false} = {}) {
   const box = el('div', 'review-choice'), picker = el('input');
-  box.dataset.activeField = draft.activeField;
+  if (draft.activeField !== null) box.dataset.activeField = draft.activeField;
   picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp';
   picker.multiple = true; picker.hidden = true;
   picker.onclick = event => event.stopPropagation();
@@ -64,47 +74,58 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     if (files.length) upload(files, pickTarget.key, pickTarget.caret);
   };
 
+  function nameTools(photo, pen, name) {
+    setIconButton(photo, 'clip', $t('attach_a_photo_to', {p1: name}));
+    setIconButton(pen, 'pencil', $t('sketch_for', {p1: name}));
+  }
   function field(key, name, placeholder) {
     const wrap = el('div', 'review-choice-field'), text = el('textarea');
-    text.rows = 2; text.maxLength = 2000; text.value = choiceText(draft, key);
+    text.rows = 2; text.maxLength = key === FIX ? 12000 : 2000; text.value = choiceText(draft, key);
     $prop(text, 'placeholder', placeholder); text.dataset.choiceField = key; text.dataset.pasteImages = '1';
     $attr(text, 'aria-label', name);
     text.onfocus = () => { box.dataset.activeField = draft.activeField = key; };
     text.oninput = () => { setChoiceText(draft, key, text.value); remember(); };
-    if (save) text.onkeydown = event => {
-      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); save(); }
-    };
     text.onpaste = event => {
       const files = clipboardImages(event);
       if (files.length) { event.preventDefault(); upload(files, key, caretOf(text)); }
     };
     dropZone(text, files => upload(files, key, caretOf(text)));
-    const tools = el('div', 'actions'), photo = setIconButton(button('', () => {
-      pickTarget = {key, caret: caretOf(text)}; picker.click();
-    }, 'quiet'), 'clip', $t('attach_a_photo_to', {p1: name}));
-    photo.onmousedown = event => event.preventDefault();
-    tools.append(photo);
-    if (sketch) {
-      const pen = setIconButton(button('', () => sketch(key, caretOf(text)), 'quiet'), 'pencil', $t('sketch_for', {p1: name}));
-      pen.onmousedown = event => event.preventDefault();
-      tools.append(pen);
-    }
+    const tools = el('div', 'actions');
+    const photo = button('', () => { pickTarget = {key, caret: caretOf(text)}; picker.click(); }, 'quiet');
+    const pen = button('', () => sketch(key, caretOf(text)), 'quiet');
+    for (const tool of [photo, pen]) tool.onmousedown = event => event.preventDefault();
+    nameTools(photo, pen, name);
+    tools.append(photo, pen);
     wrap.append(text, tools);
     return wrap;
   }
 
   if (options?.length) {
-    const choices = el('fieldset', 'review-choice-options');
+    const choices = el('fieldset', 'review-choice-options'), checks = new Map();
     choices.append(el('legend', '', $t('options')));
-    for (const {key, label} of options) {
+    for (const {key, label, hub} of options) {
       const group = el('div', 'review-option'), mark = el('label'), check = el('input');
-      check.type = 'checkbox'; check.checked = draft.picked.includes(key);
-      const title = requestText('span', '', label);
+      check.type = 'checkbox'; check.checked = draft.picked.includes(key); checks.set(key, check);
+      check.onchange = () => {
+        const selected = new Set(draft.picked);
+        if (!check.checked) selected.delete(key);
+        else {
+          // "None of these" and any other pick rule each other out.
+          if (key === 'none') selected.clear(); else selected.delete('none');
+          selected.add(key);
+        }
+        draft.picked = [...checks.keys()].filter(option => selected.has(option));
+        for (const [option, box] of checks) box.checked = selected.has(option);
+        draft.usedPrecheck = false;
+        remember();
+      };
+      const title = (hub ? el : requestText)('span', '', label);
       // Control names and tooltips read like the label on screen, not like its picture-link source.
       const name = title.textContent;
       mark.append(check, title);
       if (recommended?.includes(key)) mark.append(optionRecommendation(el));
       group.append(mark); choices.append(group);
+      if (hub) continue;
       if (locked) {
         if (draft.optionNotes[key]) group.append(el('p', 'locked-option-note', draft.optionNotes[key]));
         continue;
@@ -149,26 +170,19 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
         event.preventDefault();
         showNote(false, true);
       };
-      check.onchange = () => {
-        const selected = new Set(draft.picked);
-        if (check.checked) selected.add(key);
-        else selected.delete(key);
-        draft.picked = options.map(option => option.key).filter(option => selected.has(option));
-        draft.usedPrecheck = false;
-        remember();
-      };
       showNote(draft.openNote === key);
       paintPreview();
       group.append(toggle, memo);
     }
-    const group = el('div', 'review-option'), mark = el('label'), check = el('input'), other = el('textarea', 'review-other');
+    const group = el('div', 'review-option review-option-other'), mark = el('label'), check = el('input'), other = el('textarea', 'review-other');
     check.type = 'checkbox'; check.checked = draft.otherChecked;
     other.rows = 1; other.value = draft.other; other.maxLength = Math.max(500, draft.other.length);
     $prop(other, 'placeholder', $t('enter_another_option')); $attr(other, 'aria-label', $t('other_details'));
-    other.hidden = !check.checked;
+    // Its place is always there, so checking it moves nothing.
+    other.disabled = !check.checked; other.hidden = locked && !draft.other;
     other.oninput = () => { draft.other = other.value; remember(); };
     check.onchange = () => {
-      draft.otherChecked = check.checked; other.hidden = !check.checked;
+      draft.otherChecked = check.checked; other.disabled = !check.checked;
       draft.usedPrecheck = false;
       if (check.checked) other.focus();
       remember();
@@ -177,22 +191,60 @@ export function reviewChoice({el, button, dropZone, upload, sketch, remember, sa
     group.append(mark, other); choices.append(group);
     box.append(choices);
   }
-  const reason = $t('reason_one_line_is_enough');
-  box.append(el('span', 'review-label', reason),
-    field('', reason, $t('in_one_line_why_you_chose_this')), picker);
-  return box;
+  let paint = () => {};
+  function textBox(key, name, placeholder) {
+    const wrap = field(key, name, placeholder);
+    wrap.classList.add('review-text'); wrap.prepend(el('span', 'review-label', name));
+    return wrap;
+  }
+  function noteBox(main) {
+    const wrap = textBox(FIX, '', ''), text = wrap.querySelector('textarea'), tools = wrap.querySelector('.actions');
+    const slot = el('div', 'review-note-slot');
+    const add = button($t('add_memo'), () => { draft.noteOpen = true; paint(); text.focus(); }, 'review-note-add');
+    let named;
+    if (!main) tools.remove();
+    slot.append(wrap, ...(main ? [add] : []));
+    paint = () => {
+      const {status} = draft, fixes = asksForFixes(status);
+      if (named !== fixes) {
+        named = fixes;
+        const name = noteLabel(status);
+        $text(wrap.firstChild, name); $attr(text, 'aria-label', name); $prop(text, 'placeholder', noteHint(status));
+        nameTools(...tools.children, name);
+      }
+      // The folded line stands in the box's own place, so pressing a result moves nothing below it.
+      const folded = main && !fixes && !draft.notes && !draft.noteOpen && document.activeElement !== text;
+      wrap.toggleAttribute('data-folded', folded); add.hidden = !folded;
+    };
+    paint();
+    return slot;
+  }
+  const reason = () => textBox(REASON, $t('reason_label'), $t('reason_hint'));
+  // A sent answer shows only what it says.
+  if (reasons) {
+    if (!locked || draft.reason) box.append(reason());
+    if (draft.notes) box.append(noteBox(false));
+  } else {
+    if (!locked || draft.notes) box.append(noteBox(true));
+    if (draft.reason) {
+      const older = reason(); older.querySelector('.actions').remove();
+      box.append(older);
+    }
+  }
+  box.append(picker);
+  return {node: box, paint: () => paint()};
 }
 
-export function previousReviewNote(el, note) {
+export function reviewNote(el, note, status) {
   const review = el('div', 'previous-review-note');
-  review.append(el('span', 'review-label', $t('previous_review_note')), el('p', '', note));
+  review.append(el('span', 'review-label', noteLabel(status)), el('p', '', note));
   return review;
 }
 
 function gcd(a, b) { while (b) [a, b] = [b, a % b]; return a; }
 
 export function makeInspector({el, button, pressed, api, copy, section, statuses, reviewSection, reviewExtra, uploadSection,
-  stageNames, mutate, action, star, getAsset, getEngine}) {
+  stageNames, mutate, action, star, getAsset, getEngine, plugins}) {
   const info = $('inspector-info'), review = $('inspector-review'), reviewDot = $('review-dot');
   const openFolder = setIconButton($('inspector-open-folder'), 'folderOpen', $t('open_folder_3'));
   let file, folder, local, detail, geometry, imageSize, request, textRequest, imageRequest;
@@ -354,13 +406,15 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
       const stages = el('div', 'stages'); for (const stage of data.stages) stages.append(el('span', 'stage', stageNames[stage]));
       const {editor, extras} = reviewSection(data);
       review.append(editor);
-      if (stages.childElementCount) extras.append(reviewExtra($t('workflow_stage'), stages));
-      if (address || data.writable) extras.append(reviewExtra($t('import_files'), uploadSection(data, address)));
+      const library = el('div', 'library-extras');
+      if (stages.childElementCount) library.append(reviewExtra($t('workflow_stage'), stages));
+      if (!afar && (address || data.writable)) library.append(reviewExtra($t('import_files'), uploadSection(data, address)));
+      if (library.children.length) extras.append(library);
       if (extras.children.length) review.append(extras);
       if (data.warnings.length) review.append(el('p', 'banner', joined(data.warnings.map(message), ' · ')));
     } else {
       review.append(el('p', 'section-info', error ?? $t('no_asset_review_is_linked_to_this')));
-      if (address) review.append(reviewExtra($t('import_files'), uploadSection(null, address)));
+      if (address && !afar) review.append(reviewExtra($t('import_files'), uploadSection(null, address)));
     }
     paintTags(); paintModel(); paintEnginePaths(); text();
     const starButton = info.querySelector('[data-star-owner]');
@@ -411,7 +465,7 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     }
     const tagsSection = section($t('tags'));
     tagArea = el('div'); tagsSection.append(tagArea);
-    info.append(tagsSection); info.scrollTop = review.scrollTop = 0;
+    info.append(tagsSection, plugins.panel(folder ? null : file, pending)); info.scrollTop = review.scrollTop = 0;
     updateReview(null);
     pending.then(data => { if (!signal.aborted && data) updateReview(data); }, error => { if (!signal.aborted) updateReview(null, errorText(error)); });
   }

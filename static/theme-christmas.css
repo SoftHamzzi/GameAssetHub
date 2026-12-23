@@ -1,0 +1,56 @@
+/* Christmas theme. Its colors are the christmas row in style.css; this file holds what only this theme has.
+   Decorations never take clicks, sit clear of text and controls, and move by transform and opacity alone. */
+
+/* Berry red is the main action; gold (--accent) marks selection and focus. */
+:root[data-theme=christmas] :is(button,.button).primary:not([aria-pressed=true]) {background:#b4233c;border-color:#e0667a;color:#fff}
+:root[data-theme=christmas] #pending-badge {background:#f6faf8;color:#b4233c}
+/* The browser's own placeholder gray falls under 4.5:1 on the green grounds. */
+:root[data-theme=christmas] ::placeholder {color:var(--muted);opacity:1}
+
+/* Red already means "do this", so a problem is told by orchid and a shape. */
+:root[data-theme=christmas] .status-dot[data-status=changes] {border-radius:1px;rotate:45deg}
+:root[data-theme=christmas] :is(.toast,#review-save-status,#pending-feedback,#studio-status)[data-error=true]::before,
+:root[data-theme=christmas] .review-result:not(:empty)::before {content:"\26A0\00a0"}
+:root[data-theme=christmas] .toast[data-error=true] {border-style:dashed}
+
+/* A tree with a star instead of the square mark. */
+:root[data-theme=christmas] .brand-mark {background:none;font-size:0}
+:root[data-theme=christmas] .brand-mark::before {content:"";width:17px;height:17px;background:linear-gradient(#ffd36b 0 24%,#62d39b 24% 80%,#c08f5c 80%);
+  clip-path:polygon(50% 0,62% 12%,54% 23%,76% 48%,64% 48%,92% 80%,58% 80%,58% 100%,42% 100%,42% 80%,8% 80%,36% 48%,24% 48%,46% 23%,38% 12%)}
+
+/* String of lights along the top edge; snow lying on the bar's lower edge. Both fit in the margin around the buttons. */
+:root[data-theme=christmas] :is(.chrome,.chrome-main) {position:relative}
+:root[data-theme=christmas] .ai-delivery {z-index:1}
+:root[data-theme=christmas] .chrome::before,
+:root[data-theme=christmas] .chrome::after {content:"";position:absolute;inset:0 0 auto;height:9px;pointer-events:none;background-size:128px 9px}
+:root[data-theme=christmas] .chrome::before {background-image:
+  radial-gradient(circle at 16px 5px,#ffd36b 0 2.4px,#ffd36b4d 3.4px,#0000 4.6px),
+  radial-gradient(circle at 80px 5px,#ff6b7d 0 2.4px,#ff6b7d4d 3.4px,#0000 4.6px),
+  linear-gradient(#0000 1px,#86a89766 1px 2px,#0000 2px)}
+:root[data-theme=christmas] .chrome::after {background-image:
+  radial-gradient(circle at 48px 5px,#8fe3ff 0 2.4px,#8fe3ff4d 3.4px,#0000 4.6px),
+  radial-gradient(circle at 112px 5px,#fff 0 2.4px,#ffffff4d 3.4px,#0000 4.6px)}
+:root[data-theme=christmas] .chrome-main::after {content:"";position:absolute;inset:auto 0 0;height:5px;pointer-events:none;opacity:.8;background:
+  radial-gradient(15px 5px at 50% 100%,#eaf4f2 96%,#0000) 0 0/37px 5px repeat-x,
+  radial-gradient(9px 3px at 50% 100%,#eaf4f2 96%,#0000) 11px 0/23px 5px repeat-x}
+
+/* Snow falls on the page ground, behind everything: the file browser lets it through, panels and the stage cover it. */
+:root[data-theme=christmas] .browser {background:none}
+.snow {position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
+.snow>i {position:absolute;top:-8px;left:var(--x);width:var(--size);height:var(--size);border-radius:50%;background:#fff;opacity:.22}
+
+@media(prefers-reduced-motion:reduce) {
+  .snow {display:none}
+}
+@media(prefers-reduced-motion:no-preference) {
+  .snow>i {animation:snow-fall var(--time) linear var(--delay) infinite}
+  @keyframes snow-fall {to {transform:translate3d(var(--drift),calc(100vh + 16px),0)}}
+  :root[data-theme=christmas] .chrome::before,
+  :root[data-theme=christmas] .chrome::after {animation:twinkle 2.8s ease-in-out infinite alternate}
+  :root[data-theme=christmas] .chrome::after {animation-delay:-2.8s}
+  @keyframes twinkle {to {opacity:.45}}
+}
+/* A hidden tab holds still. */
+:root[data-away] .snow>i,
+:root[data-away] .chrome::before,
+:root[data-away] .chrome::after {animation-play-state:paused}

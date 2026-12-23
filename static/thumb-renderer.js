@@ -13,8 +13,27 @@ export async function createThumbRenderer(fileURL) {
   scene.add(main, rim, new T.HemisphereLight(0xe4edff, 0x69627a, 1.6));
   const rig = new T.Group(), box = new T.Box3(), sphere = new T.Sphere();
   scene.add(rig);
+  // The fullest frame of an effect, seen from the side it was recorded from.
+  async function drawEffect(file, signal) {
+    const {loadEffect} = await import('./effect-player.js');
+    const effect = await loadEffect(T, fileURL(file.path, file.version), signal);
+    try {
+      const frame = effect.recording.poster_frame ?? 0;
+      effect.frameBounds(frame, box); box.getBoundingSphere(sphere);
+      const factor = 1 / Math.max(sphere.radius, 1e-6);
+      rig.add(effect.object);
+      rig.scale.setScalar(factor); rig.position.copy(sphere.center).multiplyScalar(-factor);
+      const {position, target} = effect.camera ?? {position: [1, .65, 1], target: [0, 0, 0]};
+      camera.position.fromArray(position.map((value, i) => value - target[i])).normalize().multiplyScalar(3.4);
+      camera.lookAt(0, 0, 0);
+      effect.object.visible = false; renderer.render(scene, camera); effect.object.visible = true;
+      effect.prepare(frame / effect.fps, camera); effect.render(renderer, camera, 4);
+      return await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    } finally { rig.remove(effect.object); effect.dispose(); }
+  }
   return {
     async render(file, asset, signal) {
+      if (file.kind === 'effect') return drawEffect(file, signal);
       const {object, root} = await readModel(T, fileURL, file, asset, signal, () => {});
       try {
         signal.throwIfAborted();

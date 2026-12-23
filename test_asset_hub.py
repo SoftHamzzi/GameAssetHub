@@ -9,6 +9,7 @@ import gzip
 from hashlib import file_digest, sha256
 from html.parser import HTMLParser
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
@@ -28,20 +29,23 @@ import unittest
 from unittest.mock import call, patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
+import warnings
 import wave
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
 from batch_tools import open_record  # noqa: E402
-from catalog import Catalog, HubError, Paths, read_json  # noqa: E402
+from catalog import FILE_KINDS, IMAGE_SOURCES, Catalog, HubError, Paths, read_json  # noqa: E402
+from hub_config import project_identity  # noqa: E402
 from hub_i18n import LOCALES, msg  # noqa: E402
-from language_packs import MAX_BYTES as MAX_LANGUAGE_BYTES, source_catalog  # noqa: E402
+from language_packs import MAX_BYTES as MAX_LANGUAGE_BYTES, plugin_manifest, source_catalog  # noqa: E402
 import hub_update as update  # noqa: E402
 from index_cache import CACHE_FILE, MISS, SCHEMA_VERSION  # noqa: E402
-from server import (MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
+from review_rounds import review_result  # noqa: E402
+from server import (APP_PATH, MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
                     blender_executable, create_server, valid_png)
 from thumbnails import BLEND_THUMB_RENDERER, MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
@@ -54,6 +58,19 @@ STORE = f'{STATE}/{REVIEW_FILE}'
 LEGACY_STORE = f'{ART}/_AssetHub/reviews.json'
 MARKUPS = f'{STATE}/markups'
 CACHE_PATH = Path(STATE) / 'thumbs'
+# What a choice suggests while no result was pressed, the same for the store and for the form:
+# picked, option notes, other checked, the free text, result.
+RESULT_OPTIONS = [dict(key='A', label='A'), dict(key='B', label='B'), dict(key='none', label='None'),
+                  dict(key='redo', label='Redo', result='changes'), dict(key='R', label='R', result='approved')]
+RESULT_CASES = [
+    ([], {}, False, '', None), ([], {}, False, 'fix this #1', None),
+    (['A'], {}, False, '', 'approved'), (['A', 'B'], {}, False, '', 'approved'),
+    (['A'], {}, False, 'fix this #1', 'approved'), (['R'], {}, False, '', 'approved'),
+    (['none'], {}, False, '', 'changes'), (['redo'], {}, False, 'why', 'changes'),
+    (['A', 'redo'], {}, False, '', 'changes'), ([], {}, True, '', 'changes'), (['A'], {}, True, '', 'changes'),
+    (['A'], {'A': 'fix'}, False, '', 'changes'), (['A'], {'A': ' '}, False, '', 'approved'),
+    (['A'], {'B': 'remark'}, False, '', 'approved'), ([], {'B': 'remark'}, False, '', None),
+]
 FIXTURE_CONFIG = dict(source_art=ART, source_audio=AUDIO, art_docs='DOCS/art', qa=QA, content=CONTENT,
                       state_dir=STATE, title='Project Asset Hub')
 ALPHA = f'{ART}/Props/Alpha'
@@ -531,14 +548,9 @@ class FixtureAPI(HTTPFixture):
         self.request(f'/api/file/{ART}/%2e%2e/%2e%2e/Outside.png', expected=403)
         self.request('/api/assets', headers={'Host': f'example.test:{self.server.server_port}'}, expected=403)
         self.request('/api/assets', headers={'Origin': 'https://example.test'}, expected=403)
-        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}'}, expected=200)
-        self.request('/api/assets', headers={'Host': 'hamrang.tailcd6bbe.ts.net'}, expected=200)
-        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port + 1}'}, expected=403)
-        self.request('/', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}',
-                                   'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
-                                   'Sec-Fetch-Dest': 'document'}, expected=200)
-        self.request('/api/assets', headers={'Host': f'hamrang.tailcd6bbe.ts.net:{self.server.server_port}',
-                                             'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, expected=403)
+        self.request('/api/assets', headers={'Host': f'localhost:{self.server.server_port + 1}'}, expected=403)
+        self.request(APP_PATH, headers={'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document'}, expected=200)
+        self.request('/api/assets', headers={'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'cors'}, expected=403)
         self.request('/api/review', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
 
     def test_review_persists_sorted_history_and_preserves_failed_replacement(self):
@@ -827,7 +839,8 @@ class ImageSaveAPI(HTTPFixture):
             with self.subTest(mime=mime):
                 result = self.attach(asset_id, kind=kind, content_type=mime, data=data, note='빛 방향 참고')
                 item = result['attachment']
-                self.assertEqual(result['status'], 'changes')
+                # A picture is part of the draft; only saving the answer gives it a result.
+                self.assertEqual(result['status'], 'unreviewed')
                 self.assertEqual((item['kind'], item['note']), (kind, '빛 방향 참고'))
                 self.assertTrue(item['path'].endswith(ext))
                 self.assertTrue(item['path'].startswith(MARKUPS + '/'))
@@ -923,7 +936,7 @@ class ImageSaveAPI(HTTPFixture):
         self.assertEqual(payload['markdown'], '\n'.join((
             '# 에셋 매니저 수정 요청', '', f'## {asset_id}', '- 상태: 수정요청',
             '- 판 1', f'- 답변 버전: {row["round_state"]["answered_at"]}', '',
-            '### 리뷰 메모', '모서리 정리\n톤 맞추기', '', '### 주요 원본 파일',
+            '### 고칠 점', '모서리 정리\n톤 맞추기', '', '### 주요 원본 파일',
             f'- {self.root / source}', '', '### 리뷰 첨부', f'- [#1 · 그림 마크업] {legacy_file}',
             f'- [#2 · 레퍼런스] {self.root / reference["path"]} — 측면 참고', '')))
         self.assertEqual([row['asset_id'] for row in self.get('/api/reviews/handoff', status='hold')['reviews']], [hold_id])
@@ -2054,13 +2067,18 @@ class StudioBrowseAPI(HTTPFixture):
         self.assertEqual(cached, png)
         self.assertEqual(response.get('Cache-Control'), 'public, max-age=3600')
         self.assertTrue(self.get('/api/folder', path=self.nested)['files'][0]['has_thumb'])
+        sound = f'{AUDIO}/Footsteps/Shoe.wav'
+        sound_url = '/api/thumb?' + urlencode({'path': sound, 'v': str((self.root / sound).stat().st_mtime_ns)})
+        self.request(sound_url, method='POST', body=png, headers=headers, expected=201)
+        self.assertEqual(self.request(sound_url)[0], png)
+        self.assertTrue(self.get('/api/folder', path=f'{AUDIO}/Footsteps')['files'][0]['has_thumb'])
         blend_url = '/api/thumb?' + urlencode({'path': self.blend})
         self.assertEqual(self.request(blend_url)[0], png)
         self.request('/api/thumb?' + urlencode({'path': self.no_preview}), expected=204)
         unrelated = fixture(self.root, CACHE_PATH / 'keep.txt')
         self.request('/api/thumb-cache', method='DELETE', expected=403)
         report, _ = self.request('/api/thumb-cache', method='DELETE', headers={'X-Asset-Hub': '1'})
-        self.assertEqual(report['removed'], 2)
+        self.assertEqual(report['removed'], 3)
         self.request(url, expected=204)
         self.assertFalse(self.get('/api/folder', path=self.nested)['files'][0]['has_thumb'])
         self.assertTrue(unrelated.is_file())
@@ -2136,7 +2154,7 @@ class Localization(unittest.TestCase):
         static = HERE / 'static'
         keys = set()
         for path in [*static.glob('*.js'), *static.glob('*.html'), *HERE.glob('*.py')]:
-            if path.name == 'test_asset_hub.py':
+            if path.name.startswith('test_'):
                 continue
             source = path.read_text(encoding='utf-8')
             keys.update(re.findall(r"""\b(?:t|msg)\(['"]([a-z0-9_]+)['"]""", source))
@@ -2147,9 +2165,9 @@ class Localization(unittest.TestCase):
         # Existing AI payload text, human-readable log output, and one tokenizer
         # example are not interface strings. Scope each exception to its owner.
         allowed = {
-            'ai_bridge.py': (r'^(?:STATUS|ATTACHMENT)_LABELS\s*=', {'choice_lines', 'build_prompt'}),
+            'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'build_prompt'}),
             'mcp_server.py': (r"""\s*'(?:round|answer_version)':\s.*description=""", set()),
-            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sent|acknowledged|handled|corrected)':""", set()),
+            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sent|acknowledged|handled|corrected)':""", {'answer_options', 'decision', 'note_label'}),
             'server.py': (r'\s*raise OSError\(', {'taste_markdown', 'review_handoff'}),
             'review-round.js': (r'\s*// Korean particles may follow', set()),
         }
@@ -2292,6 +2310,518 @@ class UserLanguages(HTTPFixture):
         self.assertEqual(self.path.parent.resolve(), (self.root / STATE / 'languages').resolve())
 
 
+def plugin(code=b'export default {panel() {}};', **changes):
+    """The files of a small plugin; keyword arguments replace fields of its manifest."""
+    manifest = dict(id='sample', name='Sample', version='1.0.0', api_version=1, min_hub_version='1.2.2', author='Tester',
+                    description='A test plugin.', entry='main.js', contributes={'panel': {'title': 'Sample panel'}})
+    manifest.update(changes)
+    return {'plugin.json': json.dumps(manifest).encode(), 'main.js': code}
+
+
+def zipped(files):
+    out = BytesIO()
+    with ZipFile(out, 'w') as package:
+        for name, data in files.items() if isinstance(files, dict) else files:
+            package.writestr(name, data)
+    return out.getvalue()
+
+
+def aseprite(frames, size=4, extra=b''):
+    """A sprite whose frames are filled with one RGBA color each, 100 ms apart."""
+    def chunk(kind, data):
+        return struct.pack('<IH', len(data) + 6, kind) + data
+
+    body = b''
+    for index, color in enumerate(frames):
+        chunks = [chunk(0x2004, struct.pack('<6HB3xH', 1, 0, 0, 0, 0, 0, 255, 1) + b'L')] if index == 0 else []
+        chunks.append(chunk(0x2005, struct.pack('<HhhBHh5xHH', 0, 0, 0, 255, 2, 0, size, size) +
+                            zlib.compress(bytes(color) * size * size + extra)))
+        data = b''.join(chunks)
+        body += struct.pack('<IHHH2xI', len(data) + 16, 0xF1FA, len(chunks), 100, len(chunks)) + data
+    return struct.pack('<IHHHHHI', 128 + len(body), 0xA5E0, len(frames), size, size, 32, 1).ljust(128, b'\0') + body
+
+
+class Plugins(HTTPFixture):
+    texture = f'{ALPHA}/Textures/T_Alpha.png'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, cls.texture, png((1, 2, 3), dimensions=(8, 6)))
+        fixture(cls.root, f'{ALPHA}/Export/Alpha.ase', aseprite([(255, 0, 0, 255)]))
+        fixture(cls.root, 'Outside.png', b'outside')
+        cls.folder = cls.root / STATE / 'plugins'
+
+    def setUp(self):
+        (self.root / STATE / 'plugins.json').unlink(missing_ok=True)
+        for row in self.get('/api/plugins')['plugins']:
+            if not row['bundled']:
+                self.post('remove', id=row['id'])
+
+    def post(self, action, expected=200, **data):
+        return self.request('/api/plugins/' + action, 'POST', data, expected=expected)[0]
+
+    def row(self, key='sample'):
+        return next((row for row in self.get('/api/plugins')['plugins'] if row['id'] == key), None)
+
+    def install(self, files, expected=201, query=''):
+        raw = files if isinstance(files, bytes) else zipped(files)
+        return self.request('/api/plugins/install' + query, 'POST', raw, {'Content-Type': 'application/zip'}, expected)[0]
+
+    def turn_on(self, key='sample'):
+        row = self.row(key)
+        self.post('enable', id=key, fingerprint=row['fingerprint'])
+        return dict(id=key, fingerprint=row['fingerprint'])
+
+    def test_bundled_examples_and_template_are_valid_and_start_off(self):
+        rows = self.get('/api/plugins')['plugins']
+        self.assertEqual([(row['id'], row['state'], row['bundled']) for row in rows],
+                         [('aseprite-preview', 'off', True), ('texture-check', 'off', True)])
+        # Each extension point is used by an example, so none is only a promise.
+        self.assertEqual({point for row in rows for point, value in row['contributes'].items() if value},
+                         {'panel', 'viewer', 'actions', 'batch'})
+        self.post('remove', 403, id='texture-check')
+        created = self.request('/api/plugins/template', 'POST', {'id': 'my-tool', 'name': '내 도구'}, expected=201)[0]
+        self.assertEqual(Path(created['path']), self.folder / 'my-tool')
+        row = self.row('my-tool')
+        self.assertEqual((row['state'], row['name']), ('off', '내 도구'))
+        self.post('template', 409, id='my-tool', name='Again')
+        for key in ('../up', 'CON', 'con', 'A', 'x' * 60, ''):
+            with self.subTest(key=key):
+                self.post('template', 400, id=key, name='Name')
+
+    def test_manifest_mistakes_are_named(self):
+        setting = dict(key='size', type='number', label='Size', default=2, min=1, max=4)
+        for field, changes in (
+            ('id', dict(id='Bad Id')), ('id', dict(id='con')), ('name', dict(name='')), ('name', dict(name={'ko': '이름'})),
+            ('version', dict(version='one')), ('entry', dict(entry='main.css')), ('contributes', dict(contributes={})),
+            ('extra', dict(extra=1)), ('permissions.network', dict(permissions={'network': 'Send'})),
+            ('permissions.files', dict(permissions={'files': ''})),
+            ('contributes.menu', dict(contributes={'menu': {}})),
+            ('contributes.panel.kinds', dict(contributes={'panel': {'title': 'T', 'kinds': ['movie']}})),
+            ('contributes.viewer.extensions', dict(contributes={'viewer': {'extensions': ['.png']}})),
+            ('contributes.actions[1].id', dict(contributes={'actions': [{'id': 'a', 'label': 'A'}, {'id': 'a', 'label': 'B'}]})),
+            ('settings[0].default', dict(settings=[{**setting, 'default': 9}])),
+            ('settings[0].type', dict(settings=[{**setting, 'type': 'color'}])),
+            ('settings[0].options', dict(settings=[{**setting, 'options': []}])),
+        ):
+            with self.subTest(field=field, changes=changes), self.assertRaises(HubError) as raised:
+                plugin_manifest(plugin(**changes))
+            self.assertEqual(raised.exception.message, msg('plugin_manifest_field', p1=field))
+        for files, message in (
+            ({}, msg('plugin_manifest_missing')),
+            ({'plugin.json': b'{'}, msg('plugin_manifest_invalid')),
+            ({'plugin.json': b'{"id": "a", "id": "b"}'}, msg('plugin_manifest_invalid')),
+            (plugin(api_version=2, future=True), msg('plugin_api_unsupported', p1=2, p2=1)),
+            (plugin(min_hub_version='99.0.0'), msg('plugin_hub_too_old', p1='99.0.0')),
+            (plugin(entry='src/app.js'), msg('plugin_entry_missing', p1='src/app.js')),
+        ):
+            with self.subTest(message=message), self.assertRaises(HubError) as raised:
+                plugin_manifest(files)
+            self.assertEqual(raised.exception.message, message)
+
+    def test_unsafe_archives_write_nothing(self):
+        good = plugin()
+        link = ZipInfo('link.js')
+        link.external_attr = 0o120777 << 16
+        cases = [({**good, name: b'x'}, 400) for name in (
+            '../escape.js', 'a/../../escape.js', '/root.js', 'C:/drive.js', 'a\\..\\b.js', 'stream.js:hidden', 'con.js',
+            'sub/aux.txt', 'dot./a.js', 'MAIN.JS', 'main.js/inner.js')]
+        cases += [([*good.items(), (link, b'main.js')], 400), (b'not a zip', 400), ({'other.txt': b'x'}, 400),
+                  ({**good, **{f'f{index}.txt': b'' for index in range(200)}}, 413)]
+        for files, status in cases:
+            with self.subTest(names=list(files)[-1] if isinstance(files, dict) else files):
+                self.install(files, status)
+                self.assertIsNone(self.row())
+        # The unpacked size counts, whatever the archive says about itself.
+        with patch('language_packs.MAX_PLUGIN_BYTES', 1000):
+            self.install({**good, 'big.txt': b'0' * 5000}, 413)
+        self.request('/api/plugins/install', 'POST', zipped(good), {'Content-Type': 'text/plain'}, 415)
+        self.assertEqual(list(self.root.rglob('*escape.js')), [])
+        self.assertEqual([path.name for path in self.folder.glob('[!.]*')] if self.folder.exists() else [], [])
+
+    def test_install_keeps_only_plugin_files_and_replaces_after_a_question(self):
+        wrapped = {f'sample-main/{name}': data for name, data in {
+            **plugin(), 'lib/util.js': b'1', 'run.exe': b'MZ', '.git/config.txt': b'x', 'node_modules/a.js': b'x'}.items()}
+        self.assertEqual(self.install(wrapped)['id'], 'sample')
+        names = {path.relative_to(self.folder / 'sample').as_posix() for path in (self.folder / 'sample').rglob('*') if path.is_file()}
+        self.assertEqual(names, {'plugin.json', 'main.js', 'lib/util.js'})
+        self.assertEqual(self.row()['state'], 'off')
+        granted = self.turn_on()
+        error = self.install(plugin(b'export default {};'), 409)['error']
+        self.assertEqual(error, msg('plugin_already_installed', p1='sample'))
+        self.assertEqual(self.get('/api/plugins/bundle', **granted)['main.js'], b64encode(plugin()['main.js']).decode())
+        self.install(plugin(b'export default {};'), query='?replace=1')
+        self.assertEqual(self.row()['state'], 'changed')
+        self.request('/api/plugins/bundle?' + urlencode(granted), expected=409)
+
+    def test_enable_is_tied_to_the_exact_content_the_user_saw(self):
+        self.install(plugin())
+        row = self.row()
+        self.request('/api/plugins/bundle?' + urlencode(dict(id='sample', fingerprint=row['fingerprint'])), expected=403)
+        self.post('enable', 409, id='sample', fingerprint='0' * 64)
+        self.assertEqual(self.row()['state'], 'off')
+        granted = self.turn_on()
+        self.assertEqual(self.row()['state'], 'on')
+        script = self.folder / 'sample/main.js'
+        script.write_bytes(b'export default {panel() { /* changed */ }};')
+        self.assertEqual(self.row()['state'], 'changed')
+        self.request('/api/plugins/bundle?' + urlencode(granted), expected=409)
+        script.write_bytes(plugin()['main.js'])
+        self.assertEqual(self.row()['state'], 'on')
+        self.post('disable', id='sample')
+        # Off, but this exact content needs no second question; anything changed does.
+        self.assertEqual((self.row()['state'], self.row()['allowed']), ('off', True))
+        script.write_bytes(b'export default {panel() { /* changed */ }};')
+        self.assertEqual((self.row()['state'], self.row()['allowed']), ('off', False))
+        # A hand-made or damaged record never counts as a yes.
+        (self.root / STATE / 'plugins.json').write_text('{"sample": {"enabled": true}}', encoding='utf-8')
+        self.assertEqual(self.row()['state'], 'changed')
+        (self.root / STATE / 'plugins.json').write_text('[]', encoding='utf-8')
+        self.assertEqual(self.row()['state'], 'off')
+
+    def test_settings_are_checked_and_survive_turning_off(self):
+        self.install(plugin(settings=[dict(key='size', type='number', label='Size', default=2, min=1, max=4),
+                                      dict(key='on', type='boolean', label='On', default=False)]))
+        self.assertEqual(self.row()['values'], {'size': 2, 'on': False})
+        self.turn_on()
+        self.post('settings', id='sample', values={'size': 3})
+        for values in ({'size': 9}, {'size': '3'}, {'size': True}, {'on': 1}, {'other': 1}, []):
+            with self.subTest(values=values):
+                self.post('settings', 400, id='sample', values=values)
+        self.assertEqual((self.row()['values'], self.row()['state']), ({'size': 3, 'on': False}, 'on'))
+        self.post('disable', id='sample')
+        self.assertEqual(self.row()['values'], {'size': 3, 'on': False})
+        self.post('remove', id='sample')
+        self.install(plugin(settings=[dict(key='size', type='number', label='Size', default=2)]))
+        self.assertEqual(self.row()['values'], {'size': 2})
+
+    def test_file_reads_need_the_permission_and_stay_in_the_library(self):
+        self.install(plugin())
+        granted = self.turn_on()
+        read = '/api/plugins/file?'
+        self.request(read + urlencode({**granted, 'path': self.texture}), expected=403)
+        self.install(plugin(permissions={'files': 'Reads'}, contributes={'viewer': {'extensions': ['.ase']}}), query='?replace=1')
+        self.request(read + urlencode({**granted, 'path': self.texture}), expected=403)
+        granted = self.turn_on()
+        data, headers = self.request(read + urlencode({**granted, 'path': self.texture}), headers={'Range': 'bytes=0-7'}, expected=206)
+        self.assertEqual(data, b'\x89PNG\r\n\x1a\n')
+        self.assertIn('attachment', headers['Content-Disposition'])
+        self.request(read + urlencode({**granted, 'path': f'{ALPHA}/Export/Alpha.ase'}))
+        for path in ('Outside.png', '../Outside.png', f'{STATE}/plugins.json', str(self.root / 'Outside.png')):
+            with self.subTest(path=path):
+                connection = HTTPConnection('127.0.0.1', self.server.server_port, timeout=4)
+                with closing(connection):
+                    connection.request('GET', read + urlencode({**granted, 'path': path}))
+                    self.assertIn(connection.getresponse().status, (400, 403, 404))
+        self.post('disable', id='sample')
+        self.request(read + urlencode({**granted, 'path': self.texture}), expected=403)
+
+    def test_tag_writes_need_the_permission_and_change_nothing_else(self):
+        self.install(plugin())
+        granted = self.turn_on()
+        body = dict(asset_ids=['Props/Alpha'], add_tag='checked')
+        self.post('tags', 403, **granted, **body)
+        self.install(plugin(permissions={'tags': 'Marks'}), query='?replace=1')
+        granted = self.turn_on()
+        result = self.post('tags', **granted, **body, status='approved', starred=True)
+        review = result['reviews']['Props/Alpha']
+        self.assertEqual(review['tags'], ['checked'])
+        self.assertNotEqual(review.get('status'), 'approved')
+        self.assertFalse(review.get('starred'))
+        self.request('/api/plugins/tags', 'POST', {**granted, **body}, {'X-Asset-Hub': '0'}, 403)
+        check = '/api/plugins/allowed?'
+        self.assertEqual(self.get(check + urlencode({**granted, 'permission': 'tags'})), {})
+        for query in ({**granted, 'permission': 'clipboard'}, granted, {'permission': 'tags'}):
+            self.request(check + urlencode(query), expected=403)
+        self.post('tags', **granted, asset_ids=['Props/Alpha'], remove_tag='checked')
+
+    def test_a_broken_plugin_is_listed_with_its_error(self):
+        fixture(self.folder, 'broken/plugin.json', b'{"id": ')
+        for name, data in plugin().items():
+            fixture(self.folder, 'renamed/' + name, data)
+        number = dict(key='size', type='number', label='Size', default=10**400)
+        fixture(self.folder, 'huge/plugin.json', plugin(id='huge', settings=[number])['plugin.json'])
+        fixture(self.folder, 'huge/main.js', b'')
+        fixture(self.folder, 'odd-key/plugin.json', plugin(id='odd-key', **{'\ud800': 1})['plugin.json'])
+        rows = {row['id']: row for row in self.get('/api/plugins')['plugins']}
+        self.assertEqual((rows['broken']['state'], rows['broken']['error']), ('blocked', msg('plugin_manifest_invalid')))
+        self.assertEqual(rows['renamed']['error'], msg('plugin_folder_name', p1='sample'))
+        self.assertEqual(rows['texture-check']['state'], 'off')
+        self.post('enable', 409, id='broken', fingerprint=None)
+        self.assertEqual(rows['huge']['error'], msg('plugin_manifest_field', p1='settings[0].default'))
+        self.assertEqual(rows['odd-key']['error'], msg('plugin_manifest_field', p1='?'))
+        # A start without plugins can still list and remove them.
+        server = create_server(self.root, 0, FIXTURE_CONFIG, plugins=False)
+        self.addCleanup(server.server_close)
+        left = server.hub.plugins.remove({'id': 'huge'})['plugins']
+        self.assertNotIn('huge', [row['id'] for row in left])
+
+    def test_frame_page_has_its_own_closed_policy(self):
+        page, headers = self.request('/plugin-frame')
+        policy = headers['Content-Security-Policy']
+        script = re.search(b'<script>(.*)</script>', page, re.DOTALL)[1]
+        self.assertIn(f"script-src 'sha256-{b64encode(sha256(script).digest()).decode()}' blob:;", policy)
+        self.assertTrue(policy.startswith("sandbox allow-scripts; default-src 'none'; "))
+        self.assertTrue(policy.endswith("frame-ancestors 'self'"))
+        self.assertNotIn('connect-src', policy)
+
+    def test_no_plugins_start_gives_nothing_out(self):
+        self.install(plugin(permissions={'files': 'Reads'}))
+        granted = self.turn_on()
+        server = create_server(self.root, 0, FIXTURE_CONFIG, plugins=False)
+        self.addCleanup(server.server_close)
+        store = server.hub.plugins
+        self.assertTrue(store.listing()['disabled'])
+        for work in (lambda: store.bundle(granted), lambda: store.allowed(granted, 'files'), lambda: store.enable(granted)):
+            with self.assertRaises(HubError) as raised:
+                work()
+            self.assertEqual(raised.exception.status, 403)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the plugin bridge')
+    def test_bridge_refuses_what_was_not_granted(self):
+        script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {makeBridge} = await import(process.argv[1]);
+const {initLanguage} = await import(new URL('./i18n.js', process.argv[1]));
+globalThis.document = {documentElement: {}, getElementById: () => ({replaceChildren() {}}), querySelectorAll: () => []};
+globalThis.window = new EventTarget();
+globalThis.Option = class {};
+globalThis.fetch = () => new Response(readFileSync(new URL('./locales/ko.json', process.argv[1])));
+await initLanguage(() => 'ko');
+const calls = [];
+const host = Object.fromEntries(['read', 'tag', 'copy', 'download', 'notify', 'open'].map(name =>
+  [name, async (...args) => { calls.push([name, ...args]); return name; }]));
+const context = {file: 'A/a.png', files: [{path: 'A/a.png'}], assets: [{id: 'A'}]};
+const bridge = (...permissions) => makeBridge({permissions, context, host});
+const all = bridge('files', 'tags', 'clipboard', 'download'), none = bridge();
+const png = new Blob(['x']);
+const granted = [['readFile', 'A/a.png', undefined], ['readFile', 'A/a.png', {start: 0, end: 4}], ['addTag', ['A'], 'x'],
+  ['removeTag', ['A'], 'x'], ['copy', 'text'], ['download', 'a.png', png]];
+for (const [op, ...args] of granted) {
+  assert.ok('value' in await all({id: 1, op, args}), op);
+  const before = calls.length;
+  assert.ok('error' in await none({id: 1, op, args}), op);
+  assert.equal(calls.length, before, op);
+}
+for (const [op, ...args] of [['notify', 'hi'], ['open', 'A/a.png']]) assert.ok('value' in await none({id: 2, op, args}), op);
+const before = calls.length;
+for (const [op, ...args] of [
+  ['readFile', 'B/b.png'], ['readFile', '../a.png'], ['readFile', 'A/a.png', {start: 4, end: 4}],
+  ['readFile', 'A/a.png', {start: -1, end: 4}], ['readFile', 'A/a.png', {start: '0', end: 4}], ['readFile', 'A/a.png', null],
+  ['addTag', ['B'], 'x'], ['addTag', ['A', 'B'], 'x'], ['addTag', [], 'x'], ['addTag', 'A', 'x'], ['addTag', ['A'], ''],
+  ['copy', ''], ['copy', {}], ['download', '../a.png', png], ['download', 'a.png', 'text'], ['download', '.hidden', png],
+  ['open', 'B/b.png'], ['notify', 5], ['constructor'], ['toString'], ['save', 1], [undefined],
+]) {
+  const answer = await all({id: 7, op, args});
+  assert.equal(answer.id, 7); assert.equal(typeof answer.error, 'string', String(op)); assert.ok(!('value' in answer));
+}
+assert.ok('error' in await all({id: 8, op: 'copy', args: 'text'}));
+assert.equal(calls.length, before);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/plugin-bridge.js').as_uri()],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+
+def tiny_glb(**changes):
+    """One triangle."""
+    body = struct.pack('<9f', 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    head = json.dumps({'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+                       'meshes': [{'primitives': [{'attributes': {'POSITION': 0}}]}], 'buffers': [{'byteLength': len(body)}],
+                       'bufferViews': [{'buffer': 0, 'byteLength': len(body)}],
+                       'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0], 'max': [1, 1, 0]}],
+                       **changes}).encode()
+    head += b' ' * (-len(head) % 4)
+    return (struct.pack('<4sII', b'glTF', 2, 28 + len(head) + len(body)) + struct.pack('<I4s', len(head), b'JSON') + head +
+            struct.pack('<I4s', len(body), b'BIN\0') + body)
+
+
+def effect_recording(entries=(), **changes):
+    """Two frames: one sprite, then two, beside a ribbon of two points."""
+    position = struct.pack('<9f', 0, 0, 0, 0, 1, 0, 1, 1, 0)
+    color = struct.pack('<12e', 1, .5, 0, 1, 1, .5, 0, .5, 1, .5, 0, .25)
+    line = struct.pack('<12f', 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0)
+    manifest = {
+        'format': 'fxrec', 'version': 1, 'name': 'Spark', 'fps': 10, 'frames': 2, 'loop': False, 'poster_frame': 1,
+        'bounds': [[-1, -1, -1], [2, 2, 1]], 'data': 'particles.bin', 'materials': [
+            {'name': 'Glow', 'blend': 'additive', 'shading': 'unlit', 'texture': 'material_0.png', 'intensity': 2, 'notes': ['time']}],
+        'emitters': [
+            {'name': 'Dots', 'renderers': [{'type': 'sprite', 'material': 0, 'facing': 'camera', 'counts': [1, 2],
+             'constants': {'size': [.5, .5]}, 'tracks': {'position': {'type': 'f32', 'size': 3, 'offset': 0},
+                                                         'color': {'type': 'f16', 'size': 4, 'offset': len(position)}}}]},
+            {'name': 'Line', 'renderers': [{'type': 'ribbon', 'material': 0, 'facing': 'camera', 'counts': [2, 2],
+             'constants': {'size': [.1]}, 'tracks': {'position': {'type': 'f32', 'size': 3, 'offset': len(position + color)}}}]}],
+        **changes}
+    output = BytesIO()
+    with ZipFile(output, 'w') as package:
+        package.writestr('effect.json', json.dumps(manifest), ZIP_DEFLATED)
+        package.writestr('particles.bin', position + color + line, ZIP_DEFLATED)
+        package.writestr('material_0.png', png((255, 255, 255), dimensions=(4, 4)))
+        for name, data in dict(entries).items():
+            package.writestr(name, data)
+    return output.getvalue()
+
+
+class EffectRecordings(HTTPFixture):
+    def test_recording_is_an_effect_with_a_stored_thumbnail(self):
+        folder = f'{ALPHA}/Fx'
+        path = fixture(self.root, f'{folder}/NS_Spark.fxrec', effect_recording())
+        self.addCleanup(path.unlink)
+        file, = self.get('/api/folder', path=folder)['files']
+        self.assertEqual((file['kind'], file['previewable'], file['has_thumb']), ('effect', True, False))
+        self.assertEqual(self.request(file['media_url'])[0], path.read_bytes())
+        self.request(file['thumb_url'], method='POST', body=png((1, 2, 3)), headers={'Content-Type': 'image/png'}, expected=201)
+        self.assertEqual(self.request(file['thumb_url'])[0], png((1, 2, 3)))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the effect reader')
+    def test_reader_and_flipbook_guess(self):
+        script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const at = name => new URL(name, process.argv[1]);
+const files = JSON.parse(readFileSync(0, 'utf8'));
+const buffer = name => { const b = Buffer.from(files[name], 'base64'); return b.buffer.slice(b.byteOffset, b.byteOffset + b.length); };
+globalThis.document = {documentElement: {}, getElementById: () => ({replaceChildren() {}}), querySelectorAll: () => []};
+globalThis.window = new EventTarget();
+globalThis.Option = class {};
+globalThis.fetch = () => new Response(readFileSync(at('./locales/ko.json')));
+const {initLanguage} = await import(at('./i18n.js'));
+await initLanguage(() => 'ko');
+const {download, readRecording} = await import(at('./fxrec.js'));
+let sent = 0;
+const endless = headers => new Response(new ReadableStream({pull(out) { sent++; out.enqueue(new Uint8Array(1000)); }}), {headers});
+await assert.rejects(download(endless(), 5000), /0\.00/); assert(sent < 12);
+sent = 0;
+await assert.rejects(download(endless({'Content-Length': '5001'}), 5000)); assert(sent < 3);
+assert.equal((await download(new Response(new Uint8Array(5000)), 5000)).byteLength, 5000);
+// A file that packs well is measured by what it takes unpacked, before anything of it is unpacked.
+const unpackers = globalThis.DecompressionStream; let unpacked = 0;
+globalThis.DecompressionStream = class extends unpackers { constructor(kind) { super(kind); unpacked++; } };
+assert(buffer('swelling').byteLength < 100_000);
+await assert.rejects(readRecording(buffer('swelling'), 5_000_000), /4\.76/); assert.equal(unpacked, 0);
+await readRecording(buffer('swelling')); assert(unpacked > 0);
+const {guessFlipbook, isAnimated} = await import(at('./flipbook.js'));
+const good = await readRecording(buffer('good'));
+const [dots, line] = good.emitters.map(emitter => emitter.renderers[0]);
+assert.deepEqual([dots.starts, dots.total, dots.most], [[0, 1], 3, 2]);
+assert.deepEqual([...dots.values.position.array], [0, 0, 0, 0, 1, 0, 1, 1, 0]);
+assert.equal(dots.values.color.half, true); assert.equal(dots.values.color.array[0], 0x3c00);
+assert.equal(line.values.position.array.length, 12);
+assert.equal((await good.picture('material_0.png'))[1], 0x50);
+const {good: _, picture, mesh, swelling, ...bad} = files;
+for (const name of Object.keys(bad)) await assert.rejects(readRecording(buffer(name)), /./, name);
+await assert.rejects((await readRecording(buffer('picture'))).picture('material_0.png'));
+const meshes = await readRecording(buffer('mesh'));
+assert.equal((await meshes.mesh('good.glb'))[0], 0x67);
+for (const name of ['link.glb', 'image.glb', 'long.glb', 'many.glb', 'extended.glb']) await assert.rejects(meshes.mesh(name), /./, name);
+await assert.rejects(meshes.picture('wide.png'));
+const chunk = (kind, size = 0) => [0, 0, 0, size, ...Buffer.from(kind), ...Array(size + 4).fill(0)];
+const pngOf = (...chunks) => Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...chunk('IHDR', 13), ...chunks.flat()]);
+const webp = flags => Uint8Array.from([...Buffer.from('RIFF\0\0\0\0WEBPVP8X'), 10, 0, 0, 0, flags, 0, 0, 0]);
+assert.deepEqual([webp(2), webp(16), pngOf(chunk('acTL', 8), chunk('IDAT')), pngOf(chunk('IDAT'), chunk('acTL', 8)), Uint8Array.from(Buffer.from('GIF89a'))]
+  .map(isAnimated), [true, false, true, false, true]);
+const guess = (name, w, h) => { const {columns, rows, count, fps, sure} = guessFlipbook(name, w, h); return [columns, rows, count, fps, sure]; };
+assert.deepEqual(guess('T_Blast_8x4.png', 1024, 512), [8, 4, 32, 30, true]);
+assert.deepEqual(guess('Smoke_6x6_30f_24fps.png', 1536, 1536), [6, 6, 30, 24, true]);
+assert.deepEqual(guess('Screenshot_1920x1080.png', 1920, 1080).at(-1), false);
+assert.deepEqual(guess('Icon_64x64.png', 64, 64).at(-1), false);
+assert.deepEqual(guess('Slash.png', 1024, 128), [8, 1, 8, 30, false]);
+"""
+        good = effect_recording()
+
+        def broken(offset=0, **changes):
+            return effect_recording(emitters=[{'name': 'A', 'renderers': [
+                {'type': 'sprite', 'material': 0, 'counts': [1, 2], 'tracks': {'position': {'type': 'f32', 'size': 3, 'offset': offset}}, **changes}]}])
+        clip = {'image': 'material_0.png', 'tile': 2, 'columns': 1, 'count': 2, 'every': 1, 'camera': {'position': [1, 1, 1], 'target': [0, 0, 0], 'fov': 40}}
+        locked, edited, apart = bytearray(good), bytearray(good), bytearray(good)
+        locked[good.index(b'PK\1\2') + 8] |= 1
+        apart[good.index(b'PK\3\4') + 22] ^= 1
+        edited[good.index(b'IDAT') + 6] ^= 255
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')  # zipfile warns about the second effect.json it is asked for
+            twice = effect_recording({'effect.json': b'{}'})
+        swelling = BytesIO(good)
+        with ZipFile(swelling, 'a') as package:
+            package.writestr('spare.bin', bytes(8_000_000), ZIP_DEFLATED)
+        files = dict(good=good, swelling=swelling.getvalue(), picture=bytes(edited), cut=good[:-60], newer=effect_recording(version=2), other=effect_recording(format='x'),
+                     counts=effect_recording(frames=3), text=b'not a zip', locked=bytes(locked), apart=bytes(apart), twice=twice, crooked=broken(2),
+                     range=broken(9999), look=broken(material=5), constant=broken(constants={'size': [1]}), infinite=broken(constants={'rotation': [1e999]}),
+                     still=broken(tracks={}, constants={'position': [0, 0, 0]}), crowd=broken(counts=[1, 2_000_000]),
+                     bounds=effect_recording(bounds=[[1, 1, 1], [0, 0, 0]]), lost=effect_recording(materials=[{'texture': 'gone.png'}]),
+                     clip=effect_recording(reference={**clip, 'columns': 0}), view=effect_recording(reference={**clip, 'camera': None}),
+                     mesh=effect_recording({'good.glb': tiny_glb(), 'link.glb': tiny_glb(buffers=[{'byteLength': 36, 'uri': 'https://example.com/a.bin'}]),
+                                            'image.glb': tiny_glb(images=[{'uri': 'https://example.com/a.png'}]),
+                                            'long.glb': tiny_glb(accessors=[{'bufferView': 0, 'componentType': 5126, 'count': 4, 'type': 'VEC3'}]),
+                                            'many.glb': tiny_glb(nodes=[{'mesh': 0}] * 1000, meshes=[{'primitives': [{'attributes': {'POSITION': 0}}] * 700}]),
+                                            'extended.glb': tiny_glb(extensionsUsed=['KHR_draco_mesh_compression']),
+                                            'wide.png': png((0, 0, 0), dimensions=(9000, 1))}))
+        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/fxrec.js').as_uri()], timeout=20,
+                                input=json.dumps({name: b64encode(data).decode() for name, data in files.items()}).encode(), capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+
+@contextmanager
+def outside_page(body):
+    """A page on another local port. Yields its origin and the list of every other address asked of it."""
+    asked = []
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/':
+                asked.append(self.path)
+            data = body.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        do_POST = do_GET
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', asked
+        finally:
+            server.shutdown()
+            thread.join(1)
+
+
+class EmbeddedHub(HTTPFixture):
+    dashboard = 'http://127.0.0.1:4174'
+    frame = {'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-site'}
+
+    def test_embedding_is_off_until_a_local_origin_is_named(self):
+        _, headers = self.request(APP_PATH)
+        self.assertTrue(headers['Content-Security-Policy'].endswith("frame-ancestors 'none'"))
+        self.request(APP_PATH, headers=self.frame, expected=403)
+
+    def test_only_loopback_origins_with_a_port_are_accepted(self):
+        for origins in ([self.dashboard], ['http://localhost:4174', self.dashboard], []):
+            self.assertEqual(Paths(self.root, {**FIXTURE_CONFIG, 'embed_origins': origins}).embed_origins, origins)
+        for origin in ('*', 'http://127.0.0.1', 'https://127.0.0.1:4174', 'http://example.com:4174', 'http://127.0.0.1:4174/',
+                       'http://127.0.0.1:70000', "http://127.0.0.1:4174 'self'", 'http://127.0.0.1:4174\n', 'http://0.0.0.0:4174', 4174):
+            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, 'embed_origins'):
+                Paths(self.root, {**FIXTURE_CONFIG, 'embed_origins': [origin]})
+        with self.assertRaisesRegex(ValueError, 'embed_origins'):
+            Paths(self.root, {**FIXTURE_CONFIG, 'embed_origins': self.dashboard})
+
+    def test_named_origin_may_frame_the_page_and_still_may_not_call_it(self):
+        with patch.object(self.server.hub.paths, 'embed_origins', [self.dashboard]):
+            _, headers = self.request(APP_PATH, headers=self.frame)
+            self.assertTrue(headers['Content-Security-Policy'].endswith(f'frame-ancestors {self.dashboard}'))
+            _, headers = self.request('/plugin-frame')
+            self.assertTrue(headers['Content-Security-Policy'].endswith(f"frame-ancestors 'self' {self.dashboard}"))
+            self.request('/api/assets', headers=self.frame, expected=403)
+            for headers in ({'Origin': self.dashboard}, {'Sec-Fetch-Site': 'same-site'}):
+                self.request('/api/reviews/batch', 'POST', {'asset_ids': [], 'add_tag': 'x'}, headers, 403)
+
+
 class StaticIntegrity(HTTPFixture):
     def test_resources_and_html_references_are_served(self):
         class References(HTMLParser):
@@ -2308,7 +2838,7 @@ class StaticIntegrity(HTTPFixture):
                 if tag in ('script', 'link') and link.startswith('/'):
                     self.resources.append(link)
 
-        home, _ = self.request('/')
+        home, _ = self.request(APP_PATH)
         parser = References(); parser.feed(home.decode('utf-8')); parser.close()
         self.assertEqual(len(parser.ids), len(set(parser.ids)))
         self.assertEqual(set(parser.targets) - set(parser.ids), set())
@@ -2324,7 +2854,8 @@ class StaticIntegrity(HTTPFixture):
             with self.subTest(script=path.name):
                 script, headers = self.request('/' + path.name)
                 self.assertEqual(headers.get_content_type(), 'text/javascript')
-                self.assertEqual(script, path.read_bytes())
+                if path.name != 'sw.js':  # The server writes the offline words into this one.
+                    self.assertEqual(script, path.read_bytes())
                 for ref in re.findall(r"""['"]\./([\w-]+\.js)['"]""", script.decode('utf-8')):
                     self.request('/' + ref)
 
@@ -2348,6 +2879,28 @@ for (const literal of ['Duplicate.png', 'NotShot (2).png', 'Shot (2).png.bak', '
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the request file labels')
+    def test_request_file_labels_follow_the_kinds_of_the_catalog(self):
+        names = {**{f'x{ext}': 'image' for ext in IMAGE_SOURCES}, 'NoExtension': 'other', 'Dir.v2/README': 'other'}
+        names |= {f'Take.1{ext.upper()}': kind for ext, kind in FILE_KINDS.items()}
+        script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {requestFileLabel} = await import(process.argv[1]);
+const {initLanguage} = await import(new URL('./i18n.js', process.argv[1]));
+globalThis.document = {documentElement: {}, getElementById: () => ({replaceChildren() {}}), querySelectorAll: () => []};
+globalThis.window = new EventTarget();
+globalThis.Option = class {};
+globalThis.fetch = () => new Response(readFileSync(new URL('./locales/ko.json', process.argv[1])));
+await initLanguage(() => 'ko');
+const label = path => String(requestFileLabel(path, 7));
+const expected = {image: '그림 7', audio: '소리 7', video: '영상 7', model: '3D 모델 7', blend: '3D 모델 7', effect: '이펙트 7'};
+for (const [name, kind] of Object.entries(JSON.parse(process.argv[2]))) assert.equal(label(name), expected[kind] ?? '파일 7', name);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/review-round.js').as_uri(), json.dumps(names)],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for the unsaved answer comparison')
     def test_answer_is_unsaved_only_while_it_differs_from_the_stored_review(self):
         module = (HERE / 'static/review-round.js').as_uri()
@@ -2358,10 +2911,10 @@ const shot = {path: 'Review/a.png', kind: 'photo'};
 const stored = {updated_at: 'now', status: 'changes', tags: ['b', 'a'], round_state: {state: 'unsent'},
   choice: {picked: ['B', 'A'], other: 'low', reason: 'why', option_notes: {A: 'note'}, used_precheck: true}};
 const form = {status: 'changes', tags: ['a', 'b'], picked: ['A', 'B'], other: 'low', otherChecked: true,
-  reason: 'why', optionNotes: {A: 'note', B: ''}, attachments: [shot]};
+  reason: 'why', notes: '', optionNotes: {A: 'note', B: ''}, attachments: [shot]};
 assert.equal(unsavedAnswer(stored, form, [shot]), false);
 for (const edit of [{status: 'hold'}, {tags: ['a']}, {picked: ['A']}, {otherChecked: false}, {other: 'high'},
-  {reason: 'why not'}, {optionNotes: {}}, {attachments: []}, {attachments: [{...shot, note: 'side'}]}]) {
+  {reason: 'why not'}, {notes: 'smaller'}, {optionNotes: {}}, {attachments: []}, {attachments: [{...shot, note: 'side'}]}]) {
   assert.equal(unsavedAnswer(stored, {...form, ...edit}, [shot]), true, JSON.stringify(edit));
 }
 assert.equal(unsavedAnswer({...stored, updated_at: undefined}, form, [shot]), true);
@@ -2371,6 +2924,56 @@ assert.equal(unsavedAnswer({...waiting, status: 'unreviewed'}, {...form, status:
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, module],
                                 capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the result rule')
+    def test_form_and_store_suggest_the_same_result_for_a_choice(self):
+        script = r"""
+import assert from 'node:assert/strict';
+const {reviewResult} = await import(process.argv[1]);
+const [options, cases] = JSON.parse(process.argv[2]);
+for (const [picked, optionNotes, otherChecked, text, expected] of cases) {
+  assert.equal(reviewResult(options, {picked, optionNotes, otherChecked, reason: text, notes: text}), expected,
+    JSON.stringify({picked, optionNotes, otherChecked, text}));
+}
+"""
+        for picked, option_notes, other, text, expected in RESULT_CASES:
+            choice = dict(picked=picked, option_notes=option_notes, other='', other_checked=other, reason=text, notes=text)
+            self.assertEqual(review_result(RESULT_OPTIONS, choice), expected, choice)
+        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/review-result.js').as_uri(),
+                                 json.dumps([RESULT_OPTIONS, RESULT_CASES])], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the sound measurements')
+    def test_sound_loudness_and_original_format_come_from_the_file(self):
+        script = r"""
+import assert from 'node:assert/strict';
+const {measureSound, soundFormat} = await import(process.argv[1]);
+const buffer = (channels, length, sample) => {
+  const data = Array.from({length: channels}, () => Float32Array.from({length}, (_, i) => sample(i)));
+  return {numberOfChannels: channels, length, getChannelData: i => data[i]};
+};
+// EBU Tech 3341 case 1: a 1 kHz stereo tone at -23 dBFS reads -23 LUFS.
+const level = 10 ** (-23 / 20), tone = i => level * Math.sin(2 * Math.PI * 1000 * i / 48000);
+const stereo = await measureSound(buffer(2, 48000 * 3 + 777, tone));
+assert.ok(Math.abs(stereo.loudness + 23) < .1, String(stereo.loudness));
+assert.ok(Math.abs(stereo.peak - level) < 1e-4);
+// A mono file plays on both speakers, so matching treats it like the stereo one.
+const mono = await measureSound(buffer(1, 48000 * 3, tone));
+assert.ok(Math.abs(mono.heard - stereo.heard) < .1);
+assert.ok(Number.isFinite((await measureSound(buffer(1, 4800, tone))).loudness), 'shorter than one gating block');
+const silent = await measureSound(buffer(2, 48000, () => 0));
+assert.deepEqual([silent.peak, silent.loudness], [0, -Infinity]);
+const wav = new Uint8Array(44), view = new DataView(wav.buffer);
+const text = (at, value) => [...value].forEach((c, i) => { wav[at + i] = c.charCodeAt(0); });
+text(0, 'RIFF'); text(8, 'WAVEfmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 2, true);
+view.setUint32(24, 44100, true); view.setUint32(28, 264600, true); view.setUint16(32, 6, true); view.setUint16(34, 24, true); text(36, 'data');
+const format = soundFormat(wav.buffer);
+assert.deepEqual([format.rate, format.bits, format.channels], [44100, 24, 2]);
+assert.ok(!soundFormat(new ArrayBuffer(5))?.rate);
+"""
+        result = subprocess.run(['node', '--input-type=module', '-e', script,
+                                 (HERE / 'static/audio-player.js').as_uri()], capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for texture reference checks')
@@ -2448,7 +3051,7 @@ assert.deepEqual(cloned.map(slot => slot.triangles), [4]); // loader clones of o
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
     def test_all_static_js_syntax(self):
-        for path in (HERE / 'static').glob('*.js'):
+        for path in (HERE / 'static').rglob('*.js'):
             with self.subTest(script=path.name):
                 result = subprocess.run(['node', '--input-type=module', '--check'], input=path.read_bytes(),
                                         capture_output=True, timeout=5)
@@ -2481,12 +3084,130 @@ class PreviewBrowser(HTTPFixture):
         self.page = self.browser.new_page(viewport={'width': 1440, 'height': 900}, ignore_https_errors=True, locale='ko-KR')
         self.addCleanup(self.page.close)
         self.errors = []
-        self.page.on('pageerror', lambda error: self.errors.append(str(error)))
+        self.page.on('pageerror', lambda error: self.errors.append(error.stack))
         self.page.on('console', lambda message: self.errors.append(message.text) if message.type == 'error' else None)
+
+    def keep_reasons(self, on=True):
+        """The preference log, which is what puts the reason box in the answer form."""
+        self.server.hub.save_taste_settings({'enabled': on})
+        self.addCleanup(self.server.hub.save_taste_settings, {'enabled': False})
 
     def open_preview(self, path):
         query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?{query}')
+        # The page is loaded before its scripts have started; this button works once the library has opened.
+        self.page.wait_for_selector('#pending:enabled')
+
+    def test_effect_plays_steps_and_hides_emitters(self):
+        from playwright.sync_api import expect
+
+        self.get('/api/assets')
+        path = f'{ALPHA}/Fx/NS_Spark.fxrec'
+        self.addCleanup(fixture(self.root, path, effect_recording()).unlink)
+        self.open_preview(path)
+        page = self.page
+        hud = page.locator('.stats-hud')
+        expect(hud).to_contain_text('/ 2', timeout=30_000)
+        page.locator('.clip-group button').click()
+        scrub = page.locator('.clip-group input[type=range]')
+        for value, shown in (('0', '프레임 1 / 2 · 파티클 3개'), ('0.15', '프레임 2 / 2 · 파티클 4개')):
+            scrub.evaluate('(input, value) => { input.value = value; input.dispatchEvent(new Event("input", {bubbles: true})); }', value)
+            expect(hud).to_have_text(shown)
+        page.locator('.emitter-detail summary').click()
+        page.locator('.emitter-detail input').nth(1).click()
+        expect(hud).to_have_text('프레임 2 / 2 · 파티클 2개')
+        expect(page.locator('.tile-media img')).to_be_visible(timeout=30_000)
+        # The shown frame goes into the review as words and as a picture to draw on.
+        page.get_by_role('button', name='이 프레임을 리뷰 메모에 넣기', exact=True).click()
+        expect(page.locator('#review-panel .review-text textarea')).to_have_value(re.compile(re.escape('[0.15s · 2f]')))
+        page.get_by_role('button', name='이 각도 스케치', exact=True).click()
+        expect(page.locator('#studio-resolution')).to_contain_text('px')
+        page.locator('#studio-viewport').click()
+        with page.expect_response(lambda response: '/api/save-markup?' in response.url) as saved:
+            page.locator('#studio-markup').click()
+        self.assertEqual((saved.value.status, saved.value.json()['attachment']['kind']), (201, '3d_sketch'))
+        self.assertEqual(self.errors, [])
+
+    def test_effect_blends_wraps_and_shows_the_engine_picture(self):
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        self.open_preview(path)
+        dot = {'type': 'sprite', 'facing': 'camera', 'counts': [1, 1], 'constants': {'size': [2, 2]},
+               'tracks': {'position': {'type': 'f32', 'size': 3, 'offset': 0}}}
+        half = png(None, compressed=zlib.compress((b'\0' + b'\xff' * 6 + b'\0' * 6) * 4), dimensions=(4, 4))
+        recording = effect_recording(
+            {'clip.png': png((10, 200, 30), dimensions=(4, 4)), 'half.png': half}, tone='none', bounds=[[-1, -1, -1], [1, 1, 1]],
+            materials=[{'blend': 'opaque', 'color': [.5, .5, .5, 1]}, {'blend': 'modulate', 'color': [.5, .5, .5, 1]}, {'blend': 'opaque', 'texture': 'half.png'},
+                       {'blend': 'modulate', 'color': [.25, .25, .25, .5]}],
+            emitters=[{'name': name, 'renderers': [{**dot, **changes}]} for name, changes in (
+                ('Wall', {'material': 0}), ('Shade', {'material': 1}), ('Tiled', {'material': 2, 'constants': {'size': [2, 2], 'uv_scale': [2, 1]}}),
+                ('Sheet', {'material': 2, 'grid': [2, 1]}), ('Haze', {'material': 3}))],
+            reference={'image': 'clip.png', 'tile': 4, 'columns': 1, 'count': 1, 'every': 1, 'camera': {'position': [0, 0, 4], 'target': [0, 0, 0], 'fov': 40}})
+        pixels = self.page.evaluate("""async source => {
+          const T = await (await import('/model-assets.js')).three(), {readRecording} = await import('/fxrec.js'), {createEffect} = await import('/effect-player.js');
+          const recording = await readRecording(Uint8Array.from(atob(source), c => c.charCodeAt(0)).buffer);
+          const effect = await createEffect(T, recording), canvas = Object.assign(document.createElement('canvas'), {width: 64, height: 64});
+          const renderer = new T.WebGLRenderer({canvas, alpha: false, preserveDrawingBuffer: true});
+          const camera = new T.PerspectiveCamera(20, 1, .1, 100); camera.position.z = 4;
+          const shown = (only, x = 32, background = 0xffffff) => {
+            effect.emitters.forEach((emitter, index) => effect.setEmitter(index, only.includes(emitter.name)));
+            renderer.setClearColor(background, 1); renderer.clear();
+            effect.prepare(0, camera); effect.render(renderer, camera);
+            const gl = renderer.getContext(), rgba = new Uint8Array(4);
+            gl.readPixels(x, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba); return rgba[1];
+          };
+          const result = {wall: shown(['Wall']), shaded: shown(['Wall', 'Shade']), hazy: shown(['Wall', 'Haze']), stage: shown(['Shade']), sheet: shown(['Sheet']),
+            tiled: [2, 20, 44, 62].map(x => shown(['Tiled'], x) > 128)};
+          await effect.loadReference(); effect.showReference = true; result.engine = shown([]);
+          effect.dispose(); renderer.dispose();
+          return result;
+        }""", b64encode(recording).decode())
+        self.assertEqual(self.errors, [])
+        self.assertAlmostEqual(pixels['wall'], 188, delta=2)
+        # Half the light once more, over another particle and over the stage.
+        self.assertAlmostEqual(pixels['shaded'], 137, delta=2)
+        self.assertAlmostEqual(pixels['stage'], 186, delta=3)
+        self.assertAlmostEqual(pixels['hazy'], 165, delta=2)
+        # One picture as a sheet and repeated in the same effect.
+        self.assertGreater(pixels['sheet'], 250)
+        self.assertEqual(pixels['tiled'], [True, False, True, False])
+        self.assertEqual(pixels['engine'], 200)
+
+    def test_sprite_sheet_plays_and_remembers_its_grid(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Renders/Blast_4x2.png'
+        cells = [bytes((20 + 25 * i, 90, 200 - 25 * i, 255)) * 64 for i in range(8)]
+        self.addCleanup(fixture(self.root, path, preview_png(256, 128, b''.join(b''.join(cells[row:row + 4]) * 64 for row in (4, 0)))).unlink)  # preview_png takes the bottom row first
+        self.open_preview(path)
+        page = self.page
+        bar = page.locator('.flipbook-bar')
+        expect(bar.locator('output')).to_contain_text('/ 8')
+        bar.locator('input[type=range]').evaluate('input => { input.value = 5; input.dispatchEvent(new Event("input")); }')
+        expect(bar.locator('output')).to_have_text('6 / 8')
+        self.assertEqual(page.locator('.flipbook-frame').evaluate('canvas => [...canvas.getContext("2d").getImageData(32, 32, 1, 1).data]'), [145, 90, 75, 255])
+        # The sketch holds the shown frame, not the sheet.
+        page.locator('#stage-tools').get_by_role('button', name='스케치', exact=True).click()
+        expect(page.locator('#studio-resolution')).to_have_text('64 × 64 px')
+        page.locator('#image-studio').press('Escape')
+        bar.locator('summary').click()
+        rows = bar.locator('input[type=number]').nth(1)
+        rows.fill('1'); rows.press('Tab')
+        expect(bar.locator('output')).to_have_text('4 / 4')
+        page.reload()
+        expect(bar.locator('output')).to_contain_text('/ 4')
+        # A picture that moves by itself keeps doing so, whatever its name says.
+        moving = f'{ALPHA}/Renders/Loop_2x2.webp'
+        self.addCleanup(fixture(self.root, moving, b64decode(
+            'UklGRogAAABXRUJQVlA4WAoAAAACAAAAPwAAPwAAQU5JTQYAAAAAAAAAAABBTk1GKgAAAAAAAAAAAD8AAD8AAGQAAAJWUDhMEQAAAC8/wA8AB1CPItej/4GI6H8AAEFO'
+            'TUYqAAAAAAAAAAAAPwAAPwAAZAAAAFZQOEwRAAAALz/ADwAHUI96FLn/gYjofwAA')).unlink)
+        with page.expect_response(lambda response: 'Loop_2x2' in response.url and response.status == 206):
+            self.open_preview(moving)
+        page.wait_for_function('() => document.querySelector("#stage-surface img")?.naturalWidth === 64')
+        page.wait_for_timeout(300)
+        expect(bar).to_have_count(0)
+        expect(page.get_by_role('button', name='플립북으로 재생', exact=True)).to_have_count(0)
+        self.assertEqual(self.errors, [])
 
     def test_language_setting_switches_live_and_persists(self):
         from playwright.sync_api import expect
@@ -2753,6 +3474,57 @@ class PreviewBrowser(HTTPFixture):
         expect(document).to_be_hidden()
         expect(grid.locator('.empty')).to_have_count(0)
 
+    def test_sounds_compare_like_images_and_keep_playing_when_stepping(self):
+        from playwright.sync_api import expect
+
+        folder = f'{AUDIO}/Takes'
+        for index, (name, channels) in enumerate((('One.wav', 1), ('Two.wav', 2), ('Three.wav', 1))):
+            path = fixture(self.root, f'{folder}/{name}')
+            with wave.open(str(path), 'wb') as sound:
+                sound.setnchannels(channels); sound.setsampwidth(2); sound.setframerate(48000)
+                sound.writeframes(struct.pack('<h', 4000 * (index + 1)) * 48000 * channels)
+            os.utime(path, (1_700_000_000 - index, 1_700_000_000 - index))
+        page = self.page
+        self.open_preview(f'{folder}/One.wav')
+        tools, dialog = page.locator('#stage-tools'), page.locator('#sound-compare')
+        name = page.locator('.sound-facts strong')
+        compare = tools.locator('.image-compare-control > button').first
+        tile = lambda file: page.locator(f'.file-tile[data-entry$="/{file}"]')
+        expect(page.locator('.sound-facts')).to_contain_text('LUFS')
+        expect(tile('One.wav').locator('.tile-media img')).to_be_visible()
+
+        compare.click()
+        expect(tools.locator('.image-compare-name')).to_have_text('A · One.wav')
+        tile('Two.wav').locator('.tile-open').click()
+        expect(name).to_have_text('Two.wav')
+        compare.click()
+        expect(dialog).to_be_visible()
+        expect(dialog.locator('.sound-head strong')).to_have_text(['One.wav', 'Two.wav'])
+        page.keyboard.press('b')
+        expect(dialog.locator('.sound-head').nth(1)).to_have_attribute('aria-pressed', 'true')
+        page.keyboard.press('Escape')
+        expect(dialog).to_be_hidden()
+        expect(tools.locator('.image-compare-name')).to_be_hidden()
+
+        for file in ('Two.wav', 'Three.wav'):
+            tile(file).get_by_role('checkbox').check()
+        page.locator('#batch-compare').click()
+        expect(dialog.locator('.sound-head strong')).to_have_text(['Two.wav', 'Three.wav'])
+        page.keyboard.press('Escape')
+
+        play = tools.locator('[data-action="play"]')
+        page.locator('#stage-surface .wave-scroll').focus()
+        page.keyboard.press('Space')
+        expect(play).to_have_accessible_name('일시 정지')
+        page.keyboard.press('ArrowDown')
+        expect(name).to_have_text('Three.wav')
+        expect(play).to_have_accessible_name('일시 정지')
+        page.keyboard.press('Space')
+        page.keyboard.press('ArrowUp')
+        expect(name).to_have_text('Two.wav')
+        expect(play).to_have_accessible_name('재생')
+        self.assertEqual(self.errors, [])
+
     def test_blend_timeout_shows_hub_error_and_embedded_preview(self):
         from playwright.sync_api import expect
 
@@ -2777,7 +3549,7 @@ class PreviewBrowser(HTTPFixture):
         for width in (1440, 600):
             self.page.set_viewport_size({'width': width, 'height': 900})
             for label, region, left, close_arrow, open_arrow in (
-                    ('폴더', '폴더와 모음', True, '←', '→'), ('상세', '애셋 상세', False, '→', '←')):
+                    ('폴더', '폴더와 모음', True, '←', '→'), ('상세', '에셋 상세', False, '→', '←')):
                 with self.subTest(width=width, panel=label):
                     panel = self.page.get_by_role('complementary', name=region)
                     close = self.page.get_by_role('button', name=f'{label} 패널 접기')
@@ -2827,14 +3599,14 @@ class PreviewBrowser(HTTPFixture):
             options=[dict(key='A', label=f'{stem * 5} 그대로'), dict(key='B', label='수정')])]))
         self.open_preview(picture)
         left = self.page.get_by_role('complementary', name='폴더와 모음')
-        right = self.page.get_by_role('complementary', name='애셋 상세')
+        right = self.page.get_by_role('complementary', name='에셋 상세')
         pane = self.page.locator('#inspector-review')
 
         def check_review_fits():
             expect(left).to_be_visible()
             expect(right).to_be_visible()
             expect(pane.get_by_role('button', name='리뷰 저장', exact=True)).to_be_visible()
-            expect(pane.get_by_role('button', name='미검토', exact=True)).to_be_in_viewport()
+            expect(pane.get_by_role('button', name='리뷰 저장', exact=True)).to_be_in_viewport()
             self.assertTrue(right.evaluate('(panel) => panel.getBoundingClientRect().right <= innerWidth'))
             self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
             self.assertTrue(pane.evaluate('(panel) => panel.scrollWidth <= panel.clientWidth'))
@@ -2861,6 +3633,108 @@ class PreviewBrowser(HTTPFixture):
         self.assertEqual(check_review_fits(), wide_width)
         self.assertEqual(self.errors, [])
 
+    def test_pressing_a_request_file_opens_plays_switches_and_stops_it(self):
+        from playwright.sync_api import expect
+
+        names = ('One.wav', 'Two.wav', 'Move.glb', 'Still.png', 'Spark.fxrec')
+        one, two, move, still, spark = paths = [f'{ALPHA}/Play/{name}' for name in names]
+        for path, seconds in ((one, 20), (two, 20)):
+            with wave.open(str(fixture(self.root, path)), 'wb') as sound:
+                sound.setnchannels(1); sound.setsampwidth(2); sound.setframerate(8000)
+                sound.writeframes(struct.pack('<h', 3000) * 8000 * seconds)
+        keys = struct.pack('<8f', 0, 5, 0, 0, 0, 0, 1, 0)
+        clip = {'samplers': [{'input': 1, 'output': 2}], 'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'translation'}}]}
+        fixture(self.root, move, tiny_glb(
+            buffers=[{'byteLength': 36}, {'byteLength': 32, 'uri': 'data:application/octet-stream;base64,' + b64encode(keys).decode()}],
+            bufferViews=[{'buffer': 0, 'byteLength': 36}, {'buffer': 1, 'byteLength': 8}, {'buffer': 1, 'byteOffset': 8, 'byteLength': 24}],
+            accessors=[{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0], 'max': [1, 1, 0]},
+                       {'bufferView': 1, 'componentType': 5126, 'count': 2, 'type': 'SCALAR', 'min': [0], 'max': [5]},
+                       {'bufferView': 2, 'componentType': 5126, 'count': 2, 'type': 'VEC3'}],
+            animations=[{'name': 'Rig|Idle', **clip}, {'name': 'Rig|Walk', **clip}]))
+        fixture(self.root, still, png((80, 128, 240)))
+        fixture(self.root, spark, effect_recording(loop=True))
+        self.get('/api/assets')
+        captions = ('낮은 소리', '높은 소리', 'Walk 동작', '', '')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id='Props/Alpha', summary='One.wav 와 비교', question='어느 쪽?',
+            files=[dict(path=path, caption=caption) for path, caption in zip(paths, captions)],
+            options=[dict(key='A', label='Two.wav'), dict(key='B', label='다시')])]))
+        page = self.page
+        self.open_preview(still)
+        page.locator('#review-tab').click()
+        form = page.locator('#review-panel')
+        row = lambda path, where=form: where.locator(f'.request-picture[data-review-picture="{path}"]')
+        stops = page.locator('.request-pictures [data-playing]')
+        playing = lambda path, where=form: expect(row(path, where).locator('[data-playing]')).to_have_count(1)
+        seconds = lambda: float(page.locator('#stage-tools .sound-transport .time').inner_text().split(' ')[0].split(':')[1])
+        expect(form.locator('.request-picture b')).to_have_text(['소리 1', '소리 2', '3D 모델 3', '그림 4', '이펙트 5'])
+        expect(form.locator('.review-prose .picture-chip')).to_have_text('소리 1')
+        expect(stops).to_have_count(0)
+
+        # A row opens and plays, another takes over in the same place, and the one that plays stops.
+        row(one).click()
+        playing(one)
+        expect(page.locator('.sound-facts strong')).to_have_text('One.wav')
+        page.wait_for_timeout(1500)
+        row(two).click()
+        playing(two)
+        expect(stops).to_have_count(1)
+        expect(page.locator('.sound-facts strong')).to_have_text('Two.wav')
+        self.assertLess(seconds(), 1.2, 'another sound starts from its beginning')
+        page.wait_for_timeout(1500)
+        row(two).click()
+        expect(stops).to_have_count(0)
+        self.assertGreater(seconds(), 1.2)
+        row(two).click()
+        playing(two)
+        self.assertLess(seconds(), 1.2)
+
+        # A model plays the clip its caption names, an effect its recording, and a picture silences both.
+        row(move).click()
+        playing(move)
+        expect(stops).to_have_count(1)
+        expect(page.locator('[aria-label="애니메이션 클립"] option:checked')).to_contain_text('Walk')
+        row(move).click()
+        expect(stops).to_have_count(0)
+        page.keyboard.press('5')
+        playing(spark)
+        page.keyboard.press('4')
+        expect(page.locator('#stage-surface img')).to_have_attribute('alt', 'Still.png')
+        expect(stops).to_have_count(0)
+        # The same model opened twice draws its axes again.
+        for _ in range(2):
+            page.keyboard.press('3')
+            playing(move)
+            tips = page.locator('.axis-tip').evaluate_all('tips => tips.map(tip => `${tip.style.left} ${tip.style.top}`)')
+            self.assertEqual(len(set(tips)), 6)
+            page.keyboard.press('4')
+            expect(page.locator('#stage-surface img')).to_have_attribute('alt', 'Still.png')
+        page.keyboard.press('1')
+        playing(one)
+        page.keyboard.press('1')
+        expect(stops).to_have_count(0)
+
+        # A card of the request does the same; opening the request itself stays silent.
+        page.locator(f'.file-tile[data-entry="{two}"] .tile-open').click()
+        playing(two)
+        expect(page.locator(f'.file-tile[data-entry="{two}"]')).to_have_attribute('data-sounding', '')
+        page.locator('#pending').click()
+        strip = page.locator('#review-strip')
+        expect(page.locator('.sound-facts strong')).to_have_text('One.wav')
+        page.wait_for_timeout(300)
+        expect(strip.locator('[data-playing]')).to_have_count(0)
+        row(one, strip).click()
+        playing(one, strip)
+        page.keyboard.press('2')
+        playing(two, strip)
+        # The arrow keys on the sound step through the request, not through the folder behind it.
+        page.locator('#stage-surface .wave-scroll').focus()
+        page.keyboard.press('ArrowUp')
+        playing(one, strip)
+        row(one, strip).click()
+        expect(strip.locator('[data-playing]')).to_have_count(0)
+        self.assertEqual(self.errors, [])
+
     def test_picture_links_and_inbox_keep_unsaved_form_text(self):
         from playwright.sync_api import expect
 
@@ -2877,7 +3751,8 @@ class PreviewBrowser(HTTPFixture):
         self.open_preview(paths[0])
         self.page.locator('#review-tab').click()
         form = self.page.locator('#review-panel')
-        reason = form.locator('textarea[data-choice-field=""]')
+        reason = form.locator('.review-text textarea')
+        form.get_by_role('button', name='+ 메모', exact=True).click()
         reason.fill('아직 안 보낸 답')
         summary = form.locator('.review-prose')
         expect(summary.locator('p')).to_have_count(2)
@@ -2899,13 +3774,18 @@ class PreviewBrowser(HTTPFixture):
         expect(reason).to_have_value('아직 안 보낸 답')
 
         self.page.locator('#pending').click()
-        card = self.page.locator('.inbox-card[data-asset="Props/Alpha"]')
-        inbox_reason = card.locator('textarea[data-choice-field=""]')
-        inbox_reason.fill('대기함에서 작성 중')
-        card.locator('.review-prose').get_by_role('link', name='그림 2').click()
+        strip = self.page.locator('#review-strip')
+        expect(preview).to_have_attribute('alt', 'Front.png')
+        expect(self.page.locator('.queue-row[data-asset="Props/Alpha"] .queue-draft')).to_be_visible()
+        expect(reason).to_have_value('아직 안 보낸 답')
+        summary.get_by_role('link', name='그림 2').click()
         expect(preview).to_have_attribute('alt', 'Side.png')
-        expect(card.get_by_role('button', name='그림 2 각도 2')).to_have_attribute('aria-pressed', 'true')
-        expect(inbox_reason).to_have_value('대기함에서 작성 중')
+        expect(strip.get_by_role('button', name='그림 2 각도 2')).to_have_attribute('aria-pressed', 'true')
+        # A linked picture of another asset shows here too: the request stays on screen.
+        external.click()
+        expect(preview).to_have_attribute('alt', 'Archive_20261223__Past.png')
+        expect(self.page.locator('#review-return')).to_be_hidden()
+        expect(reason).to_have_value('아직 안 보낸 답')
         self.assertEqual(self.errors, [])
 
     def test_delivered_round_keeps_answer_form_visible_but_inert(self):
@@ -2930,9 +3810,11 @@ class PreviewBrowser(HTTPFixture):
         self.page.locator('#review-tab').click()
         inspector = self.page.locator('#review-panel')
         self.page.locator('#pending').click()
-        expect(self.page.locator('.inbox-card', has_text='LockedRound')).to_have_count(0)
+        expect(self.page.locator('#review-empty')).to_have_text('검토하거나 전달할 항목이 없어요.')
+        expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(0)
         self.page.get_by_role('tab', name='전달함').click()
-        delivered = self.page.locator('#pending-cards .handoff-card', has_text='LockedRound')
+        expect(self.page.locator('#pending-cards .queue-row')).to_contain_text('‘둥근 모서리’로 정함')
+        delivered = self.page.locator('#review-sent')
         expect(delivered.get_by_text('둥근 모서리 (선택)', exact=False)).to_contain_text('입구 오른쪽')
         expect(delivered.get_by_role('img', name='AI 추천')).to_be_visible()
         expect(delivered.get_by_role('textbox')).to_have_count(0)
@@ -2942,9 +3824,9 @@ class PreviewBrowser(HTTPFixture):
             form = host.locator('.round-locked[inert]')
             expect(form).to_have_css('filter', 'grayscale(1)')
             expect(form.get_by_text('입구 오른쪽', exact=True)).to_be_visible()
-            expect(form.get_by_text('예전 메모', exact=True)).to_be_visible()
+            expect(form.locator('textarea[data-choice-field=""]')).to_have_value('예전 메모')
             expect(form.locator('input[type=checkbox]').first).to_be_checked()
-            reason = form.locator('textarea[data-choice-field=""]')
+            reason = form.locator('textarea[data-choice-field=":reason"]')
             expect(reason).to_have_value('사진 #1을 참고하세요.')
             self.assertFalse(reason.evaluate('(input) => { input.focus(); return input === document.activeElement; }'))
             expect(form.locator(f'img[src*="{Path(attachment["attachment"]["path"]).name}"]').first).to_be_visible()
@@ -2959,9 +3841,10 @@ class PreviewBrowser(HTTPFixture):
         expect(inspector.locator('textarea[data-choice-field=""]')).to_be_focused()
         self.assertEqual(self.get('/api/review', id=asset_id)['round_state']['state'], 'sent')
 
-    def test_review_choices_and_recommendations_agree_in_both_editors(self):
+    def test_review_choices_and_recommendations_save_as_shown(self):
         from playwright.sync_api import expect
 
+        self.keep_reasons()
         path = f'{ART}/Props/Recommendation/Review.png'
         fixture(self.root, path, png((80, 90, 100)))
         asset_id = 'Props/Recommendation'
@@ -2977,19 +3860,13 @@ class PreviewBrowser(HTTPFixture):
         expect(inspector.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
         expect(inspector.get_by_role('checkbox', name='넓은 바닥')).to_be_checked()
         expect(inspector.get_by_role('img', name='AI 추천')).to_have_count(2)
-        expect(inspector.locator('textarea:visible')).to_have_count(1)
+        expect(inspector.locator('textarea:visible:enabled')).to_have_count(1)
+        expect(inspector.get_by_role('textbox', name='기타 내용')).to_be_disabled()
         expect(inspector.locator('.review-note-preview')).to_have_text(['+ 메모 수정'] * 2)
         expect(inspector.get_by_role('button', name='기타 메모 수정')).to_have_count(0)
         inspector.get_by_role('checkbox', name='기타', exact=True).check()
-        expect(inspector.get_by_role('textbox', name='기타 내용')).to_be_visible()
+        expect(inspector.get_by_role('textbox', name='기타 내용')).to_be_focused()
         inspector.get_by_role('checkbox', name='기타', exact=True).uncheck()
-        self.page.locator('#pending').click()
-        card = self.page.locator('.inbox-card', has_text='Recommendation')
-        expect(card.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
-        expect(card.get_by_role('checkbox', name='넓은 바닥')).to_be_checked()
-        expect(card.get_by_role('img', name='AI 추천')).to_have_count(2)
-        expect(card.locator('textarea:visible')).to_have_count(1)
-        self.page.locator('#pending-close').click()
 
         inspector.get_by_role('checkbox', name='넓은 바닥').uncheck()
         toggle = inspector.get_by_role('button', name='넓은 바닥 메모 수정')
@@ -3006,49 +3883,529 @@ class PreviewBrowser(HTTPFixture):
         memo.press('Enter')
         expect(memo).to_be_hidden()
         expect(toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
-        expect(self.page.locator('#review-save-status')).to_have_text('저장되지 않은 변경')
+        expect(self.page.locator('#review-save-status')).to_have_text('저장 안 됨')
         self.assertNotIn('choice', self.get('/api/review', id=asset_id))
         toggle.click()
         expect(memo).to_have_value(long_line + '\n둘째 줄')
         memo.press('Escape')
         expect(memo).to_be_hidden()
         toggle.click()
-        inspector.get_by_role('textbox', name=re.compile('^이유')).click()
+        inspector.get_by_role('textbox', name='이유', exact=True).click()
         expect(memo).to_be_hidden()
 
         inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
         expect(self.page.locator('#review-save-status')).to_contain_text('저장됨')
-        answer = self.get('/api/review', id=asset_id)['choice']
-        self.assertEqual(answer['picked'], ['A'])
+        saved = self.get('/api/review', id=asset_id)
+        answer = saved['choice']
+        # A remark on the option he did not choose asks for nothing.
+        self.assertEqual((saved['status'], answer['picked']), ('approved', ['A']))
         self.assertEqual(answer['option_notes'], {'B': long_line + '\n둘째 줄'})
 
         self.page.reload()
         self.page.locator('#pending').click()
-        if not card.is_visible():
-            self.page.locator('#ai-tab-inbox').click()
-        expect(card.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
-        expect(card.get_by_role('checkbox', name='넓은 바닥')).not_to_be_checked()
-        inbox_toggle = card.get_by_role('button', name='넓은 바닥 메모 수정')
-        inbox_memo = card.get_by_role('textbox', name='넓은 바닥 메모', include_hidden=True)
-        expect(inbox_memo).to_be_hidden()
-        expect(inbox_toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
-        inbox_toggle.click()
-        expect(inbox_memo).to_have_value(long_line + '\n둘째 줄')
-        inbox_memo.press('Escape')
-        expect(inbox_memo).to_be_hidden()
-        expect(card).to_be_visible()
+        expect(inspector.get_by_role('checkbox', name='둥근 모서리')).to_be_checked()
+        expect(inspector.get_by_role('checkbox', name='넓은 바닥')).not_to_be_checked()
+        expect(memo).to_be_hidden()
+        expect(toggle.locator('.review-note-preview')).to_have_text('+ ' + long_line[:38].rstrip() + '...')
+        toggle.click()
+        expect(memo).to_have_value(long_line + '\n둘째 줄')
+        memo.press('Escape')
+        expect(memo).to_be_hidden()
+        expect(self.page.locator('#review-list')).to_be_visible()
 
-        expect(card.get_by_role('button', name='기타 메모 수정')).to_have_count(0)
-        card.get_by_role('checkbox', name='기타', exact=True).check()
-        card.get_by_role('textbox', name='기타 내용').fill('중간 높이')
-        card.get_by_role('button', name='리뷰 저장', exact=True).click()
-        expect(self.page.locator('#pending-feedback')).to_contain_text('저장 완료')
+        inspector.get_by_role('checkbox', name='기타', exact=True).check()
+        inspector.get_by_role('textbox', name='기타 내용').fill('중간 높이')
+        inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#pending-feedback')).to_have_text('리뷰를 저장했습니다. 기다리던 요청에 모두 답했어요.')
         answer['other'] = '중간 높이'
-        self.assertEqual(self.get('/api/review', id=asset_id)['choice'], answer)
+        saved = self.get('/api/review', id=asset_id)
+        self.assertEqual((saved['status'], saved['choice']), ('changes', answer))
+
+    def queue_pictures(self, *names, **request):
+        """One asset with one picture and a waiting request for each name."""
+        paths = [f'{ART}/Props/{name}/Review.png' for name in names]
+        for index, path in enumerate(paths):
+            fixture(self.root, path, png((80, 40 * index, 100), dimensions=(400, 300)))
+        self.get('/api/assets', refresh=1)
+        self.request('/api/review-inbox', 'POST', dict(items=[
+            dict(asset_id=f'Props/{name}', file=path, **request) for name, path in zip(names, paths)]))
+        return paths
+
+    def queue_row(self, name):
+        return self.page.locator(f'#inbox-cards .queue-row[data-asset="Props/{name}"]')
+
+    def test_a_result_is_only_what_was_pressed_when_there_are_no_options(self):
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        path, = self.queue_pictures('Plain')
+        self.open_preview(path)
+        self.page.locator('#review-tab').click()
+        form = self.page.locator('#review-panel')
+        buttons, pressed = form.locator('.review-buttons button'), form.locator('.review-buttons [aria-pressed="true"]')
+        expect(buttons).to_have_text(['승인', '수정요청', '보류'])
+        expect(form.locator('textarea')).to_have_count(1)
+        reason = form.get_by_role('textbox', name='이유', exact=True)
+        reason.fill('손잡이를 줄여 주세요')
+        expect(pressed).to_have_count(0)
+        form.locator('#save-review').click()
+        expect(form.locator('#review-result')).to_have_text('승인, 수정요청, 보류 중 하나를 골라 주세요.')
+        expect(form.locator('[data-missing]')).to_have_count(1)
+        expect(buttons.first).to_be_focused()
+        self.assertIsNone(self.get('/api/review', id='Props/Plain').get('updated_at'))
+        for name in ('승인', '보류', '수정요청', '수정요청'):
+            form.locator('.review-buttons').get_by_role('button', name=name).click()
+            expect(pressed).to_have_text(name)
+            expect(form.locator('[data-missing]')).to_have_count(0)
+            reason.fill('')
+            reason.fill('손잡이를 줄여 주세요')
+            expect(pressed).to_have_text(name)
+        form.locator('#save-review').click()
+        expect(form.locator('#review-save-status')).to_contain_text('저장됨')
+        saved = self.get('/api/review', id='Props/Plain')
+        self.assertEqual((saved['status'], saved['choice']['reason']), ('changes', '손잡이를 줄여 주세요'))
+        self.assertEqual(self.errors, [])
+
+    def test_an_option_suggests_a_result_until_one_is_pressed(self):
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        path, _ = self.queue_pictures('Choice', 'Own', question='어느 쪽?', options=[
+            dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id='Props/Own', options=[
+            dict(key='A', label='둥근 쪽'), dict(key='none', label='둘 다 아니다')])]))
+        self.open_preview(path)
+        self.page.locator('#review-tab').click()
+        form = self.page.locator('#review-panel')
+        pressed, option = form.locator('.review-buttons [aria-pressed="true"]'), lambda name: form.get_by_role('checkbox', name=name, exact=True)
+        reason, press = form.get_by_role('textbox', name='이유', exact=True), form.locator('.review-buttons button')
+        labels = form.locator('.review-option > label')
+        expect(press).to_have_text(['승인', '수정요청', '보류'])
+        expect(labels).to_have_text(['둥근 쪽', '넓은 쪽', '다 별로예요', '기타'])
+        expect(pressed).to_have_count(0)
+        option('둥근 쪽').check()
+        expect(pressed).to_have_text('승인')
+        reason.fill('모서리만 조금 더 고쳐 주세요')
+        expect(pressed).to_have_text('승인')
+        option('다 별로예요').check()
+        expect(option('둥근 쪽')).not_to_be_checked()
+        expect(pressed).to_have_text('수정요청')
+        option('넓은 쪽').check()
+        expect(option('다 별로예요')).not_to_be_checked()
+        expect(pressed).to_have_text('승인')
+        option('기타').check()
+        expect(pressed).to_have_text('수정요청')
+        option('기타').uncheck()
+        option('넓은 쪽').uncheck()
+        expect(pressed).to_have_count(0)
+        # A pressed result stays whatever is picked or written, and pressing it again changes nothing.
+        for _ in range(2):
+            press.filter(has_text='보류').click()
+            expect(pressed).to_have_text('보류')
+        option('둥근 쪽').check()
+        option('다 별로예요').check()
+        reason.fill('느낌이 달라요')
+        expect(pressed).to_have_text('보류')
+        press.filter(has_text='수정요청').click()
+        form.locator('#save-review').click()
+        expect(form.locator('#review-save-status')).to_contain_text('저장됨')
+        saved = self.get('/api/review', id='Props/Choice')
+        self.assertEqual((saved['status'], saved['choice']['picked'], saved['choice']['reason']),
+                         ('changes', ['none'], '느낌이 달라요'))
+        self.page.reload()
+        self.page.locator('#pending').click()
+        self.queue_row('Choice').locator('.queue-open').click()
+        expect(option('다 별로예요')).to_be_checked()
+        # A request that brings its own "none of these" does not get a second one.
+        self.queue_row('Own').locator('.queue-open').click()
+        expect(labels).to_have_text(['둥근 쪽', '둘 다 아니다', '기타'])
+        option('둘 다 아니다').check()
+        expect(pressed).to_have_text('수정요청')
+        self.assertEqual(self.errors, [])
+
+    def test_older_what_to_fix_text_stays_in_the_form_and_is_delivered(self):
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        self.queue_pictures('Older', question='어느 쪽?', options=[dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        self.request('/api/review', 'POST', dict(asset_id='Props/Older', status='changes', picked=['A'], notes='예전에 적은 고칠 점',
+                     reason='예전 까닭', base_updated_at=self.get('/api/review', id='Props/Older').get('updated_at')))
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FOlder')
+        form = self.page.locator('#review-panel')
+        fix, reason = (form.get_by_role('textbox', name=name, exact=True) for name in ('고칠 점', '이유'))
+        expect(fix).to_have_value('예전에 적은 고칠 점')
+        reason.fill('새 까닭')
+        form.locator('#save-review').click()
+        expect(form.locator('#review-save-status')).to_contain_text('저장됨')
+        saved = self.get('/api/review', id='Props/Older')
+        self.assertEqual((saved['status'], saved['notes'], saved['choice']['reason']), ('changes', '예전에 적은 고칠 점', '새 까닭'))
+        prompt = self.request('/api/ai/send', 'POST', dict(status='inbox_reviewed', dry_run=True))[0]['prompt']
+        self.assertIn('고칠 점: 예전에 적은 고칠 점', prompt)
+        self.assertIn('이유: 새 까닭', prompt)
+        self.assertEqual(self.errors, [])
+
+    def test_the_review_button_says_where_it_goes_and_keeps_its_place(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Button')
+        page = self.page
+        for lang, asks, back, open_text, back_text in (
+                ('ko', '리뷰', '에셋', '리뷰 요청 보기', '에셋으로 돌아가기'),
+                ('en', 'Reviews', 'Assets', 'Open review requests', 'Back to assets')):
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+            page.locator('#hub-settings').click()
+            page.locator('#language-select').select_option(lang)
+            page.keyboard.press('Escape')
+            button, badge = page.locator('#pending:enabled'), page.locator('#pending-badge')
+            expect(button).to_have_accessible_name(re.compile(f'^{open_text} \\('))
+            expect(button).to_have_attribute('title', open_text)
+            self.assertEqual(button.inner_text().strip(), asks)
+            expect(badge).to_have_text('1')
+            box = button.bounding_box()
+            # As wide as the longer of the two short words and no more.
+            face = max(node.bounding_box()['width'] for node in button.locator('>span').all())
+            self.assertLessEqual(box['width'] - face, 21)
+            button.click()
+            expect(button).to_have_accessible_name(back_text)
+            self.assertEqual(button.inner_text().strip(), back)
+            expect(button).to_have_attribute('title', f'{back_text} (Esc)')
+            expect(badge).to_be_hidden()
+            self.assertEqual(button.bounding_box(), box)
+            button.click()
+            expect(page.locator('#review-list')).to_be_hidden()
+            expect(badge).to_be_visible()
+        self.assertEqual(self.errors, [])
+
+    def test_the_form_asks_for_a_reason_only_while_the_preference_log_is_on(self):
+        from playwright.sync_api import expect
+
+        self.assertFalse(self.get('/api/settings/taste')['enabled'])  # What a new install starts with.
+        self.queue_pictures('Fold', question='어느 쪽?', options=[dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        page = self.page
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FFold')
+        form = page.locator('#review-panel')
+        press = lambda name: form.locator('.review-buttons').get_by_role('button', name=name, exact=True).click()
+        reason, fix, memo = (form.get_by_role('textbox', name=name, exact=True) for name in ('이유', '고칠 점', '메모'))
+        add = form.get_by_role('button', name='+ 메모', exact=True)
+        for label in ('다 별로예요', '기타'):
+            expect(add).to_be_visible()
+            expect(fix).to_be_hidden()
+            form.get_by_label(label, exact=True).check()
+            expect(fix).to_be_visible()
+            expect(add).to_be_hidden()
+            form.get_by_label(label, exact=True).uncheck()
+        for name in ('수정요청', '보류'):
+            press(name)
+            expect(fix).to_have_attribute('placeholder', '무엇을 바꾸면 되는지 적어 주세요')
+            press('승인')
+            expect(add).to_be_visible()
+        expect(form).not_to_contain_text('이유')
+        expect(reason).to_have_count(0)
+        add.click()
+        expect(memo).to_be_focused()
+        memo.fill('손잡이를 굵게')
+        press('수정요청')
+        expect(fix).to_have_value('손잡이를 굵게')
+        press('승인')
+        expect(memo).to_have_value('손잡이를 굵게')
+        # Switched on somewhere else, then off again in this window: the open form follows and loses no word.
+        self.keep_reasons()
+        expect(reason).to_be_visible(timeout=12_000)
+        expect(memo).to_have_value('손잡이를 굵게')
+        expect(add).to_have_count(0)
+        reason.fill('잡기 편해요')
+        page.locator('#hub-settings').click()
+        expect(page.locator('#taste-enabled')).to_be_checked()
+        page.locator('#taste-enabled').uncheck()
+        expect(form.get_by_role('button', name='메모 사진 첨부')).to_have_count(1)
+        expect(memo).to_have_value('손잡이를 굵게')
+        expect(reason).to_have_value('잡기 편해요')
+        page.keyboard.press('Escape')
+        reason.fill('')
+        form.locator('#save-review').click()
+        expect(form.locator('#review-save-status')).to_contain_text('저장됨')
+        expect(reason).to_have_count(0)
+        prompt = lambda: self.request('/api/ai/send', 'POST', dict(status='inbox_reviewed', dry_run=True))[0]['prompt']
+        self.assertIn('   메모: 손잡이를 굵게', prompt())
+        press('수정요청')
+        form.locator('#save-review').click()
+        expect(form.locator('#review-save-status')).to_contain_text('저장됨')
+        self.assertIn('   고칠 점: 손잡이를 굵게', prompt())
+        self.assertNotIn('이유:', prompt())
+        self.assertEqual(self.errors, [])
+
+    def test_a_press_in_the_answer_form_moves_nothing_around_it(self):
+        from playwright.sync_api import expect
+
+        request = dict(question='어느 쪽?', options=[dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        page, form = self.page, self.page.locator('#review-panel')
+        for reasons in (False, True):
+            self.keep_reasons(reasons)
+            for width in (1280, 480):
+                for lang in ('ko', 'en'):
+                    with self.subTest(reasons=reasons, width=width, lang=lang):
+                        page.set_viewport_size(dict(width=width, height=900))
+                        page.goto('about:blank')
+                        self.queue_pictures('Still', **request)  # A new request: the last pass left an unsaved answer.
+                        page.goto(f'http://127.0.0.1:{self.server.server_port}/?lang={lang}#inbox=Props%2FStill')
+                        expect(form.locator('.review-buttons')).to_be_visible()
+                        where = lambda: self.tops('.round-form', '.review-buttons, .review-option, .review-option *, .review-choice>*, '
+                                                  '.review-text textarea, .review-extra')
+                        before = where()
+                        form.locator('#save-review').click()
+                        expect(form.locator('#review-result')).not_to_be_empty()
+                        self.assertEqual(where(), before, 'no result yet')
+                        for index in range(form.locator('.review-choice input[type=checkbox]').count()):
+                            for _ in range(2):
+                                form.locator('.review-choice input[type=checkbox]').nth(index).click()
+                                self.assertEqual(where(), before, f'checkbox {index}')
+                        for status in ('approved', 'changes', 'hold', 'approved'):
+                            form.locator(f'button[data-status={status}]').click()
+                            self.assertEqual(where(), before, status)
+                        # An open note on an option stays open while something else is pressed.
+                        form.locator('.review-note-link').first.click()
+                        opened = where()
+                        form.locator('.review-choice input[type=checkbox]').nth(1).click()
+                        form.locator('button[data-status=changes]').click()
+                        self.assertEqual(where(), opened, 'open note')
+        self.assertEqual(self.errors, [])
+
+    def test_choice_and_reason_are_delivered_and_leave_the_list_in_every_window(self):
+        # BUG: an answer saved while no result was pressed was stored unreviewed: "Save and deliver" sent nothing.
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        self.queue_pictures('Answered', 'Later', question='어느 쪽?', options=[
+            dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
+                      cwd=str(self.root), score=160, recommended=True, can_send=True)
+        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as send:
+            url = f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FAnswered'
+            other = self.browser.new_page(viewport={'width': 1440, 'height': 900}, locale='ko-KR')
+            self.addCleanup(other.close)
+            for page in (self.page, other):
+                page.goto(url)
+                expect(page.locator('#inbox-cards .queue-row')).to_have_count(2)
+            form = self.page.locator('#review-panel')
+            expect(self.page.locator('#ai-target')).to_have_value('21')
+            form.get_by_role('checkbox', name='둥근 쪽').check()
+            form.get_by_role('textbox', name='이유').fill('손에 잘 잡혀요')
+            form.get_by_role('button', name='저장하고 바로 전달').click()
+            expect(self.page.locator('#pending-badge')).to_have_text('1')
+            for page in (self.page, other):
+                page.evaluate("dispatchEvent(new Event('focus'))")
+                expect(page.locator('#inbox-cards .queue-row')).to_have_count(1, timeout=20_000)
+                expect(page.locator('#inbox-cards .queue-row')).to_have_attribute('data-asset', 'Props/Later')
+                expect(page.locator('#review-strip strong')).to_have_text('Later')
+            send.assert_called_once()
+            self.assertIn('손에 잘 잡혀요', send.call_args.args[1])
+        saved = self.get('/api/review', id='Props/Answered')
+        self.assertEqual((saved['status'], saved['round_state']['state']), ('approved', 'sent'))
+        self.assertEqual(self.errors, [])
+
+    def test_saving_goes_on_to_the_next_request_and_says_when_none_is_left(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('First', 'Second', 'Third')
+        page = self.page
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FSecond')
+        # BUG: while the next file was read, a press still went to the answer of the request before.
+        page.evaluate("""() => {
+            const read = window.fetch;
+            window.fetch = async (url, options) => {
+                if (String(url).includes('/api/review-picture')) await new Promise(done => setTimeout(done, 400));
+                return read(url, options);
+            };
+        }""")
+        form, title = page.locator('#review-panel'), page.locator('#review-strip strong')
+        onward = page.locator('#review-next')
+        for name, after in (('Second', 'Third'), ('Third', 'First'), ('First', None)):
+            expect(title).to_have_text(name)
+            expect(self.queue_row(name).locator('.queue-open')).to_have_attribute('aria-pressed', 'true')
+            expect(onward).to_be_hidden()
+            form.locator('.review-buttons').get_by_role('button', name='승인').click()
+            form.locator('#save-review').click()
+            # The saved request stays on show, so its saved state is seen; Enter goes on.
+            expect(self.queue_row(name)).to_have_attribute('data-state', 'saved')
+            expect(title).to_have_text(name)
+            if after:
+                expect(onward).to_have_text(f'다음 요청: {after}')
+                expect(onward).to_be_focused()
+                page.keyboard.press('Enter')
+        expect(onward).to_be_hidden()
+        expect(page.locator('#pending-feedback')).to_have_text('리뷰를 저장했습니다. 기다리던 요청에 모두 답했어요.')
+        expect(page.locator('#inbox-count')).to_have_text('남은 0건 · 저장됨 3건')
+        self.assertEqual(self.errors, [])
+
+    def test_saved_and_not_saved_look_different_in_the_list_and_in_the_answer(self):
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        self.queue_pictures('Marked', 'Other', question='어느 쪽?', options=[
+            dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        page = self.page
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FMarked')
+        row, form, pane = self.queue_row('Marked'), page.locator('#review-panel'), page.locator('#inspector-review')
+        status, note = form.locator('#review-save-status'), form.get_by_role('textbox', name='이유', exact=True)
+        color = lambda node: node.evaluate('node => getComputedStyle(node).backgroundColor')
+        plain = color(pane)
+
+        def looks(kind, words):
+            expect(row.locator('.queue-draft')).to_be_visible(visible=kind == 'edited')
+            expect(row.locator('.queue-state')).to_contain_text(words)
+            expect(status).to_contain_text('아직 저장하지 않음' if kind == 'waiting' else words.split(' · ')[0])
+            self.assertEqual(color(pane) != plain, kind == 'saved')
+            expect(row).to_have_css('background-color', color(pane))
+            self.assertEqual(color(self.queue_row('Other')), plain)
+
+        looks('waiting', '새 요청, 답 기다림')
+        form.get_by_role('checkbox', name='둥근 쪽').check()
+        looks('edited', '저장 안 됨')
+        form.get_by_role('checkbox', name='둥근 쪽').uncheck()
+        looks('waiting', '새 요청, 답 기다림')
+        form.get_by_role('checkbox', name='둥근 쪽').check()
+        form.locator('#save-review').click()
+        looks('saved', '저장됨 · ‘둥근 쪽’으로 정함')
+        note.fill('조금 더 작게')
+        looks('edited', '저장 안 됨')
+        note.fill('')
+        looks('saved', '저장됨 · ‘둥근 쪽’으로 정함')
+        note.fill('조금 더 작게')
+        form.locator('.review-buttons').get_by_role('button', name='수정요청').click()
+        note.press('Control+Enter')
+        looks('saved', '저장됨 · ‘둥근 쪽’으로 정하고 고치기')
+        page.reload()
+        looks('saved', '저장됨 · ‘둥근 쪽’으로 정하고 고치기')
+
+        # BUG: older hubs could store a choice without a result. It reads as not saved, and one save repairs it.
+        store = self.root / STORE
+        reviews = json.loads(store.read_text(encoding='utf-8'))
+        stored = reviews['Props/Marked']
+        stored['status'] = 'unreviewed'
+        stored.pop('answered_at', None)
+        stored['review_request'].pop('reviewed_at', None)
+        store.write_text(json.dumps(reviews, ensure_ascii=False), encoding='utf-8')
+        page.reload()
+        looks('edited', '저장 안 됨')
+        expect(form.locator('.review-buttons [aria-pressed="true"]')).to_have_text('승인')
+        form.locator('#save-review').click()
+        looks('saved', '저장됨 · ‘둥근 쪽’으로 정함')
+        self.assertEqual(self.errors, [])
+
+    def test_leaving_the_review_returns_to_the_same_place(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Queued')
+        folder = f'{ALPHA}/Many'
+        for index in range(60):
+            fixture(self.root, f'{folder}/Shot_{index:02}.png', png((index * 4, 90, 100), dimensions=(400, 300)))
+        page, workspace, grid = self.page, self.page.locator('#workspace'), self.page.locator('#grid')
+        self.open_preview(f'{folder}/Shot_50.png')
+        preview = page.locator('#stage-surface img')
+        expect(preview).to_have_attribute('alt', 'Shot_50.png')
+        left = page.get_by_role('separator', name='폴더 패널 너비')
+        width = lambda: page.locator('#inspector').bounding_box()['width']
+        left.press('ArrowRight')
+        library, inspector = page.locator('#library-panel').bounding_box()['width'], width()
+        zoom = page.locator('#stage-surface').bounding_box()
+        page.mouse.move(zoom['x'] + 60, zoom['y'] + 60)
+        page.mouse.wheel(0, -300)
+        grid.evaluate('node => { node.scrollTop = 300; }')
+        looked = preview.evaluate('node => node.getAttribute("style")')
+        address = page.url
+
+        for leave in (lambda: page.keyboard.press('Escape'), page.locator('#pending').click, page.locator('#pending-close').click):
+            page.locator('#pending').click()
+            expect(preview).to_have_attribute('alt', 'Review.png')
+            expect(page).to_have_url(re.compile(r'#inbox=Props%2FQueued$'))
+            expect(page.locator('#library-panel')).to_be_hidden()
+            left.press('ArrowRight')
+            page.locator('.review-note-add').click()
+            page.keyboard.press('Escape')
+            expect(workspace).to_have_attribute('data-mode', 'review')
+            leave()
+            expect(preview).to_have_attribute('alt', 'Shot_50.png')
+            expect(page).to_have_url(address)
+            expect(page.locator('#info-tab')).to_have_attribute('aria-pressed', 'true')
+            self.assertEqual((page.locator('#library-panel').bounding_box()['width'], width()), (library, inspector))
+            self.assertEqual(grid.evaluate('node => node.scrollTop'), 300)
+            page.wait_for_function('style => document.querySelector("#stage-surface img").getAttribute("style") === style', arg=looked)
+
+        # Each mode keeps its own widths, and a file picked behind the review ends it.
+        page.locator('#pending').click()
+        expect(preview).to_have_attribute('alt', 'Review.png')
+        self.assertNotEqual(page.locator('#review-list').bounding_box()['width'], library)
+        page.get_by_role('button', name='Queued', exact=True).click()
+        expect(page.locator('#library-panel')).to_be_visible()
+        expect(page.locator('#breadcrumb')).to_contain_text('Queued')
+        self.assertEqual(self.errors, [])
+
+    def test_unsaved_answers_survive_switching_leaving_and_a_reload(self):
+        from playwright.sync_api import expect
+
+        self.keep_reasons()
+        self.queue_pictures('One', 'Two', question='어느 쪽?', options=[
+            dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        page = self.page
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FOne')
+        form = page.locator('#review-panel')
+        fix = form.get_by_role('textbox', name='이유', exact=True)
+        form.get_by_role('checkbox', name='넓은 쪽').check()
+        fix.fill('색을 맞춰 주세요')
+        form.locator('.review-buttons').get_by_role('button', name='수정요청').click()
+
+        def kept(name):
+            expect(page.locator('#review-strip strong')).to_have_text(name)
+            expect(form.get_by_role('checkbox', name='넓은 쪽')).to_be_checked(checked=name == 'One')
+            expect(fix).to_have_value('색을 맞춰 주세요' if name == 'One' else '')
+            expect(self.queue_row('One').locator('.queue-draft')).to_be_visible()
+            expect(self.queue_row('Two').locator('.queue-draft')).to_be_hidden()
+
+        kept('One')
+        for name in ('Two', 'One'):
+            self.queue_row(name).locator('.queue-open').click()
+            kept(name)
+        page.locator('#pending-close').click()
+        expect(page.locator('#review-list')).to_be_hidden()
+        page.locator('#pending').click()
+        self.queue_row('One').locator('.queue-open').click()
+        kept('One')
+        page.reload()
+        kept('One')
+        expect(form.locator('.review-buttons [aria-pressed="true"]')).to_have_text('수정요청')
+        form.locator('#save-review').click()
+        expect(self.queue_row('One').locator('.queue-draft')).to_be_hidden()
+        page.reload()
+        expect(self.queue_row('One')).to_have_attribute('data-state', 'saved')
+        saved = self.get('/api/review', id='Props/One')
+        self.assertEqual((saved['status'], saved['choice']['reason'], saved['choice']['picked']), ('changes', '색을 맞춰 주세요', ['B']))
+        self.assertEqual(self.errors, [])
+
+    def test_narrow_review_stacks_the_list_the_stage_and_the_answer(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Narrow')
+        page = self.page
+        for width in (900, 480):
+            page.set_viewport_size({'width': width, 'height': 800})
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            expect(page.locator('#review-strip strong')).to_have_text('Narrow')
+            expect(page.locator('#stage-surface img')).to_have_attribute('alt', 'Review.png')
+            boxes = page.evaluate("() => ['#review-list', '#stage-frame', '#review-strip', '#inspector']"
+                                  ".map(part => document.querySelector(part).getBoundingClientRect().toJSON())")
+            for above, below in zip(boxes, boxes[1:]):
+                self.assertLessEqual(above['bottom'], below['top'] + 1)
+            self.assertEqual({round(box['width']) for box in (boxes[0], boxes[3])}, {round(boxes[1]['width'])})
+            # The buttons stay in reach while the answer is scrolled.
+            page.locator('.review-note-add').click()
+            expect(page.locator('#save-review')).to_be_in_viewport(ratio=1)
+            self.assertLessEqual(page.evaluate('document.documentElement.scrollWidth'), width)
+        self.assertEqual(self.errors, [])
 
     def test_approval_saves_untouched_and_explicitly_unchecked_recommendations(self):
         from playwright.sync_api import expect
 
+        self.keep_reasons()
         options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
         for name in ('Prechecked', 'Unchecked'):
             fixture(self.root, f'{ART}/Props/{name}/Review.png', png((80, 90, 100)))
@@ -3061,23 +4418,28 @@ class PreviewBrowser(HTTPFixture):
         self.page.locator('#review-tab').click()
         inspector = self.page.locator('#review-panel')
         expect(inspector.get_by_role('checkbox', name='추천안')).to_be_checked()
-        inspector.locator('button[data-status="approved"]').click()
         inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
         expect(self.page.locator('#review-save-status')).to_contain_text('저장됨')
-        accepted = self.get('/api/review', id='Props/Prechecked')['choice']
-        self.assertEqual((accepted['picked'], accepted['used_precheck']), (['ga'], True))
+        saved = self.get('/api/review', id='Props/Prechecked')
+        accepted = saved['choice']
+        self.assertEqual((saved['status'], accepted['picked'], accepted['used_precheck']), ('approved', ['ga'], True))
 
         self.page.locator('#pending').click()
-        card = self.page.locator('.inbox-card', has_text='Unchecked')
-        recommended = card.get_by_role('checkbox', name='추천안')
+        self.queue_row('Unchecked').locator('.queue-open').click()
+        expect(self.page.locator('#review-strip strong')).to_have_text('Unchecked')
+        recommended = inspector.get_by_role('checkbox', name='추천안')
         expect(recommended).to_be_checked()
         recommended.uncheck()
-        card.locator('button[data-status="approved"]').click()
-        card.get_by_role('button', name='리뷰 저장', exact=True).click()
-        expect(self.page.locator('#pending-feedback')).to_contain_text('저장 완료')
-        empty = self.get('/api/review', id='Props/Unchecked')['choice']
-        self.assertEqual(empty['picked'], [])
-        self.assertFalse(empty.get('used_precheck', False))
+        inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#review-result')).to_have_text('승인, 수정요청, 보류 중 하나를 골라 주세요.')
+        self.assertEqual(self.get('/api/review', id='Props/Unchecked')['status'], 'unreviewed')
+        inspector.get_by_role('textbox', name='이유', exact=True).fill('둘 다 어두워요')
+        inspector.locator('.review-buttons').get_by_role('button', name='수정요청').click()
+        inspector.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(self.page.locator('#pending-feedback')).to_contain_text('기다리던 요청에 모두 답했어요.')
+        saved = self.get('/api/review', id='Props/Unchecked')
+        self.assertEqual((saved['status'], saved['choice']['picked']), ('changes', []))
+        self.assertFalse(saved['choice'].get('used_precheck', False))
 
     def test_kind_and_search_filters_keep_only_matching_folder_ancestors(self):
         from playwright.sync_api import expect
@@ -3108,9 +4470,10 @@ class PreviewBrowser(HTTPFixture):
         expect(folder(inner)).not_to_be_visible()
         expect(tree(inner)).not_to_be_visible()
 
-    def test_review_opens_delivery_dialog_before_sending(self):
+    def test_a_review_without_a_request_is_delivered_from_the_review_mode(self):
         from playwright.sync_api import expect
 
+        self.keep_reasons()
         path = f'{ART}/Props/Delivery/Review.png'
         image = fixture(self.root, path, preview_png(8, 8, bytes((44, 108, 96, 255)) * 64))
         self.page.set_default_timeout(6000)
@@ -3120,21 +4483,23 @@ class PreviewBrowser(HTTPFixture):
             self.open_preview(path)
             self.page.locator('#review-tab').click()
             statuses = self.page.locator('.review-buttons button')
-            expect(statuses).to_have_text(['수정요청', '승인', '보류', '미검토'])
-            reason = self.page.locator('#review-panel textarea[data-choice-field=""]')
-            reason.fill('빛 방향 변경')
-            expect(statuses.first).to_have_attribute('aria-pressed', 'true')
-            reason.press('Control+Enter')
+            expect(statuses).to_have_text(['승인', '수정요청', '보류'])
+            fix = self.page.locator('#review-panel .review-text textarea')
+            fix.fill('빛 방향 변경')
+            statuses.nth(1).click()
+            expect(statuses.nth(1)).to_have_attribute('aria-pressed', 'true')
+            fix.press('Control+Enter')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('#review-save-status')).to_have_text('저장됨 · AI 전달 대기 1건')
 
             self.page.locator('#pending').click()
-            expect(self.page.locator('#pending-dialog')).to_be_visible()
+            expect(self.page.locator('#review-list')).to_be_visible()
             expect(self.page.locator('#ai-connection-message')).to_contain_text('연결된 AI가 없어요')
             expect(self.page.locator('#ai-target')).to_be_disabled()
             expect(self.page.locator('#inbox-send')).to_be_disabled()
             expect(self.page.locator('#inbox-copy-prompt')).to_be_enabled()
-            expect(self.page.locator('#inbox-cards').get_by_role('textbox')).to_have_value('빛 방향 변경')
+            expect(self.queue_row('Delivery')).to_have_attribute('data-state', 'saved')
+            expect(fix).to_have_value('빛 방향 변경')
             discovery.return_value = [target]
             self.page.locator('#ai-refresh').click()
             expect(self.page.locator('#ai-target')).to_have_value('21')
@@ -3145,35 +4510,34 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'\[mcp_servers\.game-asset-hub\]'))
             self.page.locator('#hub-settings').click()
             self.page.locator('#pending').click()
-            expect(self.page.locator('#pending-dialog')).to_be_visible()
-            expect(self.page.locator('#inbox-cards').get_by_role('textbox')).to_have_value('빛 방향 변경')
+            expect(self.page.locator('#inbox-send')).to_be_enabled()
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             send.assert_not_called()
 
             self.page.get_by_role('button', name='AI에 전달', exact=True).click()
             expect(self.page.locator('#pending-feedback')).to_have_text('"Local AI"로 리뷰 1건을 바로 전달했어요!')
             expect(self.page.locator('#pending-badge')).to_be_hidden()
+            expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(0)
             self.page.locator('#pending-close').click()
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], '21')
             self.assertIn('빛 방향 변경', send.call_args.args[1])
 
             self.page.get_by_role('button', name='답변 고치기').click()
-            statuses.last.click()
+            statuses.nth(0).click()
             self.page.locator('#save-review').click()
-            expect(statuses.last).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#toast')).to_have_text('리뷰를 저장했습니다.')
             with self.page.expect_file_chooser() as chooser:
-                self.page.get_by_role('button', name='이유 (한 줄이면 충분해요) 사진 첨부', exact=True).click()
+                self.page.get_by_role('button', name='이유 사진 첨부', exact=True).click()
             chooser.value.set_files(str(image))
-            expect(statuses.first).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('.attachment-chips img')).to_be_visible()
             expect(self.page.locator('.attachment-chips .attachment-ref')).to_have_text('#1')
-            expect(reason).to_have_value(re.compile(r'#1'))
+            expect(fix).to_have_value(re.compile(r'#1'))
+            expect(statuses.nth(0)).to_have_attribute('aria-pressed', 'true')
             self.page.locator('#review-attachment-strip .attachment-remove').click()
             expect(self.page.locator('.attachment-chips img')).to_have_count(0)
-            expect(reason).not_to_have_value(re.compile(r'#1'))
+            expect(fix).not_to_have_value(re.compile(r'#1'))
             self.assertEqual(self.get('/api/asset', id='Props/Delivery')['review']['markups'], [])
         self.assertEqual(self.errors, [])
 
@@ -3225,48 +4589,25 @@ class PreviewBrowser(HTTPFixture):
         other = dict(primary, id='22', label='Alternate AI', tab='Other', recommended=False)
         with patch.object(AIBridge, 'targets', return_value=[primary, other]) as targets:
             self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
-            panel = self.page.locator('#pending-dialog')
             target = self.page.locator('#ai-target')
-            card = panel.locator('[data-asset="Props/Alpha"]')
-            opener = self.page.locator('#pending')
-            opener.click()
+            alpha, beta = self.queue_row('Alpha'), self.queue_row('Beta')
+            self.page.locator('#pending').click()
             expect(target).to_have_value('21')
             expect(target.locator('[value="21"]')).to_contain_text('(추천)')
-            expect(panel.get_by_role('button', name='찾아가기', exact=True)).to_have_count(0)
-            expect(card.locator('.review-prose')).to_have_text('실루엣 확인 부탁')
-            thumb = card.locator('.inbox-thumb')
-            thumb.hover()
-            expect(thumb.locator('.picture-thumb-image')).to_have_css('filter', 'brightness(0.55) blur(1px)')
-            expect(thumb.locator('svg')).to_have_css('opacity', '1')
-            thumb.click()
-            expect(panel).to_be_hidden()
-            expect(self.page.locator('#breadcrumb')).to_contain_text('Renders')
+            expect(alpha.locator('.queue-line')).to_have_text('실루엣 확인 부탁')
+            expect(alpha.get_by_role('button')).to_have_count(2)
+            expect(alpha.locator('img')).to_be_visible()
+            expect(beta.locator('span.picture-thumb-image')).to_be_visible()
+            alpha.locator('.queue-open').press('Space')
+            expect(self.page.locator('#stage-surface img')).to_have_attribute('alt', 'Alpha.png')
+            beta.locator('.queue-open').press('Enter')
+            expect(self.page.locator('#stage-surface')).to_contain_text('No thumbnail')
 
-            opener.click()
-            card.locator('.inbox-path').click()
-            expect(panel).to_be_hidden()
-            expect(self.page.locator('#breadcrumb')).to_contain_text('Renders')
-
-            opener.click()
-            thumb.press('Tab')
-            self.page.keyboard.press('Shift+Tab')
-            expect(thumb.locator('svg')).to_have_css('opacity', '1')
-            thumb.press('Space')
-            expect(panel).to_be_hidden()
-
-            opener.click()
-            placeholder = panel.locator('[data-asset="Props/Beta"] .inbox-thumb')
-            expect(placeholder.locator('span.picture-thumb-image')).to_be_visible()
-            placeholder.hover()
-            expect(placeholder.locator('svg')).to_have_css('opacity', '1')
-            placeholder.press('Enter')
-            expect(self.page.locator('#breadcrumb')).to_contain_text('Beta')
-
-            opener.click()
             target.select_option('22')
             targets.return_value = [primary, dict(other, id='99', label='Renamed AI')]
             self.page.reload()
-            opener.click()
+            expect(beta.locator('.queue-open')).to_have_attribute('aria-pressed', 'true')
+            expect(self.page.locator('#stage-surface')).to_contain_text('No thumbnail')
             expect(target).to_have_value('99')
 
             targets.return_value = [primary]
@@ -3304,7 +4645,7 @@ class PreviewBrowser(HTTPFixture):
         expect(notice).to_be_visible()
         expect(notice).to_contain_text('허브가 다시 시작됐어요.')
 
-    def test_review_dialog_list_failures_replace_loading_and_can_be_retried(self):
+    def test_review_list_failures_replace_loading_and_can_be_retried(self):
         from playwright.sync_api import expect
 
         def fail_once(endpoint):
@@ -3320,17 +4661,20 @@ class PreviewBrowser(HTTPFixture):
         expect(self.page.locator('#inbox-copy-prompt')).to_be_disabled()
         expect(self.page.get_by_text('raw service error')).to_have_count(0)
         self.page.locator('#inbox-retry').click()
-        expect(self.page.locator('#inbox-count')).to_have_text('검토하거나 전달할 항목이 없어요.')
+        expect(self.page.locator('#review-empty')).to_have_text('검토하거나 전달할 항목이 없어요.')
+        expect(self.page.locator('#inbox-count')).to_have_text('')
         expect(self.page.locator('#inbox-retry')).to_be_hidden()
         self.page.get_by_role('tab', name='전달함').click()
         expect(self.page.locator('#pending-count')).to_have_text('전달함을 불러오지 못했어요.')
         self.page.locator('#delivery-retry').click()
-        expect(self.page.locator('#pending-count')).to_have_text('아직 AI에 전달한 리뷰가 없어요.')
+        expect(self.page.locator('#review-empty')).to_have_text('아직 AI에 전달한 리뷰가 없어요.')
+        expect(self.page.locator('#pending-count')).to_have_text('')
         expect(self.page.locator('#delivery-retry')).to_be_hidden()
 
     def test_review_inbox_shows_queued_assets_and_sends_only_reviewed_subset(self):
         from playwright.sync_api import expect
 
+        self.keep_reasons()
         alpha_img = f'{ALPHA}/Renders/Alpha.png'
         beta_img = f'{BETA}/Renders/Beta.png'
         alpha_file = fixture(self.root, alpha_img, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
@@ -3345,50 +4689,55 @@ class PreviewBrowser(HTTPFixture):
         with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as send:
             self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
             expect(self.page.locator('#pending-badge')).to_have_text('2')
-            # Clicking the unified button when waiting items exist opens the inbox tab directly without sending.
+            # The button opens the requests without sending anything.
             self.page.locator('#pending').click()
-            expect(self.page.locator('#pending-dialog')).to_be_visible()
             expect(self.page.locator('#ai-tab-inbox')).to_have_attribute('aria-selected', 'true')
-            expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(2)
-            alpha_card = self.page.locator('#inbox-cards .inbox-card', has_text='Alpha')
-            note = alpha_card.locator('textarea')
-            # Sketching from the card leaves the dialog, and saving the sketch returns to it with #1 in the kept text.
+            expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(2)
+            self.queue_row('Alpha').locator('.queue-open').click()
+            expect(self.page.locator('#review-strip strong')).to_have_text('Alpha')
+            expect(self.page.locator('#stage-surface img')).to_have_attribute('alt', 'Alpha.png')
+            form = self.page.locator('#review-panel')
+            note = form.get_by_role('textbox', name='이유', exact=True)
+            # A sketch started from an answer field goes back to it, with #1 in the kept text.
             note.fill('손잡이')
-            alpha_card.get_by_role('button', name='이유 (한 줄이면 충분해요) 스케치', exact=True).click()
-            expect(self.page.locator('#pending-dialog')).to_be_hidden()
+            form.get_by_role('button', name='이유 스케치', exact=True).click()
             self.page.wait_for_function("() => document.querySelector('#studio-resolution').textContent === '12 × 12 px'")
             self.page.locator('#studio-viewport').click()
             self.page.locator('#studio-markup').click()
             expect(self.page.locator('#image-studio')).to_be_hidden()
-            expect(self.page.locator('#pending-dialog')).to_be_visible()
-            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1'])
+            expect(form.locator('.attachment-ref')).to_have_text(['#1'])
             expect(note).to_have_value('손잡이 #1 ')
             note.fill('앞부분  뒷부분')
             note.evaluate("el => { el.focus(); el.setSelectionRange(4, 4); }")
             with self.page.expect_file_chooser() as chooser:
-                alpha_card.get_by_role('button', name='이유 (한 줄이면 충분해요) 사진 첨부', exact=True).click()
+                form.get_by_role('button', name='이유 사진 첨부', exact=True).click()
             chooser.value.set_files([str(alpha_file), str(beta_file)])
-            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2', '#3'])
+            expect(form.locator('.attachment-ref')).to_have_text(['#1', '#2', '#3'])
             expect(note).to_have_value('앞부분 #2 #3 뒷부분')
-            alpha_card.locator('.attachment-ref').first.click()
+            form.locator('.attachment-ref').first.click()
             expect(note).to_have_value('앞부분 #2 #3 #1 뒷부분')
             # × on the second preview drops #2 from the text and renumbers #3 to #2.
-            alpha_card.locator('.attachment-remove').nth(1).click()
-            expect(alpha_card.locator('.attachment-ref')).to_have_text(['#1', '#2'])
+            form.locator('.attachment-remove').nth(1).click()
+            expect(form.locator('.attachment-ref')).to_have_text(['#1', '#2'])
             expect(note).to_have_value('앞부분 #2 #1 뒷부분')
-            alpha_card.get_by_role('button', name='승인', exact=True).click()
+            form.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
             note.fill('#1 비율 좋고 #2 색감 참고!')
-            alpha_card.get_by_role('button', name='리뷰 저장', exact=True).click()
-            expect(self.page.locator('#inbox-count')).to_have_text('미확인 1건 · 검토 완료 1건')
+            form.get_by_role('button', name='리뷰 저장', exact=True).click()
+            expect(self.page.locator('#review-next')).to_have_text('다음 요청: Beta')
+            expect(self.page.locator('#inbox-count')).to_have_text('남은 1건 · 저장됨 1건')
             expect(self.page.locator('#pending-badge')).to_have_text('2')
             self.page.locator('#inbox-send').click()
             expect(self.page.locator('#pending-badge')).to_have_text('1')
             expect(self.page.locator('#ai-mode-tabs').get_by_role('tab')).to_have_text(['검토 대기', '전달함'])
-            expect(self.page.locator('#inbox-cards .inbox-card')).to_have_count(1)
+            expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(1)
             expect(self.page.locator('#inbox-cards')).to_contain_text('Beta')
             self.page.get_by_role('tab', name='전달함').click()
-            expect(self.page.locator('#pending-cards .handoff-card')).to_have_count(1)
-            expect(self.page.locator('#pending-cards')).to_contain_text('Alpha')
+            expect(self.page.locator('#pending-cards .queue-row')).to_have_count(1)
+            expect(self.page.locator('#review-sent')).to_contain_text('#1 비율 좋고 #2 색감 참고!')
+            # The mode, its view and the delivered answer come back after a reload.
+            self.page.reload()
+            expect(self.page.locator('#pending-cards .queue-row')).to_contain_text('Alpha')
+            expect(self.page.locator('#review-sent')).to_be_visible()
             send.assert_called_once()
             self.assertIn('Alpha', send.call_args.args[1])
             self.assertIn('[#1]', send.call_args.args[1])
@@ -3434,7 +4783,7 @@ class PreviewBrowser(HTTPFixture):
         self.assertGreaterEqual(menu_button['y'], badge['y'] + badge['height'])
         self.assertAlmostEqual(menu_button['x'] + menu_button['width'], badge['x'] + badge['width'], delta=2)
         trigger.click()
-        menu = self.page.get_by_role('menu', name='애셋 동작')
+        menu = self.page.get_by_role('menu', name='에셋 동작')
         expect(menu.get_by_role('menuitem').first).to_be_visible()
         expect(trigger).to_have_attribute('aria-expanded', 'true')
         trigger.click()
@@ -3477,7 +4826,7 @@ class PreviewBrowser(HTTPFixture):
         self.open_preview(model)
         expect(self.page.locator('.stats-hud')).to_contain_text('삼각형 1')
         self.page.get_by_role('button', name='Surface.obj 동작', exact=True).click()
-        menu = self.page.get_by_role('menu', name='애셋 동작')
+        menu = self.page.get_by_role('menu', name='에셋 동작')
         expect(menu.get_by_role('menuitem')).to_have_text([
             '파일 열기', '탐색기에서 폴더 열기', '절대 경로 복사', '저장소 상대 경로 복사', 'PNG 캡처',
         ])
@@ -3731,7 +5080,7 @@ class PreviewBrowser(HTTPFixture):
         }""")
         self.assertGreater(point['gutter'], 0)
         center = self.page.get_by_role('main')
-        right = self.page.get_by_role('complementary', name='애셋 상세')
+        right = self.page.get_by_role('complementary', name='에셋 상세')
         rail = self.page.get_by_role('complementary', name='폴더와 모음')
         divider = self.page.get_by_role('separator', name='상세 패널 너비')
         left_divider = self.page.get_by_role('separator', name='폴더 패널 너비').bounding_box()
@@ -3801,6 +5150,520 @@ class PreviewBrowser(HTTPFixture):
                 self.assertEqual(self.errors, [])
 
 
+    def test_settings_link_to_the_preference_page_only_when_one_is_set(self):
+        from playwright.sync_api import expect
+
+        page, link = self.page, self.page.locator('#taste-link')
+        for address in ('', 'http://127.0.0.1:4174/#taste'):
+            with patch.object(self.server.hub.paths, 'taste_url', address):
+                page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+                page.locator('#hub-settings').click()
+                expect(page.locator('#taste-enabled')).to_be_enabled()
+                expect(link).to_be_visible(visible=bool(address))
+        expect(link).to_have_text('취향 화면 열기')
+        expect(link).to_have_attribute('href', address)
+        link.scroll_into_view_if_needed()
+        self.snapshot('settings-preference-link')
+        self.assertEqual(self.errors, [])
+
+    def test_start_parameters_hold_for_one_page_load(self):
+        from playwright.sync_api import expect
+
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        page = self.page
+        shown = """() => [document.documentElement.lang, document.documentElement.dataset.theme,
+            document.getElementById('library-panel').hidden, document.getElementById('inspector').hidden]"""
+        saved = """() => ['language', 'theme', 'panel-left', 'panel-right'].map(key => localStorage.getItem('asset-hub-' + key))"""
+
+        def start(**query):
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/?' + urlencode({'folder': f'{ALPHA}/Renders', 'file': path, **query}))
+            expect(page.locator('#stage-surface img')).to_be_visible()
+            return page.evaluate(shown)
+
+        self.assertEqual(start(lang='ja', theme='light', folders='0', details='0'), ['ja', 'light', True, True])
+        self.assertEqual(page.evaluate(saved), [None] * 4)
+        self.assertEqual(start(), ['ko', 'dark', False, False])
+        self.assertEqual(start(lang='xx', theme='none', folders='no', details=''), ['ko', 'dark', False, False])
+        # What the user picks on such a page is saved as always.
+        start(lang='zh', theme='light', folders='0')
+        page.locator('#left-tab').click()
+        page.locator('#hub-settings').click()
+        page.locator('#theme-select').select_option('midnight')
+        self.assertEqual(page.evaluate(saved), [None, 'midnight', 'true', None])
+        self.assertEqual(start(theme='light'), ['ko', 'light', False, False])
+        self.assertEqual(start(), ['ko', 'midnight', False, False])
+        self.assertEqual(self.errors, [])
+
+    def reset_plugins(self):
+        def clear():
+            for row in self.get('/api/plugins')['plugins']:
+                self.request('/api/plugins/' + ('disable' if row['bundled'] else 'remove'), 'POST', {'id': row['id']})
+            (self.root / STATE / 'plugins.json').unlink(missing_ok=True)
+        clear()
+        self.addCleanup(clear)
+
+    def add_plugin(self, code, on=True, **changes):
+        self.request('/api/plugins/install?replace=1', 'POST', zipped(plugin(code, **changes)),
+                     {'Content-Type': 'application/zip'}, 201)
+        key = changes.get('id', 'sample')
+        if on:
+            row, = (row for row in self.get('/api/plugins')['plugins'] if row['id'] == key)
+            self.request('/api/plugins/enable', 'POST', {'id': key, 'fingerprint': row['fingerprint']})
+
+    def snapshot(self, name):
+        if folder := os.environ.get('ASSETHUB_SCREENSHOTS'):
+            self.page.screenshot(path=Path(folder) / f'{name}.png')
+
+    def test_plugin_is_installed_allowed_used_set_turned_off_and_removed(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Textures/T_Small.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(8, 6)))
+        page = self.page
+        self.open_preview(path)
+        expect(page.locator('#stage-surface img')).to_be_visible()
+        page.locator('#hub-settings').click()
+        row = page.locator('.plugin-row[data-plugin="texture-check"]')
+        expect(row.locator('.chip')).to_have_text('예제')
+        self.assertEqual(page.locator('.plugin-row[data-state=on]').count(), 0)
+        folder = HERE / 'static/plugins/texture-check'
+        page.locator('#plugin-zip').set_input_files(dict(name='texture-check.zip', mimeType='application/zip', buffer=zipped(
+            {'texture-check/' + file.name: file.read_bytes() for file in folder.iterdir()})))
+        expect(page.locator('#plugin-feedback')).to_have_text('텍스처 검사 플러그인을 설치했습니다. 켜기 전까지는 꺼져 있습니다.')
+        expect(row.locator('.chip')).to_have_count(0)
+        self.snapshot('settings-plugins')
+
+        switch = row.get_by_role('switch', name='텍스처 검사')
+        switch.click()
+        ask = page.locator('#plugin-about')
+        expect(ask).to_contain_text('사용한 파일의 내용 읽기')
+        expect(ask).to_contain_text('만든 사람이 적은 이유: 검사 결과를 글자로 복사합니다.')
+        expect(switch).not_to_be_checked()
+        self.assertEqual(page.locator('.plugin-panels iframe').count(), 0)
+        self.snapshot('settings-plugin-permissions')
+        ask.get_by_role('button', name='허용하고 켜기').click()
+        expect(row).to_have_attribute('data-state', 'on')
+        panel = page.frame_locator('.plugin-panels iframe')
+        expect(panel.locator('body')).to_contain_text('크기: 8 × 6')
+        expect(panel.locator('.bad')).to_have_text('✕ 2의 거듭제곱')
+
+        row.get_by_role('button', name='텍스처 검사 자세히').click()
+        page.locator('#plugin-texture-check-max_size').scroll_into_view_if_needed()
+        self.snapshot('settings-plugin-options')
+        ask.get_by_label('2의 거듭제곱').uncheck()
+        expect(panel.locator('.ok')).to_have_text('✓ 4096 이하')
+        expect(panel.locator('.bad')).to_have_count(0)
+        ask.get_by_label('이름 접두어').fill('SM_')
+        ask.get_by_label('이름 접두어').press('Tab')
+        expect(panel.locator('.bad')).to_have_text('✕ SM_ 접두어')
+        page.keyboard.press('Escape')
+        expect(ask).to_be_hidden()
+        expect(page.locator('#settings-menu')).to_be_visible()
+        expect(row.locator('.plugin-more')).to_be_focused()
+        page.keyboard.press('Escape')
+        expect(page.locator('#settings-menu')).to_be_hidden()
+        page.locator('.plugin-panels').scroll_into_view_if_needed()
+        self.snapshot('plugin-panel')
+
+        page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        tile = page.locator(f'[data-entry="{path}"]')
+        tile.locator('.tile-open').click(button='right')
+        page.get_by_role('menuitem', name='텍스처 검사 결과 복사').click()
+        expect(page.locator('#toast')).to_have_text('텍스처 검사 플러그인이 클립보드에 복사했습니다.')
+        self.assertEqual(page.evaluate('navigator.clipboard.readText()'), f'{path}\t8 × 6\tSM_ 접두어')
+
+        tile.locator('.batch-checkbox').check()
+        page.locator('#batch-plugins').get_by_role('button', name='텍스처 검사').click()
+        report = page.frame_locator('#plugin-dialog iframe')
+        expect(report.locator('body')).to_contain_text('문제가 있는 텍스처: 1 / 1')
+        report.get_by_role('button', name='texture-check 태그 붙이기').click()
+        expect(report.get_by_role('button', name='태그를 붙임')).to_be_visible()
+        self.snapshot('plugin-batch-dialog')
+        self.assertEqual(json.loads((self.root / STORE).read_text(encoding='utf-8'))['Props/Alpha']['tags'], ['texture-check'])
+        report.get_by_role('button', name='T_Small.png').press('Escape')
+        expect(page.locator('#plugin-dialog')).to_be_hidden()
+
+        page.locator('#hub-settings').click()
+        switch.click()
+        expect(row).to_have_attribute('data-state', 'off')
+        expect(page.locator('.plugin-panels iframe')).to_have_count(0)
+        expect(page.locator('#batch-plugins button')).to_have_count(0)
+        # Allowed before, so it turns on again without a question.
+        switch.click()
+        expect(row).to_have_attribute('data-state', 'on')
+        expect(ask).to_be_hidden()
+        expect(panel.locator('body')).to_contain_text('크기: 8 × 6')
+        row.get_by_role('button', name='텍스처 검사 자세히').click()
+        page.once('dialog', lambda dialog: dialog.dismiss())
+        remove = ask.get_by_role('button', name='텍스처 검사 제거')
+        remove.click()
+        expect(row.locator('.chip')).to_have_count(0)
+        page.once('dialog', lambda dialog: dialog.accept())
+        remove.click()
+        # Only the bundled example with the same id is left.
+        expect(row.locator('.chip')).to_have_text('예제')
+        self.assertEqual(self.errors, [])
+
+    def test_starter_files_from_settings_make_a_working_plugin(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        page = self.page
+        self.open_preview(path)
+        page.locator('#hub-settings').click()
+        page.locator('#plugin-new summary').click()
+        page.locator('#plugin-new-id').fill('my-tool')
+        page.locator('#plugin-new-name').fill('내 도구')
+        page.locator('#plugin-create button').click()
+        folder = self.root / STATE / 'plugins/my-tool'
+        expect(page.locator('#plugin-feedback')).to_have_text(f'시작 파일을 만들었습니다: {folder}')
+        row = page.locator('.plugin-row[data-plugin="my-tool"]')
+        switch = row.get_by_role('switch', name='내 도구')
+        switch.click()
+        page.get_by_role('button', name='취소').click()
+        expect(switch).to_be_focused()
+        switch.click()
+        page.locator('#plugin-about').get_by_role('button', name='허용하고 켜기').click()
+        expect(switch).to_be_checked()
+        expect(switch).to_be_focused()
+        panel = page.frame_locator('.plugin-panels iframe')
+        expect(panel.locator('body')).to_contain_text('Front.png: 0.9 KB')
+        # Editing a file asks again, as the guide says.
+        script = folder / 'main.js'
+        script.write_text(script.read_text(encoding='utf-8').replace('Copy path', 'Copy it'), encoding='utf-8')
+        page.locator('#plugins-reload').click()
+        expect(row).to_have_attribute('data-state', 'changed')
+        expect(page.locator('.plugin-panels iframe')).to_have_count(0)
+        switch.click()
+        page.locator('#plugin-about').get_by_role('button', name='허용하고 켜기').click()
+        expect(panel.get_by_role('button', name='Copy it')).to_be_visible()
+        page.locator('#language-select').select_option('ja')
+        expect(row.locator('.plugin-more')).to_have_text('詳細')
+        page.locator('#language-select').select_option('')
+        self.assertEqual(self.errors, [])
+
+    def test_viewer_plugin_previews_a_new_file_type_and_saves_a_sheet(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Export/Blink.aseprite'
+        fixture(self.root, path, aseprite([(255, 0, 0, 255), (0, 0, 255, 255), (0, 255, 0, 255)]))
+        page = self.page
+        self.open_preview(path)
+        expect(page.locator('#stage-surface')).to_contain_text('미리보기')
+        page.locator('#hub-settings').click()
+        row = page.locator('.plugin-row[data-plugin="aseprite-preview"]')
+        row.get_by_role('switch').click()
+        page.locator('#plugin-about').get_by_role('button', name='허용하고 켜기').click()
+        view = page.frame_locator('#stage-surface iframe')
+        expect(view.locator('footer')).to_contain_text('/ 3 · 4 × 4')
+        page.keyboard.press('Escape')
+        view.get_by_role('button', name='일시정지').click()
+        slider = view.get_by_role('slider', name='프레임')
+        for key, color in (('Home', [255, 0, 0, 255]), ('ArrowRight', [0, 0, 255, 255]), ('End', [0, 255, 0, 255])):
+            slider.press(key)
+            self.assertEqual(view.locator('canvas').evaluate(
+                'canvas => [...canvas.getContext("2d").getImageData(1, 1, 1, 1).data]'), color)
+        self.snapshot('plugin-viewer')
+        page.locator('[data-action=large]').first.click()
+        expect(view.locator('footer')).to_contain_text('/ 3 · 4 × 4')
+        view.get_by_role('slider', name='프레임').press('Escape')
+        expect(page.locator('#model-dialog')).to_be_hidden()
+        page.locator(f'[data-entry="{path}"] .tile-open').click(button='right')
+        with page.expect_download() as download:
+            page.get_by_role('menuitem', name='PNG 스프라이트 시트로 저장').click()
+        self.assertEqual(download.value.suggested_filename, 'Blink-sheet.png')
+        self.assertEqual(struct.unpack('>II', Path(download.value.path()).read_bytes()[16:24]), (12, 4))
+        self.assertEqual(self.errors, [])
+        # A cel that unpacks to more than its own size is refused, not filled into memory.
+        path = f'{ALPHA}/Export/Bomb.aseprite'
+        fixture(self.root, path, aseprite([(255, 0, 0, 255)], extra=bytes(2**20)))
+        self.open_preview(path)
+        expect(page.locator('#stage-surface .plugin-error')).to_contain_text('The file is damaged')
+
+    def test_broken_plugins_show_their_error_and_leave_the_hub_working(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        broken = fixture(self.root, f'{STATE}/plugins/bad-manifest/plugin.json', b'{"id": "bad-manifest"}')
+        self.assertTrue(broken.is_file())
+        self.add_plugin(b'export default {panel() { throw new Error("boom"); }};', id='thrower', name='Thrower')
+        self.add_plugin(b'export default {panel() { return new Promise(() => { setTimeout(() => { nothing.here; }, 50); }); }};',
+                        id='late', name='Late')
+        self.add_plugin(b'this is not JavaScript', id='syntax', name='Syntax')
+        self.add_plugin(b'export default {panel(hub) { document.body.textContent = hub.text({en: "fine", ko: "\xec\x9e\x98 \xeb\x90\xa8"}); }};',
+                        id='works', name='Works')
+        page = self.page
+        self.open_preview(path)
+        expect(page.locator('#stage-surface img')).to_be_visible()
+        expect(page.locator('.plugin-panels .plugin-error')).to_have_count(3)
+        expect(page.locator('.plugin-panels')).to_contain_text('Thrower 플러그인이 멈췄습니다: boom')
+        expect(page.frame_locator('.plugin-panels iframe').locator('body')).to_have_text('잘 됨')
+        page.locator('#hub-settings').click()
+        bad = page.locator('.plugin-row[data-plugin="bad-manifest"]')
+        expect(bad.locator('.plugin-line')).to_have_text('plugin.json의 “name” 항목을 확인해 주세요.')
+        expect(bad.locator('.plugin-state')).to_have_text('오류')
+        expect(bad.get_by_role('switch')).to_be_disabled()
+        failed = page.locator('.plugin-row[data-plugin=thrower]')
+        expect(failed.locator('.plugin-state')).to_have_text('오류')
+        failed.locator('.plugin-more').click()
+        expect(page.locator('#plugin-about .banner')).to_contain_text('boom')
+        page.keyboard.press('Escape')
+        page.locator('.plugin-row[data-plugin=thrower]').scroll_into_view_if_needed()
+        self.snapshot('settings-plugin-errors')
+        page.keyboard.press('Escape')
+        # The page goes on: another file opens and a review is saved.
+        other = f'{ALPHA}/Renders/Back.png'
+        fixture(self.root, other, png((1, 2, 3), dimensions=(20, 20)))
+        self.open_preview(other)
+        page.locator('#review-tab').click()
+        page.locator('#review-panel button[data-status="approved"]').click()
+        page.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(page.locator('#review-save-status')).to_contain_text('저장됨')
+
+    def tops(self, container, selector):
+        """Where each element stands in its container, to the pixel, whatever is scrolled."""
+        return self.page.locator(container).evaluate("""(box, selector) => {
+          const top = box.getBoundingClientRect().top - box.scrollTop;
+          return [...box.querySelectorAll(selector)].filter(node => node.checkVisibility() && !node.closest('dialog'))
+            .map((node, index) => [`${index} ${node.id || node.className || node.tagName}`, Math.round(node.getBoundingClientRect().top - top)])
+            .concat([['height', box.scrollHeight]]);
+        }""", selector)
+
+    def test_a_switch_in_the_settings_moves_nothing_around_it(self):
+        # BUG: turning a plugin on opened its permissions inside the list and pushed everything below it.
+        from playwright.sync_api import expect
+
+        code = b'export default {panel() {}};'
+        for width in (1280, 480):
+            for lang in ('ko', 'en'):
+                with self.subTest(width=width, lang=lang):
+                    self.reset_plugins()
+                    self.add_plugin(code, on=False, id='long-one', name='A plugin with a name far longer than its row can show',
+                                    description='A long description. ' * 9, permissions={'files': 'Reads the file ' * 6},
+                                    settings=[dict(key='size', type='number', label='Size', default=2)])
+                    self.add_plugin(code, id='second', name='Second')
+                    page = self.page
+                    page.set_viewport_size(dict(width=width, height=800))
+                    page.goto(f'http://127.0.0.1:{self.server.server_port}/?lang={lang}')
+                    page.wait_for_selector('#pending:enabled')
+                    page.locator('#hub-settings').click()
+                    expect(page.locator('#taste-enabled')).to_be_enabled()
+                    dialog, row = page.locator('#plugin-about'), page.locator('.plugin-row[data-plugin=long-one]')
+                    switch = row.get_by_role('switch')
+                    expect(row).to_be_visible()
+                    page.locator('#language-issues').evaluate('node => document.fonts.ready')
+                    where = lambda: self.tops('#settings-menu', '.settings-row, .plugin-row, .plugin-row *, h3, summary, .settings-tools, .settings-link')
+                    before = where()
+
+                    def same(what):
+                        after = where()
+                        if after != before:
+                            self.fail(f'{what}: {[pair for pair in zip(before, after) if pair[0] != pair[1]][:4]}')
+                    switch.click()
+                    expect(dialog).to_be_visible()
+                    expect(switch).not_to_be_checked()
+                    same('question')
+                    page.keyboard.press('Escape')
+                    expect(dialog).to_be_hidden()
+                    expect(switch).to_be_focused()
+                    expect(switch).not_to_be_checked()
+                    for state in ('on', 'off', 'on'):
+                        switch.click()
+                        if dialog.is_visible():
+                            dialog.locator('.primary').click()
+                        expect(row).to_have_attribute('data-state', state)
+                        expect(dialog).to_be_hidden()
+                        same(f'plugin {state}')
+                    row.locator('.plugin-more').click()
+                    expect(dialog.locator('#plugin-long-one-size')).to_be_visible()
+                    same('details')
+                    page.locator('#plugin-about-close').click()
+                    for box in ('#taste-enabled', '#auto-refresh'):
+                        for _ in range(2):
+                            page.locator(box).click()
+                            expect(page.locator('#taste-enabled')).to_be_enabled()
+                            same(box)
+                    snow = page.locator('#snow-falling')
+                    for name in ('christmas', 'dark'):
+                        page.locator('#theme-select').select_option(name)
+                        expect(snow).to_be_enabled(enabled=name == 'christmas')
+                        same(f'theme {name}')
+                    self.assertEqual(self.errors, [])
+
+    def slow_plugin(self):
+        """Install a plugin that saves a file 20 seconds after its menu action; return what starts it in a page."""
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        self.add_plugin(b'export default {actions: {async save(hub) { await hub.notify("started"); '
+                        b'await new Promise(done => setTimeout(done, 20000)); await hub.download("late.txt", "x"); }}};',
+                        id='slow', name='Slow', permissions={'download': 'Saves'},
+                        contributes={'actions': [{'id': 'save', 'label': 'Save late'}]})
+
+        def start(page):
+            page.clock.install()
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/?' +
+                      urlencode({'folder': path.rsplit('/', 1)[0], 'file': path}))
+            page.locator(f'[data-entry="{path}"] .tile-open').click(button='right')
+            page.get_by_role('menuitem', name='Save late').click()
+            expect(page.locator('#toast')).to_have_text('Slow: started')
+        return start
+
+    def turn_off_slow(self, page):
+        page.locator('#hub-settings').click()
+        page.locator('.plugin-row[data-plugin=slow]').get_by_role('switch').click()
+
+    def test_plugin_turned_off_while_it_works_gets_nothing_more(self):
+        from playwright.sync_api import expect
+
+        start = self.slow_plugin()
+        page, downloads = self.page, []
+        page.on('download', lambda item: downloads.append(item.suggested_filename))
+        start(page)
+        with page.expect_download():
+            page.clock.fast_forward(21000)
+        expect(page.locator('iframe')).to_have_count(0)
+        start(page)
+        self.turn_off_slow(page)
+        expect(page.locator('#toast')).to_have_text('Slow 플러그인이 멈췄습니다: 꺼져 있는 플러그인입니다.')
+        self.assertEqual(page.locator('iframe').count(), 0)
+        page.clock.fast_forward(21000)
+        page.wait_for_timeout(300)
+        self.assertEqual(downloads, ['late.txt'])
+        self.assertEqual(self.errors, [])
+
+    def test_plugin_turned_off_in_another_window_gets_nothing_more(self):
+        from playwright.sync_api import expect
+
+        start, stopped = self.slow_plugin(), 'Slow 플러그인이 멈췄습니다: 꺼져 있는 플러그인입니다.'
+        context = self.browser.new_context(viewport={'width': 1440, 'height': 900}, locale='ko-KR')
+        self.addCleanup(context.close)
+        here, beside, downloads = context.new_page(), context.new_page(), []
+        here.on('download', lambda item: downloads.append(item.suggested_filename))
+        # Another browser: nothing tells this window, so the server has to refuse.
+        start(here)
+        self.open_preview(f'{ALPHA}/Renders/Front.png')
+        self.turn_off_slow(self.page)
+        expect(self.page.locator('.plugin-row[data-plugin=slow]')).to_have_attribute('data-state', 'off')
+        self.assertEqual(here.locator('iframe').count(), 1)
+        here.clock.fast_forward(21000)
+        expect(here.locator('#toast')).to_have_text(stopped)
+        expect(here.locator('iframe')).to_have_count(0)
+        # Another window of the same browser: it stops at once.
+        row = self.get('/api/plugins')['plugins'][0]
+        self.request('/api/plugins/enable', 'POST', {'id': row['id'], 'fingerprint': row['fingerprint']})
+        beside.goto(f'http://127.0.0.1:{self.server.server_port}/')
+        start(here)
+        self.turn_off_slow(beside)
+        expect(here.locator('#toast')).to_have_text(stopped)
+        expect(here.locator('iframe')).to_have_count(0)
+        here.wait_for_timeout(300)
+        self.assertEqual(downloads, [])
+
+    def test_plugin_that_never_starts_or_finishes_is_stopped(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        self.add_plugin(b'await new Promise(() => {}); export default {panel() {}};', id='never-loads', name='Loads')
+        self.add_plugin(b'export default {panel() { document.body.textContent = "waiting"; return new Promise(() => {}); }};',
+                        id='never-ends', name='Ends')
+        self.add_plugin(b'export default {panel() { document.body.textContent = "fine"; }};', id='works', name='Works')
+        page = self.page
+        page.clock.install()
+        self.open_preview(path)
+        frames, errors = page.locator('.plugin-panels iframe'), page.locator('.plugin-panels .plugin-error')
+        expect(frames).to_have_count(3)
+        expect(page.frame_locator('.plugin-panels iframe[title=Works]').locator('body')).to_have_text('fine')
+        expect(page.frame_locator('.plugin-panels iframe[title=Ends]').locator('body')).to_have_text('waiting')
+        expect(errors).to_have_count(0)
+        page.clock.fast_forward(11000)
+        expect(errors).to_have_text(['Loads 플러그인이 멈췄습니다: 제시간에 응답하지 않았습니다.'])
+        page.clock.fast_forward(61000)
+        expect(errors).to_have_count(2)
+        expect(frames).to_have_count(1)
+        expect(page.frame_locator('.plugin-panels iframe').locator('body')).to_have_text('fine')
+        self.assertEqual(self.errors, [])
+
+    def test_plugin_frame_cannot_reach_the_hub_or_another_origin(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        with outside_page('') as (outside, asked):
+            code = """
+export default {async panel(hub, context) {
+  const outside = '%s', tries = {
+    hub: () => fetch(new URL('/api/assets', document.baseURI)), fetch: () => fetch(outside + '/fetch'),
+    beacon: () => { if (!navigator.sendBeacon(outside + '/beacon', 'x')) throw 0; },
+    script: () => import(outside + '/script.js'), parent: () => parent.document.title, storage: () => localStorage.length,
+    socket: () => new Promise((resolve, reject) => { const s = new WebSocket(outside.replace('http', 'ws')); s.onopen = resolve; s.onerror = reject; }),
+    image: () => new Promise((resolve, reject) => { const i = new Image(); i.onload = resolve; i.onerror = reject; i.src = outside + '/image.png'; }),
+    frame: () => new Promise((resolve, reject) => { const f = document.createElement('iframe'); f.src = outside + '/frame'; document.body.append(f); setTimeout(reject, 300); }),
+    top: () => { top.location = outside + '/top'; }, popup: () => { if (!open(outside + '/popup')) throw 0; },
+    file: () => hub.readFile(context.file), tag: () => hub.addTag(context.assets[0].id, 'x'), other: () => hub.open('Outside.png'),
+  }, open_ = [];
+  for (const [name, run] of Object.entries(tries)) { try { await run(); open_.push(name); } catch {} }
+  document.body.textContent = 'got: ' + open_.join(' ');
+  if (hub.settings.leave) location = outside + '/leave?' + encodeURIComponent(context.file);
+}};""" % outside
+            settings = [dict(key='leave', type='boolean', label='Leave', default=False)]
+            self.add_plugin(code.encode(), settings=settings)
+            page = self.page
+            self.open_preview(path)
+            frame = page.frame_locator('.plugin-panels iframe')
+            expect(frame.locator('body')).to_contain_text('got:')
+            # sendBeacon reports that it queued the request; the policy still stops it, as the log below shows.
+            self.assertIn(frame.locator('body').inner_text().split(':')[1].split(), ([], ['beacon'], ['top'], ['beacon', 'top']))
+            self.assertIn('folder=', page.url)
+            self.request('/api/plugins/settings', 'POST', dict(id='sample', values={'leave': True}))
+            page.reload()
+            expect(page.locator('.plugin-panels .plugin-error')).to_contain_text('다른 페이지를 열려고 했습니다.')
+            self.assertEqual(asked, [])
+
+    def test_hub_reviews_and_plugins_work_inside_an_allowed_page(self):
+        from playwright.sync_api import expect
+
+        self.reset_plugins()
+        path = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, path, png((54, 76, 108), dimensions=(420, 260)))
+        query = urlencode({'folder': path.rsplit('/', 1)[0], 'file': path})
+        self.request('/api/plugins/disable', 'POST', {'id': 'texture-check'})
+        page = self.page
+        address = f'http://127.0.0.1:{self.server.server_port}/?{query}'
+        frame = f'<iframe id="hub" src="{address.replace("&", "&amp;")}" style="width:1400px;height:860px"></iframe>'
+        with outside_page(frame) as (outside, _):
+            page.goto(outside)
+            page.wait_for_timeout(500)
+            self.assertEqual(page.frame_locator('#hub').locator('#stage-surface').count(), 0)
+            with patch.object(self.server.hub.paths, 'embed_origins', [outside]):
+                page.goto(outside)
+                hub = page.frame_locator('#hub')
+                expect(hub.locator('#stage-surface img')).to_be_visible()
+                hub.locator('#review-tab').click()
+                hub.locator('#review-panel button[data-status="approved"]').click()
+                hub.get_by_role('button', name='리뷰 저장', exact=True).click()
+                expect(hub.locator('#review-save-status')).to_contain_text('저장됨')
+                self.assertEqual(json.loads((self.root / STORE).read_text(encoding='utf-8'))['Props/Alpha']['status'], 'approved')
+                hub.locator('#hub-settings').click()
+                row = hub.locator('.plugin-row[data-plugin="texture-check"]')
+                row.get_by_role('switch').click()
+                hub.locator('#plugin-about').get_by_role('button', name='허용하고 켜기').click()
+                expect(hub.frame_locator('.plugin-panels iframe').locator('body')).to_contain_text('크기: 420 × 260')
+                self.snapshot('embedded-hub')
+
+
 class ProjectAndCLI(unittest.TestCase):
     def start(self, cwd, *args):
         # Match Ctrl+C without requiring a Windows console.
@@ -3837,6 +5700,22 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual(response.status, expected, data)
             return json.loads(data) if response.getheader('Content-Type').startswith('application/json') else data
 
+    def test_embed_origin_and_no_plugins_options(self):
+        root = self.temp()
+        connection, _ = self.start(root, '--dir', str(root), '--embed-origin', 'http://127.0.0.1:4174',
+                                   '--embed-origin', 'http://localhost:4175', '--no-plugins')
+        with closing(connection):
+            connection.request('GET', '/')
+            with connection.getresponse() as response:
+                response.read()
+                self.assertTrue(response.getheader('Content-Security-Policy').endswith(
+                    'frame-ancestors http://127.0.0.1:4174 http://localhost:4175'))
+            self.assertTrue(self.fetch(connection, '/api/plugins')['disabled'])
+        result = subprocess.run([sys.executable, '-B', str(HERE / 'server.py'), '--no-browser', '--port', '0', '--dir', str(root),
+                                 '--embed-origin', 'http://example.com:4174'], cwd=root, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'embed_origins', result.stderr)
+
     # Tier 1: standalone mode scopes reads to the selected folder and writes state to its default directory.
     def test_dir_mode_catalog_reviews_and_hidden_folders_without_config(self):
         cwd = self.temp()
@@ -3848,9 +5727,9 @@ class ProjectAndCLI(unittest.TestCase):
         connection, startup = self.start(cwd, '--dir', str(root))
         with closing(connection):
             self.assertIn('GameAssetHub:', startup)
-            self.assertIn(b'id="inspector"', self.fetch(connection, '/'))
+            self.assertIn(b'id="inspector"', self.fetch(connection, APP_PATH))
             self.assertEqual(self.fetch(connection, '/api/config'), {
-                'title': 'GameAssetHub', 'engine': None, 'markup_prefix': '.assethub/markups/'})
+                'title': 'GameAssetHub', 'engine': None, 'markup_prefix': '.assethub/markups/', 'project': project_identity(root.resolve())})
             catalog = self.fetch(connection, '/api/assets')
             self.assertEqual([asset['id'] for asset in catalog['assets']], ['Props/Bench'])
             self.assertNotIn('engine_sync', catalog)
@@ -3953,7 +5832,8 @@ class ProjectAndCLI(unittest.TestCase):
         connection, _ = self.start(cwd, '--dir', str(root), '--title', 'Lighting', '--state-dir', str(state))
         with closing(connection):
             self.assertEqual(self.fetch(connection, '/api/config'), {
-                'title': 'Lighting', 'engine': None, 'markup_prefix': '.assethub/markups/'})
+                'title': 'Lighting', 'engine': None, 'markup_prefix': '.assethub/markups/',
+                'project': project_identity(root.resolve(), state_dir=state.resolve())})
             pixels = png((10, 20, 30))
             item = self.fetch(connection, '/api/save-markup?asset_id=Props%2FLamp&kind=reference', pixels,
                               mime='image/png', expected=201)['attachment']
@@ -4263,6 +6143,8 @@ class TasteExport(HTTPFixture):
         super().setUpClass()
         fixture(cls.root, cls.request_picture, png((20, 40, 60)))
         fixture(cls.root, cls.reference_picture, png((60, 40, 20)))
+        cls.sound = f'{AUDIO}/Hits/Metal/Hit.WAV'
+        fixture(cls.root, cls.sound, b'RIFF-test')
 
     def setUp(self):
         self.state = self.root / STATE
@@ -4297,7 +6179,7 @@ class TasteExport(HTTPFixture):
         self.assertEqual((logged['at'], logged['id'], logged['reason']), (at, f'hub:{self.alpha}:{at}', reason))
 
     def test_default_off_opt_in_and_opt_out_append_only(self):
-        self.assertEqual(self.get(self.endpoint), dict(enabled=False, folder='', default_folder=str(self.state)))
+        self.assertEqual(self.get(self.endpoint), dict(enabled=False, folder='', default_folder=str(self.state), url=''))
         before = self.save(reason='Off: initial answer')
         self.assertFalse(self.log.exists())
         self.assertFalse((self.state / f'{self.local_day(before)}.md').exists())
@@ -4340,6 +6222,23 @@ class TasteExport(HTTPFixture):
         last = self.save(base_updated_at=next_answer['updated_at'], reason='Off: later answer')
         self.assertEqual(last['choice']['reason'], 'Off: later answer')
         self.assertEqual({path: path.read_bytes() for path in before_files}, before_files)
+
+    def test_reviewed_sound_is_logged_as_a_sound(self):
+        self.addCleanup(self.log.unlink, missing_ok=True)
+        self.request(self.endpoint, 'POST', dict(enabled=True))
+        for asset, reason, file in (('SourceAudio/Hits', 'Too sharp', self.sound), (self.alpha, 'Good shape', self.request_picture)):
+            self.request('/api/review', 'POST', dict(asset_id=asset, status='changes', reason=reason, focused_file=file))
+        rows = [json.loads(line) for line in self.log.read_text(encoding='utf-8').splitlines()][-2:]
+        self.assertEqual([(row['images'], row.get('sounds')) for row in rows],
+                         [([], [self.sound]), ([self.request_picture], None)])
+
+    def test_preference_page_link_comes_from_the_config(self):
+        paths = Paths(self.root, {**FIXTURE_CONFIG, 'taste_url': 'http://127.0.0.1:4174/#taste'})
+        with patch.object(self.server.hub, 'paths', paths):
+            self.assertEqual(self.get(self.endpoint)['url'], 'http://127.0.0.1:4174/#taste')
+        for value in ('javascript:alert(1)', 'file:///C:/a.html', '127.0.0.1:4174', 'http://', 'http://a b', None, 5):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'taste_url'):
+                Paths(self.root, {**FIXTURE_CONFIG, 'taste_url': value})
 
     def test_custom_folder_validation_and_write_failure_keep_review(self):
         bad = fixture(self.root, 'not-a-folder')
@@ -4574,7 +6473,7 @@ class AIIntegration(HTTPFixture):
         self.assertIn('승인', prompt)
         self.assertIn('좋아요 통과', prompt)
         self.assertNotIn('Beta', prompt)
-        self.assertIn('미확인 애셋 1건', prompt)
+        self.assertIn('미확인 에셋 1건', prompt)
 
         # Re-requesting an already-approved asset and approving it again still marks it reviewed.
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='2차 재확인')]))
@@ -4919,6 +6818,8 @@ class AIIntegration(HTTPFixture):
             dict(options=options, recommended='C'), dict(options=options, recommended=['A', 'A']),
             dict(options=options, recommended=['A', 'C']), dict(question=27), dict(options=None),
             dict(options=[dict(key=str(index), label='선택') for index in range(9)]),
+            dict(options=[options[0], dict(key='B', label='둘째', result='hold')]),
+            dict(options=[options[0], dict(key='B', label='둘째', result=None)]),
         ]
         replies = mcp_exchange(command, [
             mcp_call(index, 'request_asset_review', items=[
@@ -4934,12 +6835,41 @@ class AIIntegration(HTTPFixture):
             dict(asset_id_or_path=self.beta, question='어느 쪽?', options=options, recommended=['A', 'B']),
         ])])
         self.assertEqual(mcp_result(queued)['queued'][0]['options'], options)
-        # The reviewer can leave all fields blank, even for a request with options.
-        empty = self.save(self.beta, 'approved', picked=[], other='', reason='')
-        self.assertEqual(empty['choice']['picked'], [])
-        self.assertTrue(self.get('/api/review-inbox', scope='reviewed')['items'][0]['choice_saved'])
-        entry, = map(json.loads, self.taste_log.read_text(encoding='utf-8').splitlines())
-        self.assertEqual(entry['picked'], [])
+        # An answer without a result is refused whole: stored, it could never be delivered.
+        for reason in ('', '느낌이 좋아요'):
+            self.request('/api/review', 'POST', dict(asset_id=self.beta, status='unreviewed', picked=[], other='', reason=reason), expected=400)
+        self.assertEqual(self.get('/api/review', id=self.beta)['status'], 'unreviewed')
+        self.assertEqual(self.get('/api/review-inbox', scope='reviewed')['items'], [])
+        self.assertFalse(self.taste_log.exists())
+
+    def test_a_pressed_result_is_stored_and_without_one_the_choice_decides(self):
+        # BUG: a picked option with a reason was stored unreviewed, so it stayed waiting and nothing was sent.
+        options = [dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽'), dict(key='redo', label='새로 그린다', result='changes')]
+        fixing = '결정: A로 정하고 고치기. 고른 안을 바탕으로 적은 내용만 반영한 뒤 다시 보여 주세요.'
+        cases = [(dict(picked=['A'], reason='모서리만 고쳐 주세요'), 'approved', '결정: A로 정함. 이대로 진행해 주세요.'),
+                 (dict(picked=['A'], option_notes={'A': '색만 어둡게'}), 'changes', fixing),
+                 (dict(picked=['A'], option_notes={'B': '이것도 좋았어요'}), 'approved', '결정: A로 정함.'),
+                 (dict(picked=['none']), 'changes', '결정: 수정 요청. 적은 내용을 반영한 뒤 다시 보여 주세요.'),
+                 (dict(picked=['redo']), 'changes', '결정: 수정 요청.'),
+                 (dict(picked=[], other='중간 높이'), 'changes', '결정: 수정 요청.')]
+        pressed = {'approved': '이대로 진행해 주세요.', 'changes': '반영한 뒤 다시 보여 주세요.', 'hold': '결정: 보류. 나중에 다시 답합니다.'}
+        for answer, suggested, sentence in cases:
+            for status in ('unreviewed', *pressed):
+                with self.subTest(answer=answer, status=status):
+                    self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, options=options)]))
+                    saved = self.save(self.alpha, status, **{'notes': '', 'option_notes': {}, 'other': '', 'reason': '', **answer})
+                    self.assertEqual((saved['status'], saved['choice']['picked']),
+                                     (suggested if status == 'unreviewed' else status, answer['picked']))
+                    self.assertTrue(saved['round_state']['deliverable'])
+                    self.assertEqual(self.get('/api/review-inbox', scope='waiting')['items'], [])
+                    prompt = self.deliver(status='inbox_reviewed', dry_run=True)['prompt']
+                    self.assertIn(pressed.get(status, sentence), prompt)
+                    self.assertEqual('다 별로예요' in prompt, answer['picked'] == ['none'])
+        self.assertIn('- 판정: A로 정하고 고치기', self.taste_folder_text())
+        self.assertIn('- [x] none. 다 별로예요', self.taste_folder_text())
+
+    def taste_folder_text(self):
+        return '\n'.join(path.read_text(encoding='utf-8') for path in self.taste_log.parent.rglob('*.md'))
 
     def test_status_only_approval_stores_and_delivers_untouched_precheck(self):
         options = [dict(key='ga', label='추천안'), dict(key='gb', label='다른 안')]
@@ -4968,10 +6898,10 @@ class AIIntegration(HTTPFixture):
         self.request('/api/review-inbox', 'POST', dict(items=[
             dict(asset_id=self.alpha, options=options, recommended=['ga'])
         ]))
-        saved = self.save(self.alpha, 'approved', picked=[], used_precheck=False)
+        saved = self.save(self.alpha, 'changes', picked=[], used_precheck=False, notes='둘 다 어두워요')
         self.assertEqual(saved['choice']['picked'], [])
         self.assertFalse(saved['choice'].get('used_precheck', False))
-        saved = self.save(self.alpha, 'approved', notes='메모만 변경', base_updated_at=saved['updated_at'])
+        saved = self.save(self.alpha, 'changes', notes='메모만 변경', base_updated_at=saved['updated_at'])
         self.assertEqual(saved['choice']['picked'], [])
         payload = self.deliver(status='inbox_reviewed', dry_run=True)
         self.assertIn('ga 추천안 (미선택, 추천)', payload['prompt'])

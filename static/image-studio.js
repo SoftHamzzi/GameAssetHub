@@ -2,6 +2,7 @@ import {t as $t, text as $text, prop as $prop, MessageError as $MessageError, er
 import {downloadAdjusted, imageInspection, imageTools} from './image-inspect.js';
 import {imageCrop} from './image-crop.js';
 import {setIconButton} from './actions-menu.js';
+import {fingers} from './touch.js';
 
 const $ = id => document.getElementById(`studio-${id}`);
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
@@ -342,12 +343,19 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     event.preventDefault();
     if (gesture) return;
     const proposed = zoom * Math.exp(-event.deltaY * (event.deltaMode === 1 ? .035 : event.deltaMode === 2 ? .5 : .0017));
-    const next = zoom < .25 && proposed <= zoom ? zoom : clamp(proposed, .25, 8);
-    const bounds = view.getBoundingClientRect(), ratio = next / zoom;
-    const px = event.clientX - bounds.left - bounds.width / 2, py = event.clientY - bounds.top - bounds.height / 2;
+    const bounds = view.getBoundingClientRect();
+    zoomTo(proposed, event.clientX - bounds.left, event.clientY - bounds.top);
+  }, {passive: false});
+  function zoomTo(proposed, left, top) {
+    const next = zoom < .25 && proposed <= zoom ? zoom : clamp(proposed, .25, 8), ratio = next / zoom;
+    const px = left - view.clientWidth / 2, py = top - view.clientHeight / 2;
     x = px + (x - px) * ratio; y = py + (y - py) * ratio;
     zoom = next; fitted = false; transform();
-  }, {passive: false});
+  }
+  // The second finger takes back the stroke the first one began.
+  fingers(view, {start: cancelGesture, zoom(factor, px, py, dx, dy) {
+    if (loaded) { x += dx; y += dy; zoomTo(zoom * factor, px, py); }
+  }});
 
   async function saveImage(mode) {
     if (!loaded || !drawing || saving || gesture) return;

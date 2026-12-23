@@ -87,8 +87,8 @@ export async function createViewer(fileURL) {
   }
 
   let frame = 0, lastFrame = 0, host, controls, file, loading, hdrRequest, hdrTarget, hdrSource, hdrOn, hdrHemispheres, pmrem;
-  let stats, size, meterScale, extent, root, clips, mixer, clip, playing = false, seeking = false;
-  let flightFast = false;
+  let stats, size, meterScale, extent, root, clips, mixer, clip, playing = false, seeking = false, onplaying;
+  let flightFast = false, effect = null;
   let quality, light, background, view, unit, overlays, brightness, blur, intensity, rotation, sky;
   let checker, diagnostics = new Set();
   // The UV view beside the model: the set it shows, which the checker on the model follows.
@@ -157,7 +157,30 @@ export async function createViewer(fileURL) {
       }
       wirePoseDirty = false;
     }
+    if (effect) drawEffect(); else renderer.render(scene, camera);
+  }
+  // The stage first, then the particles on a layer of their own (effect-player.js).
+  function drawEffect() {
+    effect.object.visible = false;
     renderer.render(scene, camera);
+    effect.object.visible = true;
+    effect.prepare(clip.time, camera);
+    effect.render(renderer, camera, quality === 'detail' ? 4 : 0, [floor, person].filter(node => node.visible));
+    controls?.effectFrame(effect.frame + 1, effect.frames, effect.count);
+  }
+  async function setReference(on) {
+    const shown = effect;
+    if (!shown || shown.showReference === on) return;
+    if (on) {
+      await shown.loadReference();
+      if (effect !== shown) return;
+      turntable(false);
+      model.updateWorldMatrix(true, false);
+      orbit.target.fromArray(shown.camera.target).applyMatrix4(model.matrixWorld);
+      camera.position.fromArray(shown.camera.position).applyMatrix4(model.matrixWorld);
+      orbit.update();
+    }
+    shown.showReference = on; controls?.reference(on); paint();
   }
   function dpr() { return Math.min(devicePixelRatio, quality === 'detail' ? 1.75 : 1); }
   function fly(dt) {
@@ -221,6 +244,8 @@ export async function createViewer(fileURL) {
   }
   document.addEventListener('visibilitychange', visibility);
   orbit.addEventListener('change', () => {
+    // The engine pictures exist for one camera only; moving goes back to the redraw.
+    setReference(false);
     uvPane?.mark(null);
     controls?.bearing(camera.quaternion);
     paint();
@@ -501,6 +526,8 @@ export async function createViewer(fileURL) {
     direction.fromArray(cameraViews[index][1]).normalize();
     camera.position.copy(orbit.target).addScaledVector(direction, Math.max(distance, frameDistance(orbit.target)));
     orbit.update(); paint();
+    // The orbit reports nothing when the same model opens again on the same camera, and its axes are new.
+    controls.bearing(camera.quaternion);
   }
   function fit() {
     if (!extent) return;
@@ -548,7 +575,16 @@ export async function createViewer(fileURL) {
     if (!clip) return;
     if (next && clip.time >= clip.getClip().duration) { clip.reset().play(); }
     playing = next; clip.paused = !next; lastFrame = 0;
-    controls.playing(next); paint();
+    controls.playing(next); onplaying(next); paint();
+  }
+  // The clip these words name: the longest name that fits, with or without its armature's prefix.
+  function clipNamed(words) {
+    const text = words.toLocaleLowerCase();
+    let found = -1, length = 0;
+    for (const [index, {name}] of clips.entries()) for (const part of [name, name.split('|').at(-1)]) {
+      if (part.length > length && text.includes(part.toLocaleLowerCase())) { found = index; length = part.length; }
+    }
+    return found;
   }
   function seek(time) {
     if (!clip) return;
@@ -588,7 +624,25 @@ export async function createViewer(fileURL) {
       if (blob) resolve(blob); else reject(new $MessageError($t('could_not_encode_png')));
     }, 'image/png'));
   }
+  async function loadEffect(toolbar, asset, signal, options) {
+    const player = await import('./effect-player.js');
+    const loaded = await player.loadEffect(T, fileURL(file.path, file.version), signal);
+    if (signal.aborted) { loaded.dispose(); return; }
+    effect = loaded; root = loaded.object;
+    size = loaded.bounds.getSize(new T.Vector3()); meterScale = 1;
+    // Playback runs through the model transport, so an effect is one clip that moves no bones.
+    clips = [new T.AnimationClip(loaded.recording.name, loaded.duration, [])];
+    stats = {bounds: loaded.bounds, original: new Map(), materials: new Set(), meshes: 0, bones: 0, jointNodes: [], skeletonOnly: false};
+    camera.fov = loaded.camera?.fov ?? 37;
+    model.add(root); listenForFlight(signal);
+    mixer = new T.AnimationMixer(root);
+    mixer.addEventListener('finished', () => { playing = false; controls.playing(false); onplaying(false); });
+    controls = mountViewerControls(toolbar, viewer, file, asset, {...options, clips, T, effect, canToggleSkeleton: false});
+    clipSelect(0, {speed: 1, loop: true});
+    layout(); pointCamera(6, true); playback(true);
+  }
   function close() {
+    camera.fov = 37;
     loading?.abort(); flightKeys.clear(); flightFast = false;
     hdrRequest?.abort(); hdrRequest = hdrSource = null; hdrOn = false;
     turntable(false); observer.disconnect(); intersection.disconnect();
@@ -596,7 +650,7 @@ export async function createViewer(fileURL) {
     frame = lastFrame = 0; playing = seeking = false;
     if (mixer) { mixer.stopAllAction(); mixer.uncacheRoot(root); }
     mixer = clip = root = clips = null;
-    closeUv(); costume('Lit'); hdrTarget?.dispose(); hdrTarget = hdrHemispheres = null; scene.environment = scene.background = null;
+    closeUv(); costume('Lit'); effect?.dispose(); effect = null; hdrTarget?.dispose(); hdrTarget = hdrHemispheres = null; scene.environment = scene.background = null;
     if (key.shadow.map) { key.shadow.map.dispose(); key.shadow.map = null; }
     if (model.children.length) { release(model); model.clear(); renderer.renderLists.dispose(); }
     rig = null; rigPoseDirty = false;
@@ -606,7 +660,20 @@ export async function createViewer(fileURL) {
   }
   const viewer = {
     close, fit, pointCamera, turntable, png, refreshLighting,
-    reset: () => pointCamera(6, true), toggleClip: () => playback(!playing), hasClip: () => Boolean(clip),
+    reset: () => pointCamera(6, true),
+    view(place) {
+      if (place) { camera.position.fromArray(place.position); orbit.target.fromArray(place.target); orbit.update(); paint(); }
+      return {position: camera.position.toArray(), target: orbit.target.toArray()};
+    },
+    toggleClip: () => playback(!playing), hasClip: () => Boolean(clip),
+    // Plays from the start: the clip `words` name, else the one that is chosen.
+    play(words = '') {
+      if (!clip) return;
+      const index = clipNamed(words);
+      if (index >= 0) controls.pickClip(index);
+      seek(0); playback(true);
+    },
+    pause() { if (playing) playback(false); },
     setQuality(value) { quality = value; refreshLighting(); resize(); },
     setLight(value) { light = value; refreshLighting(); }, setBackground(value) { background = value; refreshLighting(); },
     setSky(value) { sky = value; refreshLighting(); },
@@ -617,14 +684,16 @@ export async function createViewer(fileURL) {
     },
     setWireTopology(value) { if (wireTris !== value) { wireTris = value; if (wireEdges) costume(view); } },
     setWireXRay(value) { xRay = value; tuneWire(); paint(); },
-    setSkeleton,
+    setSkeleton, setReference,
+    setEmitter(index, on) { effect.setEmitter(index, on); paint(); },
+    moment: () => effect && {frame: effect.frame + 1, seconds: clip.time},
     setOverlay(key, on) { overlays[key] = on; layout(key === 'human' && on); },
     setUnit(value) { unit = value; layout(overlays.human); },
     clipSelect, clipLoop: loop, clipSpeed: rate => clip?.setEffectiveTimeScale(rate), seek,
     beginSeek() { seeking = playing; if (playing) playback(false); },
     endSeek() { if (seeking) { seeking = false; if (clip.loop === T.LoopRepeat || clip.time < clip.getClip().duration) playback(true); } },
-    async load(container, toolbar, selected, asset, {overlay, expand, notify, bind, warning, ready}) {
-      close(); loading = new AbortController(); const {signal} = loading;
+    async load(container, toolbar, selected, asset, {overlay, expand, notify, bind, warning, ready, onplaying: report}) {
+      close(); onplaying = report; loading = new AbortController(); const {signal} = loading;
       host = container; file = selected; notifyUser = notify; host.replaceChildren(canvas);
       quality = 'light'; light = 'studio'; background = 'theme'; view = 'Lit'; unit = 'auto'; sky = 'none';
       ({brightness, blur, intensity} = hdrDefaults);
@@ -632,6 +701,7 @@ export async function createViewer(fileURL) {
       wireTris = xRay = false;
       overlays = {grid: true, floor: false, bounds: false, human: false};
       refreshLighting(); observer.observe(host); intersection.observe(host); resize();
+      if (file.kind === 'effect') { await loadEffect(toolbar, asset, signal, {overlay, expand, notify, bind}); return; }
       const loaded = await readModel(T, fileURL, file, asset, signal, (value, info) => {
         if (!signal.aborted) warning(value, info);
       });
@@ -645,7 +715,7 @@ export async function createViewer(fileURL) {
       listenForFlight(signal);
       if (clips.length) {
         mixer = new T.AnimationMixer(root);
-        mixer.addEventListener('finished', () => { playing = false; controls.playing(false); });
+        mixer.addEventListener('finished', () => { playing = false; controls.playing(false); onplaying(false); });
       }
       controls = mountViewerControls(toolbar, viewer, selected, asset, {
         overlay, expand, notify, bind, clips, T, canToggleSkeleton: !stats.skeletonOnly && stats.bones > 0,

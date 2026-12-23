@@ -1,10 +1,10 @@
 import {t as $t, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
-import {hubIcon, setIconButton} from './actions-menu.js';
+import {hubIcon} from './actions-menu.js';
+import {answerOptions, decisionText, noteText} from './review-result.js';
 
 const dateFormat = $dateFormat({dateStyle: 'medium', timeStyle: 'short'});
-const compactTime = $dateFormat({month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+export const compactTime = $dateFormat({month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const sentences = new Intl.Segmenter('ko', {granularity: 'sentence'});
-const reviewLabels = {approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
 
 const basename = path => path.split('/').at(-1);
 const fileLabel = path => {
@@ -12,6 +12,24 @@ const fileLabel = path => {
   return name.length > 36 ? `…${name.slice(-35)}` : name;
 };
 const escapePattern = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const kinds = new Map(Object.entries({
+  image: 'png jpg jpeg webp gif bmp avif tif tiff exr', audio: 'wav ogg mp3 flac', video: 'mp4 webm mov',
+  model: 'glb gltf fbx obj', blend: 'blend', effect: 'fxrec',
+}).flatMap(([kind, extensions]) => extensions.split(' ').map(extension => [extension, kind])));
+const fileKind = path => kinds.get(basename(path).split('.').at(-1).toLowerCase()) ?? 'other';
+export const kindGlyphs = {model: '◇', blend: '◈', image: '▧', audio: '♫', video: '▷', text: '≡'};
+// The name a request's file goes by. One count runs over the whole request, whatever the kinds.
+export function requestFileLabel(path, number) {
+  switch (fileKind(path)) {
+    case 'image': return $t('image', {p1: number});
+    case 'audio': return $t('request_sound', {p1: number});
+    case 'video': return $t('request_video', {p1: number});
+    case 'model': case 'blend': return $t('request_model', {p1: number});
+    case 'effect': return $t('request_effect', {p1: number});
+    default: return $t('request_file', {p1: number});
+  }
+}
 
 export function pictureReferences(files = []) {
   const byName = new Map();
@@ -50,33 +68,37 @@ export function optionRecommendation(el) {
 
 // What a save would persist. Option order, tag order and the text of an unchecked "other" do not count.
 function answerKey({status = 'unreviewed', tags = [], picked = [], other = '', otherChecked = false,
-  reason = '', optionNotes = {}, attachments = []}) {
-  return JSON.stringify([status, [...tags].sort(), [...picked].sort(), otherChecked, otherChecked ? other : '', reason,
+  reason = '', notes = '', optionNotes = {}, attachments = []}) {
+  return JSON.stringify([status, [...tags].sort(), [...picked].sort(), otherChecked, otherChecked ? other : '', reason, notes,
     Object.entries(optionNotes).filter(([, note]) => note).sort(),
     attachments.map(({path, kind, note = ''}) => [path, kind, note])]);
 }
 
 // Whether a review form differs from the stored review. `attachments` are those stored at the last save.
 export function unsavedAnswer(record, form, attachments = []) {
-  const {updated_at, status, tags, choice, round_state} = record;
+  const {updated_at, status, tags, notes, choice, round_state} = record;
   // An answer still has to close a waiting request, even when the stored values already match.
   if (!updated_at || round_state?.state === 'waiting' && form.status !== 'unreviewed') return true;
-  return answerKey(form) !== answerKey({status, tags, picked: choice?.picked, other: choice?.other,
+  return answerKey(form) !== answerKey({status, tags, notes, picked: choice?.picked, other: choice?.other,
     otherChecked: Boolean(choice?.other || choice?.other_checked), reason: choice?.reason,
     optionNotes: choice?.option_notes, attachments});
 }
 
-// Save and save-and-deliver of one review form, shared by the inbox card and the inspector.
-export function reviewSaveButtons({el, button, labelled = false, keys, unsaved, answered, deliverable, busy, hasTarget, submit}) {
+// Older hubs could store an answer without a result. The request still waits, so it counts as not saved.
+export function unfinishedAnswer({round_state, choice}) {
+  return round_state?.state === 'waiting' && Boolean(choice &&
+    (choice.picked.length || choice.other || choice.other_checked || choice.reason || choice.option_notes));
+}
+
+// Save and save-and-deliver of the review form.
+export function reviewSaveButtons({el, button, keys, unsaved, deliverable, busy, hasTarget, submit}) {
   function face(node, icon, label, shortcut) {
-    if (!labelled) return setIconButton(node, icon, label);
     node.replaceChildren(hubIcon(icon), el('span', '', label));
     $prop(node, 'title', shortcut ? $live(() => `${label} (${shortcut})`) : label);
   }
   const save = () => { if (!busy() && unsaved()) submit(false, true); };
-  const kind = labelled ? 'review-submit icon-label' : 'review-submit';
-  const saveButton = button('', save, kind);
-  const sendButton = button('', () => submit(true, unsaved()), `${kind} quiet`);
+  const saveButton = button('', save, 'icon-label');
+  const sendButton = button('', () => submit(true, unsaved()), 'icon-label quiet');
   face(sendButton, 'send', $t('save_and_send_now'));
   function paint() {
     const dirty = unsaved(), working = busy();
@@ -86,15 +108,16 @@ export function reviewSaveButtons({el, button, labelled = false, keys, unsaved, 
       saveButton.classList.toggle('primary', dirty);
     }
     saveButton.disabled = working || !dirty;
-    sendButton.disabled = working || !hasTarget() || !(dirty ? answered() : deliverable());
+    sendButton.disabled = working || !hasTarget() || !dirty && !deliverable();
   }
   paint();
   return {saveButton, sendButton, save, paint};
 }
 
 // Every representation of one picture in a review lights up while any of them is hovered or focused.
+// While reviewing, the whole page is about one request.
 function lightPicture(node) {
-  const scope = node.closest('[data-picture-scope]');
+  const scope = node.closest('[data-mode=review]') ?? node.closest('[data-picture-scope]');
   if (!scope) return;
   const peers = [...scope.querySelectorAll('[data-picture-ref]')]
     .filter(peer => peer.dataset.pictureRef === node.dataset.pictureRef);
@@ -102,24 +125,72 @@ function lightPicture(node) {
   for (const peer of peers) peer.toggleAttribute('data-lit', lit);
 }
 
-export function linkPicture(node, picture) {
+function linkPicture(node, picture) {
   node.dataset.pictureRef = picture;
   const light = () => lightPicture(node);
   for (const type of ['pointerenter', 'pointerleave', 'focus', 'blur']) node.addEventListener(type, light);
 }
 
-// Fills `host` with a thumbnail that shows the magnifier while its picture is lit.
-export function pictureThumb(el, src, host = el('span')) {
-  host.classList.add('picture-thumb');
-  const image = el(src ? 'img' : 'span', 'picture-thumb-image');
-  if (src) { image.src = src; image.loading = 'lazy'; $prop(image, 'alt', ''); }
-  host.append(image, hubIcon('search'));
+// The files that play right now. A row's mark says what pressing it does: play it, or stop it.
+const playing = new Set();
+export const isPlaying = path => playing.has(path);
+function paintMark(thumb) {
+  const path = thumb.dataset.playMark, on = playing.has(path);
+  const plays = on || ['audio', 'video', 'effect'].includes(fileKind(path));
+  const icon = hubIcon(on ? 'stop' : plays ? 'play' : 'search');
+  if (plays) { icon.removeAttribute('aria-hidden'); icon.setAttribute('role', 'img'); $attr(icon, 'aria-label', on ? $t('stop_playing') : $t('play')); }
+  thumb.toggleAttribute('data-plays', plays); thumb.toggleAttribute('data-playing', on);
+  thumb.querySelector('svg')?.remove(); thumb.append(icon);
+}
+// Sounds report on every frame, so this touches the page only on a change.
+export function markPlaying(path, on) {
+  if (!path || playing.has(path) === on) return;
+  if (on) playing.add(path); else playing.delete(path);
+  for (const thumb of document.querySelectorAll('[data-play-mark]')) if (thumb.dataset.playMark === path) paintMark(thumb);
+}
+
+/* The file's picture, or the one its card has drawn, or its glyph. On top sits the play mark, or a
+   magnifier while the picture is lit. */
+export function fileThumb({el, fileURL}, path, marked = true) {
+  const host = el('span', 'picture-thumb'), kind = fileKind(path ?? '');
+  const plays = marked && ['audio', 'video', 'effect'].includes(kind);
+  const src = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i.test(path) ? fileURL(path, null, 320)
+    : ['audio', 'model', 'blend', 'effect'].includes(kind) ? '/api/thumb?' + new URLSearchParams({path}) : null;
+  function glyph() {
+    const node = el('span', 'picture-thumb-image', plays ? '' : kindGlyphs[kind] ?? '□');
+    node.setAttribute('aria-hidden', 'true');
+    return node;
+  }
+  if (src) {
+    const image = el('img', 'picture-thumb-image'); image.loading = 'lazy'; $prop(image, 'alt', '');
+    image.onerror = () => image.replaceWith(glyph()); image.src = src; host.append(image);
+  } else host.append(glyph());
+  if (marked) { host.dataset.playMark = path; paintMark(host); }
+  else host.append(hubIcon('search'));
   return host;
+}
+
+// The requests on screen.
+function requestLists() {
+  return [...document.querySelectorAll('.request-pictures')].filter(node => node.checkVisibility())
+    .map(node => ({node, rows: [...node.querySelectorAll('[data-review-picture]')]}));
+}
+// Row `number` of the request being worked in, or of the one whose file is open, or of the first.
+export function requestRow(number, target, current) {
+  const lists = requestLists();
+  const list = lists.find(({node}) => node.closest('[data-picture-scope]')?.contains(target))
+    ?? lists.find(({rows}) => rows.some(row => row.dataset.reviewPicture === current)) ?? lists[0];
+  return list?.rows[number - 1];
+}
+// What a request on screen says about this file, or nothing when none lists it.
+export function requestCaption(path) {
+  return requestLists().flatMap(({rows}) => rows).find(row => row.dataset.reviewPicture === path)?.dataset.caption;
 }
 
 export function requestPictures({el, button, open, current, fileURL}, files = []) {
   const references = pictureReferences(files);
-  const byPath = new Map(files.map(({path}, index) => [path, $t('image', {p1: index + 1})]));
+  const byPath = new Map(files.map(({path}, index) => [path, requestFileLabel(path, index + 1)]));
+  const captions = new Map(files.map(({path, caption}) => [path, caption]));
   function text(tag, className, value, linkedOnly = false) {
     const parts = [...references(value)];
     if (linkedOnly && !parts.some(part => part.path)) return null;
@@ -139,10 +210,10 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
       const label = byPath.get(part.path);
       const link = el('a', label ? 'review-picture-link picture-chip' : 'review-picture-link', label || fileLabel(part.path));
       $prop(link, 'title', part.path);
-      link.href = '/?' + new URLSearchParams({folder: part.path.split('/').slice(0, -1).join('/'), file: part.path});
+      link.href = location.pathname + '?' + new URLSearchParams({folder: part.path.split('/').slice(0, -1).join('/'), file: part.path});
       link.onclick = event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault(); open(part.path);
+        event.preventDefault(); open(part.path, captions.get(part.path));
       };
       linkPicture(link, part.path);
       parent.append(link);
@@ -152,15 +223,13 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
   function strip() {
     if (!files.length) return null;
     const node = el('div', 'request-pictures');
-    node.setAttribute('role', 'group'); $attr(node, 'aria-label', $t('review_images'));
-    for (const [index, {path, caption}] of files.entries()) {
-      const control = button('', () => open(path), 'request-picture');
-      control.dataset.reviewPicture = path;
+    node.setAttribute('role', 'group'); $attr(node, 'aria-label', $t('review_files'));
+    for (const {path, caption} of files) {
+      const control = button('', () => open(path, caption), 'request-picture');
+      control.dataset.reviewPicture = path; control.dataset.caption = caption ?? '';
       control.setAttribute('aria-pressed', String(current() === path));
       $prop(control, 'title', path);
-      // Models and other files have no picture to show; the empty tile still carries the magnifier.
-      control.append(pictureThumb(el, /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(path) ? fileURL(path) : null),
-        el('b', '', $t('image', {p1: index + 1})), el('span', '', caption || basename(path)));
+      control.append(fileThumb({el, fileURL}, path), el('b', '', byPath.get(path)), el('span', '', caption || basename(path)));
       linkPicture(control, path);
       node.append(control);
     }
@@ -195,7 +264,7 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
     if (pictures) section.append(pictures);
     return section;
   }
-  return {text, request,
+  return {text, request, strip,
     // Keep links embedded in option labels navigable even when the answer form is inert.
     lockedLinks(options = []) {
       return options.map(({label}) => text('p', '', label, true)).filter(Boolean);
@@ -262,13 +331,13 @@ export function sentRound({el, fileURL, pictures}, snapshot) {
   header.append(el('strong', 'round-stamp', $t('sent')), labelNode($t('sent_answer')));
   details.append(header);
   const choice = snapshot.choice ?? {}, request = snapshot.review_request ?? {};
-  const status = reviewLabels[snapshot.status];
-  if (status) details.append(el('strong', '', status));
+  const verdict = decisionText(snapshot.status, request.options ?? [], choice.picked ?? []);
+  if (verdict) details.append(el('strong', '', verdict));
   const view = pictures(request.files);
   const req = view.request(request);
   if (req) details.append(req);
   const choices = el('ul', 'sent-options');
-  for (const option of request.options ?? []) {
+  for (const option of answerOptions(request.options, choice.picked ?? [])) {
     const entry = view.text('li', '', `${(choice.picked ?? []).includes(option.key) ? '☑' : '☐'} ${option.label}`);
     if (request.recommended?.includes(option.key)) entry.append(optionRecommendation(el));
     if (choice.option_notes?.[option.key]) entry.append(el('p', '', choice.option_notes[option.key]));
@@ -277,7 +346,7 @@ export function sentRound({el, fileURL, pictures}, snapshot) {
   if (choice.other || choice.other_checked) choices.append(el('li', '', $t('other_2', {p1: choice.other ? `: ${choice.other}` : ''})));
   if (choices.children.length) details.append(choices);
   if (choice.reason) details.append(el('p', '', $t('reason', {p1: choice.reason})));
-  if (snapshot.notes) details.append(el('p', '', $t('note', {p1: snapshot.notes})));
+  if (snapshot.notes) details.append(el('p', '', noteText(snapshot.status, snapshot.notes)));
   if (snapshot.markups?.length) {
     const pictures = el('div', 'attachment-chips');
     snapshot.markups.forEach((item, index) => {

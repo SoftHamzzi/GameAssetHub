@@ -1,0 +1,802 @@
+"""The phone and tablet side: the private address, small answers for a slow line, and the touch layout.
+
+The layout tests drive a real browser. They run when ASSETHUB_BROWSER_TESTS=1 with Playwright and Edge installed.
+"""
+
+import gzip
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event, Thread
+import time
+import unittest
+from unittest.mock import patch
+from urllib.request import urlopen
+import zlib
+
+import hub_config
+from hub_config import PhoneError, phone_addresses, phone_state, project_identity
+from hub_i18n import LOCALES
+from server import APP_PATH, FROM_AFAR, create_server
+from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, fixture, png
+
+NAME = 'my-pc.example.ts.net'
+AFAR = {'Host': NAME, 'X-Forwarded-For': '100.64.1.2'}
+# Stands in for the real program: it keeps its answers beside itself and records every change it was asked for.
+FAKE = '''
+import json, sys, time
+from pathlib import Path
+place = Path(__file__).with_name('state.json')
+state = json.loads(place.read_text('utf-8'))
+words = sys.argv[1:]
+if words[0] == 'status':
+    if state['backend'] is None:
+        sys.exit('failed to connect to local Tailscale service')
+    print('Warning: client version differs from the service')
+    print(json.dumps({'BackendState': state['backend'], 'AuthURL': '', 'Self': {'DNSName': state['name'] + '.'}, 'CertDomains': [state['name']]}))
+elif words == ['serve', 'status', '--json']:
+    if state.get('silent'):
+        sys.exit('failed to get serve config')
+    print(json.dumps(state['serve']))
+else:
+    state['changes'].append(words)
+    port = next(word for word in words if word.startswith('--https=')).split('=')[1]
+    if state.get('consent') and words[-1] != 'off':
+        place.write_text(json.dumps(state), 'utf-8')
+        print('Serve is not enabled on your tailnet.\\nTo enable, visit:\\n\\n         https://login.tailscale.com/f/serve?node=abc\\n', flush=True)
+        time.sleep(20)
+        sys.exit(1)
+    site = f"{state['name']}:{port}"
+    if words[-1] == 'off':
+        state['serve']['Web'].pop(site)
+        state['serve']['TCP'].pop(port)
+    else:
+        state['serve'].setdefault('TCP', {})[port] = {'HTTPS': True}
+        state['serve'].setdefault('Web', {})[site] = {'Handlers': {'/': {'Proxy': words[-1]}}}
+    place.write_text(json.dumps(state), 'utf-8')
+'''
+
+
+class FakeTailscale:
+    def __init__(self, folder):
+        self.folder = folder
+        (folder / 'fake.py').write_text(FAKE, encoding='utf-8')
+        if sys.platform == 'win32':
+            (folder / 'tailscale.cmd').write_text(f'@"{sys.executable}" -B "{folder / "fake.py"}" %*\n', encoding='mbcs')
+        else:
+            program = folder / 'tailscale'
+            program.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{folder / "fake.py"}" "$@"\n', encoding='utf-8')
+            program.chmod(0o755)
+        self.write()
+
+    def write(self, backend='Running', serve=None, **more):
+        (self.folder / 'state.json').write_text(json.dumps(dict(backend=backend, name=NAME, serve=serve or {}, changes=[], **more)), encoding='utf-8')
+
+    def read(self):
+        return json.loads((self.folder / 'state.json').read_text(encoding='utf-8'))
+
+
+def proxied(*rows):
+    """What `tailscale serve status --json` says for (https port, target) rows."""
+    return {'TCP': {str(port): {'HTTPS': True} for port, _ in rows},
+            'Web': {f'{NAME}:{port}': {'Handlers': {'/': {'Proxy': target}}} for port, target in rows}}
+
+
+class PhoneCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tailscale = FakeTailscale(Path(folder.name).resolve())
+        for change in (patch.dict(os.environ, {'PATH': folder.name}), patch.object(hub_config, 'PLACES', {})):
+            change.start()
+            self.addCleanup(change.stop)
+
+
+class AddressTests(PhoneCase):
+    def test_what_is_missing_is_told_apart(self):
+        for backend, state in ((None, 'stopped'), ('NeedsLogin', 'signed_out'), ('NeedsMachineAuth', 'approval'),
+                               ('Stopped', 'stopped'), ('Starting', 'starting')):
+            self.tailscale.write(backend)
+            self.assertEqual(phone_state(8765)['state'], state, backend)
+        with patch.dict(os.environ, {'PATH': str(HERE / 'static')}):
+            self.assertEqual(phone_state(8765), {'state': 'missing'})
+            self.assertRaises(PhoneError, phone_addresses, 8765)
+
+    def test_a_free_port_is_proposed_and_nothing_is_changed_by_looking(self):
+        self.tailscale.write(serve=proxied((443, 'http://127.0.0.1:3000')))
+        found = phone_state(8765)
+        self.assertEqual((found['state'], found['address']), ('ready', f'https://{NAME}:8443'))
+        self.assertEqual(found['command'], 'tailscale serve --bg --https=8443 http://127.0.0.1:8765')
+        self.assertEqual(self.tailscale.read()['changes'], [])
+
+    def test_only_an_address_that_leads_to_this_hub_counts(self):
+        self.tailscale.write(serve=proxied((443, 'http://127.0.0.1:87650'), (8443, 'http://192.168.0.2:8765'), (8444, 'http://localhost:8765')))
+        self.assertEqual(phone_addresses(8765), [f'https://{NAME}:8444'])
+
+
+    def test_no_settings_yet_is_not_the_same_as_no_answer(self):
+        state = json.loads((self.tailscale.folder / 'state.json').read_text(encoding='utf-8'))
+        (self.tailscale.folder / 'state.json').write_text(json.dumps({**state, 'serve': None}), encoding='utf-8')
+        self.assertEqual((phone_addresses(8765), phone_state(8765)['address']), ([], f'https://{NAME}'))
+
+
+class PhonePageTests(PhoneCase, HTTPFixture):
+    def setUp(self):
+        super().setUp()
+        self.here = f'http://127.0.0.1:{self.server.server_port}'
+        self.server.hub.keep_phone(None, None)
+        self.server.hub.phone_door.known = None
+
+    def turn(self, on, expected=200, **headers):
+        return self.request('/api/phone', 'POST', {'on': on}, headers, expected)[0]
+
+    def test_turning_on_and_off_touches_only_the_address_it_made(self):
+        theirs = proxied((443, 'http://127.0.0.1:3000'))
+        self.tailscale.write(serve=theirs)
+        self.server.hub.save_taste_settings({'enabled': True})
+        on = self.turn(True)
+        self.assertEqual((on['state'], on['added'], on['address']), ('on', True, f'https://{NAME}:8443'))
+        self.assertEqual(self.turn(True)['added'], True)
+        afar = {**AFAR, 'Host': f'{NAME}:8443'}
+        self.request('/api/assets', headers=afar)
+        self.assertEqual(self.turn(False)['state'], 'ready')
+        self.request('/api/assets', headers=afar, expected=403)
+        left = self.tailscale.read()
+        self.assertEqual(left['serve'], theirs)
+        self.assertEqual(left['changes'], [['serve', '--bg', '--https=8443', self.here], ['serve', '--https=8443', '--set-path=/', 'off']])
+        self.assertTrue(self.server.hub.taste_settings()['enabled'], 'other settings in the same file stay')
+
+    def test_an_address_someone_else_made_is_used_and_left_alone(self):
+        self.tailscale.write(serve=proxied((10000, self.here)))
+        afar = {**AFAR, 'Host': f'{NAME}:10000'}
+        self.request('/api/assets', headers=afar, expected=403)
+        ready = self.request('/api/phone')[0]
+        self.assertEqual((ready['state'], ready['address'], ready['command']), ('ready', f'https://{NAME}:10000', None))
+        on = self.turn(True)
+        self.assertEqual((on['state'], on['added'], on['address']), ('on', False, f'https://{NAME}:10000'))
+        self.request('/api/assets', headers=afar)
+        self.assertEqual(self.turn(False)['state'], 'ready')
+        self.request('/api/assets', headers=afar, expected=403)
+        self.assertEqual(self.tailscale.read()['changes'], [])
+
+    def test_a_hub_that_was_never_turned_on_refuses_an_address_left_by_another_project(self):
+        self.tailscale.write(serve=proxied((443, self.here)))
+        words, headers = self.request(APP_PATH, headers={**AFAR, 'Accept-Language': 'ko-KR,ko;q=0.9'}, expected=403)
+        self.assertEqual(headers.get_content_type(), 'text/html')
+        self.assertIn('휴대폰에서 쓰기', words.decode('utf-8'))
+
+    def test_only_the_accepted_private_address_from_an_own_device_is_let_in(self):
+        self.tailscale.write(serve=proxied((443, self.here), (8443, self.here)))
+        self.turn(True)
+        self.request('/api/assets', headers=AFAR)
+        self.request('/api/assets', headers={**AFAR, 'X-Forwarded-For': 'fd7a:115c:a1e0::5'})
+        for headers in ({'Host': NAME}, {**AFAR, 'Host': f'{NAME}:8443'}, {**AFAR, 'Host': '100.64.1.1'}, {'X-Forwarded-For': '100.64.1.2'},
+                        {'X-Forwarded-Proto': 'https'}, {**AFAR, 'X-Forwarded-For': '203.0.113.9'}, {**AFAR, 'X-Forwarded-For': '100.64.1.2, 203.0.113.9'},
+                        {**AFAR, 'X-Forwarded-For': ''}, {**AFAR, 'Tailscale-Funnel-Request': '?1'}):
+            self.request('/api/assets', headers=headers, expected=403)
+
+    def test_an_address_opened_to_the_internet_is_refused_and_never_offered(self):
+        self.tailscale.write(serve=proxied((443, self.here)))
+        self.turn(True)
+        self.request('/api/assets', headers=AFAR)
+        self.tailscale.write(serve={**proxied((443, self.here)), 'AllowFunnel': {f'{NAME}:443': True}})
+        self.server.hub.phone_door.known = None  # The few seconds an answer counts have passed.
+        self.request('/api/assets', headers=AFAR, expected=403)
+        now = self.request('/api/phone')[0]
+        self.assertEqual((now['state'], now['address']), ('ready', f'https://{NAME}:8443'))
+        self.assertEqual(self.tailscale.read()['changes'], [])
+
+    def test_no_answer_from_tailscale_keeps_other_devices_out(self):
+        self.tailscale.write(serve=proxied((443, self.here)))
+        self.turn(True)
+        (self.tailscale.folder / 'state.json').write_text('{', encoding='utf-8')
+        self.server.hub.phone_door.known = None
+        self.request('/api/assets', headers=AFAR, expected=403)
+        self.request('/api/assets')
+
+    def test_nothing_is_changed_while_the_list_of_addresses_cannot_be_read(self):
+        theirs = proxied((443, 'http://127.0.0.1:3000'))
+        self.tailscale.write(serve=theirs, silent=True)
+        answer = self.turn(True)
+        self.assertEqual((answer['state'], answer['approved']), ('stopped', None))
+        self.assertIn('problem', answer)
+        self.assertEqual((self.tailscale.read()['serve'], self.tailscale.read()['changes']), (theirs, []))
+
+    def test_an_approval_can_be_taken_back_while_its_address_does_not_work(self):
+        served = proxied((443, self.here))
+        for gone in ({'backend': None, 'serve': served}, {'backend': 'Stopped', 'serve': served}, {'silent': True, 'serve': served}, {'serve': {}}):
+            with self.subTest(gone=gone):
+                self.tailscale.write(serve=served)
+                self.assertEqual(self.turn(True)['approved'], f'https://{NAME}')
+                self.tailscale.write(**gone)
+                found = self.request('/api/phone')[0]
+                self.assertNotEqual(found['state'], 'on')
+                self.assertEqual(found['approved'], f'https://{NAME}')
+                self.assertIsNone(self.turn(False)['approved'])
+                self.tailscale.write(serve=served)
+                self.server.hub.phone_door.known = None
+                self.request('/api/assets', headers=AFAR, expected=403)
+
+    def test_projects_that_share_a_settings_file_do_not_share_the_approval(self):
+        with TemporaryDirectory() as folder:
+            place = Path(folder).resolve()
+            config, port = {'state_dir': str(place / 'state')}, 0
+
+            def ask(project, expected, turn=False):
+                nonlocal port
+                (place / project).mkdir(exist_ok=True)
+                self.server = create_server(place / project, port, config, exact_port=True)
+                port = self.server.server_port
+                thread = Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+                thread.start()
+                try:
+                    if turn:
+                        self.tailscale.write(serve=proxied((443, f'http://127.0.0.1:{port}')))
+                        self.turn(True)
+                    self.request('/api/assets', headers=AFAR, expected=expected)
+                finally:
+                    self.server.shutdown()
+                    thread.join(5)
+                    self.server.server_close()
+                    del self.server
+
+            ask('one', 200, turn=True)
+            ask('two', 403)
+            ask('one', 200)
+            # An approval from before projects were told apart belongs to nobody.
+            saved = place / 'state/settings.json'
+            settings = json.loads(saved.read_text(encoding='utf-8'))
+            del settings['phone_project']
+            saved.write_text(json.dumps(settings), encoding='utf-8')
+            ask('one', 403)
+
+    def test_the_owner_is_sent_to_allow_https(self):
+        self.tailscale.write(consent=True)
+        answer = self.turn(True)
+        self.assertEqual((answer['state'], answer['allow']), ('ready', 'https://login.tailscale.com/f/serve?node=abc'))
+        self.request('/api/assets', headers={**AFAR, 'Host': f'{NAME}:443'}, expected=403)
+
+    def test_another_device_reviews_and_everything_else_stays_on_the_pc(self):
+        self.tailscale.write(serve=proxied((443, self.here)))
+        self.turn(True)
+        source = (HERE / 'server.py').read_text(encoding='utf-8')
+        listed = set(re.findall(r"'(/api/[\w/-]+[\w])'", source))
+        self.assertLessEqual(set.union(*FROM_AFAR.values()), listed)
+        for method, allowed in FROM_AFAR.items():
+            for path in sorted(listed - allowed):
+                with self.subTest(method=method, path=path):
+                    # An announced body that never comes shows that the answer does not wait for it.
+                    answer = self.request(path, method, headers={**AFAR, 'X-Asset-Hub': '1', 'Content-Length': '9'}, expected=403)[0]
+                    self.assertEqual(answer['error']['id'], 'only_on_the_hub_pc')
+        for path in ('/api/upload', '/api/save-image', '/api/action', '/api/plugins/install', '/api/plugins/enable', '/api/update/install',
+                     '/api/phone', '/api/settings/taste', '/api/export-zip', '/api/thumb'):
+            self.assertIn(path, listed - FROM_AFAR['POST'])
+        fixture(self.root, f'{BETA}/Beta.obj', b'v 0 0 0\n')
+        beta = next(asset['id'] for asset in self.request('/api/assets', headers=AFAR)[0]['assets'] if 'Beta' in asset['id'])
+        self.assertEqual(self.request('/api/review', 'POST', {'asset_id': beta, 'status': 'hold', 'notes': 'Later.'}, AFAR)[0]['status'], 'hold')
+        self.request('/api/collections', 'POST', {'op': 'create', 'name': 'Mine'}, AFAR)
+        self.assertIn(b'<html data-afar ', self.request(APP_PATH, headers=AFAR)[0])
+        self.assertNotIn(b'data-afar', self.request(APP_PATH)[0])
+
+
+class IdentityTests(unittest.TestCase):
+    def test_a_project_keeps_its_name_and_no_two_share_one(self):
+        one, two = Path('/work/one'), Path('/work/two')
+        inside, shared = one / 'tools/hub_config.json', Path('/tools/hub_config.json')
+        self.assertEqual(project_identity(one, inside), project_identity(one, inside))
+        self.assertEqual(len({project_identity(one), project_identity(two), project_identity(one, inside), project_identity(one, shared),
+                              project_identity(two, shared), project_identity(one, state_dir=Path('/state'))}), 6)
+
+
+def noise(width, height):
+    """A picture no compression can make small, so a smaller copy is always worth sending."""
+    rows = random.Random(7)
+    return png((), compressed=zlib.compress(b''.join(b'\0' + rows.randbytes(width * 3) for _ in range(height)), 1), dimensions=(width, height))
+
+
+class SlowLineTests(PhoneCase, HTTPFixture):
+    def test_the_app_has_a_path_of_its_own_and_old_links_still_work(self):
+        _, headers = self.request('/?file=a%20b.png', expected=302)
+        self.assertEqual(headers['Location'], f'{APP_PATH}?file=a%20b.png')
+
+    def test_someone_who_opens_a_wrong_address_reads_a_page_with_a_way_home(self):
+        visit = {'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document', 'Accept-Language': 'en-US'}
+        for path, status in (('/no-such-page', 404), ('/api/file?path=Missing%3Cb%3E.png', 403)):
+            words, headers = self.request(path, headers=visit, expected=status)
+            self.assertEqual(headers.get_content_type(), 'text/html')
+            self.assertIn(f'href="{APP_PATH}"'.encode(), words)
+            self.assertNotIn(b'<b>', words)
+        self.assertEqual(self.request('/api/no-such-thing', expected=404)[1].get_content_type(), 'application/json')
+
+    def test_text_is_packed_for_another_device_only(self):
+        wants = {'Accept-Encoding': 'gzip'}
+        self.tailscale.write(serve=proxied((443, f'http://127.0.0.1:{self.server.server_port}')))
+        self.server.hub.phone(self.server.server_port, True)
+        plain, headers = self.request('/app.js', headers=wants)
+        self.assertIsNone(headers['Content-Encoding'])
+        packed, headers = self.request('/app.js', headers={**wants, **AFAR})
+        self.assertEqual((headers['Content-Encoding'], gzip.decompress(packed)), ('gzip', plain))
+        self.request('/app.js', headers={'If-None-Match': headers['ETag']}, expected=304)
+
+    @unittest.skipUnless(find_spec('PIL'), 'needs Pillow')
+    def test_a_picture_can_be_asked_for_smaller(self):
+        path = f'{ALPHA}/Renders/Noise.png'
+        file = fixture(self.root, path, noise(900, 300))
+        small, headers = self.request(f'/api/file/{path}?width=320&v=1')
+        self.assertEqual((headers.get_content_type(), headers['Cache-Control']), ('image/jpeg', 'private, max-age=86400'))
+        self.assertLess(len(small) * 5, file.stat().st_size)
+        self.assertEqual(self.request(f'/api/file/{path}')[0], file.read_bytes())
+        # Without a version the browser has to ask again, and a changed picture is never the old one.
+        _, headers = self.request(f'/api/file/{path}?width=320')
+        self.request(f'/api/file/{path}?width=320', headers={'If-None-Match': headers['ETag']}, expected=304)
+        file.write_bytes(noise(800, 400))
+        self.assertNotEqual(self.request(f'/api/file/{path}?width=320', headers={'If-None-Match': headers['ETag']})[0], small)
+        broken = fixture(self.root, f'{ALPHA}/Renders/Broken.png', b'x' * 70_000)
+        self.assertEqual(self.request(f'/api/file/{ALPHA}/Renders/Broken.png?width=320')[0], broken.read_bytes())
+
+    def test_a_picture_being_made_holds_up_nobody_else(self):
+        for name in ('Slow', 'Ready'):
+            fixture(self.root, f'{ALPHA}/Renders/{name}.png', noise(200, 200))
+        slow, ready = (f'/api/file/{ALPHA}/Renders/{name}.png?width=320' for name in ('Slow', 'Ready'))
+        started, finish, made = Event(), Event(), []
+        def make(path, info, width):
+            made.append(path.name)
+            if path.name == 'Slow.png':
+                started.set()
+                finish.wait(20)
+            return b'small', 'image/jpeg'
+        with patch('server.small_picture', make):
+            self.assertEqual(self.request(ready)[0], b'small')
+            answers = []
+            waiting = [Thread(target=lambda: answers.append(self.request(slow)[0])) for _ in range(3)]
+            for thread in waiting:
+                thread.start()
+            self.assertTrue(started.wait(5))
+            try:
+                self.assertEqual(self.request(ready)[0], b'small')
+            finally:
+                finish.set()
+            for thread in waiting:
+                thread.join(5)
+        self.assertEqual((answers, sorted(made)), ([b'small'] * 3, ['Ready.png', 'Slow.png']))
+
+    def test_too_many_open_connections_are_turned_away(self):
+        with patch.object(self.server, 'room', BoundedSemaphore(2)):
+            held = [socket.create_connection(('127.0.0.1', self.server.server_port)) for _ in range(2)]
+            for line in held:
+                line.sendall(b'GET /api/build HTTP/1.1\r\n')
+            with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=5) as extra:
+                self.assertEqual(extra.recv(1), b'')
+            for line in held:
+                line.sendall(b'Host: localhost\r\n\r\n')
+                while line.recv(65536):
+                    pass
+                line.close()
+            for _ in held:
+                self.assertTrue(self.server.room.acquire(timeout=5))
+
+    def test_a_supervised_hub_without_its_launcher_never_says_it_is_ready(self):
+        with TemporaryDirectory() as ipc:
+            for stdin in (subprocess.DEVNULL, open(__file__, 'rb')):
+                started = subprocess.run([sys.executable, '-B', str(HERE / 'server.py'), '--port', '0', '--repo-root', str(self.root), '--no-browser'],
+                                         stdin=stdin, capture_output=True, timeout=20, env={**os.environ, 'ASSETHUB_SUPERVISED': ipc})
+                self.assertNotEqual(started.returncode, 0)
+                self.assertIn(b'ASSETHUB_SUPERVISED', started.stderr)
+                self.assertEqual(os.listdir(ipc), [])
+            stdin.close()
+
+    @unittest.skipUnless(find_spec('PIL'), 'needs Pillow')
+    def test_the_started_program_answers_after_making_its_first_small_picture(self):
+        path = f'{ALPHA}/Renders/Noise.png'
+        fixture(self.root, path, noise(900, 300))
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+        hub = subprocess.Popen([sys.executable, '-B', str(HERE / 'server.py'), '--port', str(port), '--repo-root', str(self.root),
+                                '--state-dir', str(self.root / 'started-state')], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            address = f'http://127.0.0.1:{port}'
+            for _ in range(100):
+                try:
+                    urlopen(address + APP_PATH, timeout=2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            with urlopen(f'{address}/api/file/{path}?width=320', timeout=10) as answer:
+                self.assertEqual(answer.headers.get_content_type(), 'image/jpeg')
+            urlopen(address + APP_PATH, timeout=5).close()
+        finally:
+            hub.stdin.close()
+            hub.terminate()
+            hub.wait(10)
+
+    def test_the_worker_keeps_nothing_and_knows_every_language(self):
+        worker = self.request('/sw.js')[0].decode('utf-8')
+        self.assertNotIn('caches.', worker)
+        self.assertNotIn('__WORDS__', worker)
+        for lang in LOCALES:
+            words = json.loads((HERE / f'static/locales/{lang}.json').read_text(encoding='utf-8'))
+            self.assertIn(words['offline_title'], worker)
+
+
+class Relay(socketserver.BaseRequestHandler):
+    """What Tailscale does with a request from the owner's phone: it says for whom it asks and passes everything on."""
+
+    def handle(self):
+        head = b''
+        while b'\r\n\r\n' not in head:
+            part = self.request.recv(65536)
+            if not part:
+                return
+            head += part
+        line, rest = head.split(b'\r\n', 1)
+        with socket.create_connection(('127.0.0.1', self.server.port)) as hub:
+            hub.sendall(line + b'\r\nX-Forwarded-For: 100.64.1.2\r\nX-Forwarded-Proto: https\r\n' + rest)
+            Thread(target=self.carry, args=(self.request, hub), daemon=True).start()
+            self.carry(hub, self.request)
+
+    @staticmethod
+    def carry(source, target):
+        try:
+            while part := source.recv(65536):
+                target.sendall(part)
+            target.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class RelayServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
+PHONE = dict(viewport={'width': 411, 'height': 891}, device_scale_factor=2, is_mobile=True, has_touch=True)
+SIZES = {'phone': (411, 891), 'phone on its side': (891, 411), 'tablet': (820, 1180), 'tablet on its side': (1180, 820)}
+# Anything a finger is meant to hit and can see.
+TARGETS = '''() => [...document.querySelectorAll('button,select,summary,input,textarea,a[href]')].filter(node => {
+  const box = node.getBoundingClientRect();
+  if (!box.width || !box.height || !node.checkVisibility({visibilityProperty: true}) || node.matches('input') && node.closest('label')) return false;
+  const hit = document.elementFromPoint(Math.min(innerWidth - 1, Math.max(0, box.x + box.width / 2)), Math.min(innerHeight - 1, Math.max(0, box.y + box.height / 2)));
+  return hit && (node.contains(hit) || hit.contains(node)) && (box.height < 43.5 || box.width < 43.5);
+}).map(node => `${node.id || node.className || node.tagName} "${node.textContent.trim().slice(0, 20)}" ${Math.round(node.getBoundingClientRect().width)}x${Math.round(node.getBoundingClientRect().height)}`)'''
+# Cards of unlike height, and controls or words that lie on each other.
+CARDS = '''() => {
+  const problems = [], grid = document.querySelector('#grid');
+  const heights = new Set();
+  for (const tile of grid.querySelectorAll('.file-tile')) {
+    tile.scrollIntoView({block: 'center'});
+    heights.add(Math.round(tile.offsetHeight));
+    const shown = [...tile.querySelectorAll('strong span,.tile-meta>*,.round-badge,.tile-review,.file-badge,.latest-badge,.tile-parent,.tile-play,.tile-menu,.batch-checkbox')]
+      .filter(node => node.checkVisibility() && node.getBoundingClientRect().width);
+    const boxes = shown.map(node => {
+      if (node.matches('button,input,.file-badge,.latest-badge')) return node.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(node);
+      const words = range.getBoundingClientRect(), box = node.getBoundingClientRect();
+      return new DOMRect(words.x, words.y, Math.min(words.right, box.right) - words.x, words.height);
+    });
+    const outer = tile.getBoundingClientRect();
+    boxes.forEach((a, i) => {
+      if (a.right > outer.right + 1 || a.bottom > outer.bottom + 1 || a.left < outer.left - 1) problems.push(`${tile.dataset.entry}: ${shown[i].className || shown[i].textContent} leaves the card`);
+      boxes.slice(i + 1).forEach((b, j) => {
+        const wide = Math.min(a.right, b.right) - Math.max(a.left, b.left), high = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (wide > 1.5 && high > 2.5) problems.push(`${tile.dataset.entry}: ${shown[i].className || shown[i].textContent} on ${shown[i + j + 1].className || shown[i + j + 1].textContent}`);
+      });
+    });
+    const end = tile.querySelector('strong span:last-child');
+    if (end && end.scrollWidth > end.clientWidth + 1) problems.push(`${tile.dataset.entry}: the end of the name is cut`);
+  }
+  if (heights.size !== 1) problems.push(`heights ${[...heights]}`);
+  return problems;
+}'''
+SIDEWAYS = '''() => [document.scrollingElement, ...document.querySelectorAll('#inspector,#review-inbox,#library,dialog[open]')]
+  .filter(node => node.scrollWidth > node.clientWidth + 1).map(node => `${node.id || node.tagName} ${node.scrollWidth} > ${node.clientWidth}`)'''
+
+
+@unittest.skipUnless(os.environ.get('ASSETHUB_BROWSER_TESTS') == '1', 'Set ASSETHUB_BROWSER_TESTS=1 with Playwright and Edge')
+class TouchTests(PhoneCase, HTTPFixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from playwright.sync_api import sync_playwright
+
+        for index in range(1, 4):
+            fixture(cls.root, f'{ALPHA}/Renders/Lantern_with_a_very_long_file_name_{index}.png', noise(1600 + index, 500))
+        fixture(cls.root, f'{BETA}/Renders/Door.png', png((90, 60, 40), dimensions=(64, 64)))
+        cls.relay = RelayServer(('127.0.0.1', 0), Relay)
+        cls.relay.port = cls.server.server_port
+        cls.addClassCleanup(cls.relay.server_close)
+        Thread(target=cls.relay.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        cls.addClassCleanup(cls.relay.shutdown)
+        playwright = sync_playwright().start()
+        cls.addClassCleanup(playwright.stop)
+        cls.browser = playwright.chromium.launch(channel='msedge', args=[
+            f'--unsafely-treat-insecure-origin-as-secure=http://{NAME}', f'--host-resolver-rules=MAP {NAME} 127.0.0.1:{cls.relay.server_address[1]}'])
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        super().setUp()
+        hub = self.server.hub
+        self.tailscale.write(serve=proxied((443, f'http://127.0.0.1:{self.server.server_port}')))
+        hub.phone(self.server.server_port, True)
+        (self.root / STORE).unlink(missing_ok=True)
+        assets = {asset.folder_ref: asset.id for asset in hub.catalog().assets.values()}
+        self.lantern, self.door = assets[ALPHA], assets[BETA]
+        hub.request_reviews([
+            {'asset_id': self.lantern, 'summary': 'Two shapes for the lantern.', 'question': 'Which one?',
+             'files': [{'path': f'{ALPHA}/Renders/Lantern_with_a_very_long_file_name_{index}.png', 'caption': f'Shape {index}'} for index in (1, 2)],
+             'options': [{'key': 'a', 'label': 'The light one'}, {'key': 'b', 'label': 'The heavy one'}]},
+            {'asset_id': self.door, 'summary': 'A door.', 'files': [{'path': f'{BETA}/Renders/Door.png', 'caption': 'Door'}]}])
+
+    def open(self, address=APP_PATH, size='phone', **device):
+        """The page as another device sees it: by its private name."""
+        width, height = SIZES[size]
+        context = self.browser.new_context(**{**PHONE, 'viewport': {'width': width, 'height': height}, **device}, locale='en-US')
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(15_000)
+        self.problems = []
+        page.on('pageerror', lambda error: self.problems.append(error.stack))
+        page.goto(f'http://{NAME}{address}')
+        page.wait_for_selector('#pending:enabled', state='attached')
+        return page
+
+    def fits(self, page, where):
+        page.wait_for_timeout(250)
+        self.assertEqual(page.evaluate(SIDEWAYS), [], where)
+        self.assertEqual(page.evaluate(TARGETS), [], where)
+
+    def until(self, page, condition):
+        """Playwright's own wait needs eval, which the page's security policy forbids."""
+        end = time.monotonic() + 15
+        while not page.evaluate(condition):
+            self.assertLess(time.monotonic(), end, condition)
+            page.wait_for_timeout(50)
+
+    def swipe(self, page, *paths):
+        """Fingers that move together, each from one point to another."""
+        tools = page.context.new_cdp_session(page)
+        for step in range(7):
+            kind = 'touchMove' if step else 'touchStart'
+            tools.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [
+                {'id': finger, 'x': a + (c - a) * step / 6, 'y': b + (d - b) * step / 6} for finger, ((a, b), (c, d)) in enumerate(paths)]})
+            page.wait_for_timeout(16)
+        tools.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+    def test_every_screen_fits_and_can_be_tapped(self):
+        for size in SIZES:
+            page = self.open(size=size)
+            page.locator('.queue-open').first.wait_for()
+            self.fits(page, f'{size}: requests')
+            page.locator('.queue-open', has_text='Which one?').tap()
+            page.locator('.review-submit').wait_for()
+            self.fits(page, f'{size}: one request')
+            page.go_back()
+            page.locator('#touch-nav [data-screen=folders]').tap()
+            self.fits(page, f'{size}: folders')
+            page.goto(f'http://{NAME}{APP_PATH}?folder={ALPHA}/Renders')
+            page.locator('.tile-open').first.wait_for()
+            self.fits(page, f'{size}: files')
+            page.locator('#filter-button').tap()
+            self.fits(page, f'{size}: filters')
+            page.go_back()
+            page.locator('#hub-settings').tap()
+            self.fits(page, f'{size}: settings')
+            page.context.close()
+        self.assertEqual(self.problems, [])
+
+    def test_a_review_is_answered_with_a_thumb(self):
+        page = self.open()
+        page.locator('.queue-open', has_text='Which one?').tap()
+        picture = page.locator('#stage-surface img')
+        self.until(page, "document.querySelector('#stage-surface img')?.naturalWidth > 0")
+        self.assertIn('width=1440', picture.get_attribute('src'))
+        box = page.locator('#stage-viewport').bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        self.swipe(page, ((x + 100, y), (x - 100, y)))
+        self.until(page, "document.querySelector('.request-picture[aria-pressed=true]').textContent.includes('Shape 2')")
+        self.until(page, "document.querySelector('#stage-surface img')?.naturalWidth > 0")
+        before = picture.bounding_box()['width']
+        self.swipe(page, ((x - 30, y), (x - 110, y)), ((x + 30, y), (x + 110, y)))
+        self.assertGreater(picture.bounding_box()['width'], before * 2)
+        self.until(page, "!document.querySelector('#stage-surface img').src.includes('width=')")
+        page.locator('.review-choice-options label', has_text='The heavy one').tap()
+        page.locator('#review-panel button[data-status=approved]').tap()
+        page.locator('.review-save-row button').first.tap()
+        self.until(page, "!document.querySelector('#review-next').hidden")
+        saved = json.loads((self.root / STORE).read_text(encoding='utf-8'))[self.lantern]
+        self.assertEqual((saved['status'], saved['choice']['picked']), ('approved', ['b']))
+        self.assertEqual(self.problems, [])
+
+    def test_the_save_button_stays_above_the_keyboard(self):
+        page = self.open()
+        page.locator('.queue-open', has_text='Which one?').tap()
+        page.locator('.review-note-add').tap()
+        note = page.locator('#review-panel .review-text textarea')
+        page.evaluate("""() => {
+          Object.defineProperty(visualViewport, 'height', {get: () => innerHeight - 336, configurable: true});
+          visualViewport.dispatchEvent(new Event('resize'));
+        }""")
+        page.wait_for_timeout(400)
+        save = page.locator('.review-save-row button').first.bounding_box()
+        self.assertLessEqual(save['y'] + save['height'], 891 - 336)
+        text = note.bounding_box()
+        self.assertTrue(0 <= text['y'] and text['y'] + text['height'] <= save['y'] + 1, (text, save))
+        self.assertGreaterEqual(note.evaluate('node => parseFloat(getComputedStyle(node).fontSize)'), 16, 'iPhones zoom in on smaller text')
+
+    def test_the_bar_is_only_away_while_the_keyboard_is_up(self):
+        page = self.open()
+        page.evaluate('''() => {
+          window.covered = 0;
+          Object.defineProperty(visualViewport, 'height', {get: () => innerHeight - window.covered, configurable: true});
+        }''')
+        cover = lambda height, event='resize': page.evaluate(
+            '([height, event]) => { window.covered = height; (event === "resize" ? visualViewport : window).dispatchEvent(new Event(event)); }', [height, event])
+        there = lambda: self.until(page, '''(() => { const bar = document.querySelector('#touch-nav').getBoundingClientRect();
+          return bar.height > 0 && Math.abs(bar.bottom - innerHeight) < 1; })()''')
+        away = lambda: self.until(page, "document.querySelector('#touch-nav').offsetHeight === 0")
+        page.locator('#touch-nav [data-screen=files]').tap()
+        cover(336)
+        page.wait_for_timeout(100)
+        there()
+        page.locator('#search').focus()
+        away()
+        cover(0)  # Android's Back closes the keyboard and the field keeps the focus.
+        there()
+        cover(336)
+        away()
+        page.locator('#search').blur()
+        there()
+        page.locator('#search').focus()
+        away()
+        cover(0, 'pageshow')
+        there()
+
+    def test_back_closes_what_is_open_before_it_leaves_a_screen(self):
+        page = self.open()
+        screen = lambda: page.evaluate("[document.documentElement.dataset.screen, 'detail' in document.documentElement.dataset]")
+        page.locator('.queue-open', has_text='Which one?').tap()
+        page.locator('.review-submit').wait_for()
+        page.locator('.overlay-buttons button').first.tap()
+        self.until(page, "document.querySelector('#workspace').dataset.big !== undefined")
+        page.go_back()
+        self.until(page, "document.querySelector('#workspace').dataset.big === undefined")
+        self.assertEqual(screen(), ['review', True])
+        page.go_back()
+        self.until(page, "!('detail' in document.documentElement.dataset)")
+        self.assertEqual(screen(), ['review', False])
+        page.locator('#touch-nav [data-screen=files]').tap()
+        page.locator('#hub-settings').tap()
+        self.until(page, "document.querySelector('#settings-menu').matches(':popover-open')")
+        page.go_back()
+        self.until(page, "!document.querySelector('#settings-menu').matches(':popover-open')")
+        self.assertEqual(screen(), ['files', False])
+        page.go_back()
+        self.until(page, "document.documentElement.dataset.screen === 'review'")
+        self.assertEqual(self.problems, [])
+
+    def test_an_unsaved_note_survives_the_system_closing_the_app(self):
+        page = self.open()
+        page.locator('.queue-open', has_text='Which one?').tap()
+        page.locator('.review-note-add').tap()
+        page.locator('#review-panel .review-text textarea').fill('Smaller handle, please.')
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        again = page.context.new_page()
+        page.close()
+        again.goto(f'http://{NAME}{APP_PATH}')
+        again.locator('.queue-open', has_text='Which one?').tap()
+        self.until(again, "document.querySelector('#review-panel .review-text textarea')?.value === 'Smaller handle, please.'")
+
+    def test_the_app_can_be_installed_and_says_so_when_the_pc_is_off(self):
+        page = self.open()
+        page.evaluate('navigator.serviceWorker.ready.then(() => true)')
+        page.reload()
+        tools = page.context.new_cdp_session(page)
+        # A private window is the only complaint a test browser may have.
+        self.assertEqual([error['errorId'] for error in tools.send('Page.getInstallabilityErrors')['installabilityErrors'] if error['errorId'] != 'in-incognito'], [])
+        manifest = tools.send('Page.getAppManifest')
+        self.assertEqual((manifest['errors'], json.loads(manifest['data'])['id']), ([], APP_PATH))
+        words = json.loads((HERE / 'static/locales/en.json').read_text(encoding='utf-8'))
+        page.context.route('**/*', lambda route: route.abort())
+        page.reload()
+        page.get_by_text(words['offline_title']).wait_for()
+
+    def test_a_link_from_the_other_hub_or_another_site_opens_the_installed_app(self):
+        page = self.open()
+        page.evaluate('navigator.serviceWorker.ready.then(() => true)')
+        page.reload()
+        self.until(page, 'Boolean(navigator.serviceWorker.controller)')
+        for other in (f'http://{NAME}:4174/', 'http://another-site.example/'):
+            page.route(other, lambda route: route.fulfill(content_type='text/html', body=f'<a href="http://{NAME}{APP_PATH}">Assets</a>'))
+            page.goto(other)
+            page.get_by_text('Assets').tap()
+            page.wait_for_selector('#pending:enabled', state='attached')
+        self.assertEqual(self.problems, [])
+
+    def test_the_address_is_also_a_code_for_the_camera(self):
+        try:
+            import cv2
+            import numpy
+        except ImportError:
+            self.skipTest('needs OpenCV to read the code')
+        page = self.open()
+        for text in (f'https://{NAME}:8443{APP_PATH}', 'a', 'x' * 60, 'x' * 130, 'x' * 200):
+            page.evaluate("text => import('/qr.js').then(qr => { const code = qr.qrPicture(text, ''); code.id = 'code'; code.setAttribute('style', 'position:fixed;inset:0;width:400px;height:400px;z-index:99'); document.querySelector('#code')?.remove(); document.body.append(code); })", text)
+            picture = cv2.imdecode(numpy.frombuffer(page.locator('#code').screenshot(), 'uint8'), cv2.IMREAD_GRAYSCALE)
+            self.assertEqual(cv2.QRCodeDetector().detectAndDecode(picture)[0], text)
+
+    def test_cards_are_one_height_and_no_control_covers_words(self):
+        folder = f'{ALPHA}/Kinds'
+        for name in ('R4_Na.wav', 'R4_Ga_Short.wav', 'Alt_Motor_Demo.wav', 'NameWithoutAnyPlaceToBreakIt_AtAll.wav'):
+            fixture(self.root, f'{folder}/{name}', b'RIFF')
+        for name in ('Door.png', '아주_긴_한국어_파일_이름이_붙은_그림_완성본.png', '아주긴한국어파일이름이붙은그림완성본.png'):
+            fixture(self.root, f'{folder}/{name}', png((90, 60, 40), dimensions=(64, 64)))
+        fixture(self.root, f'{folder}/SM_Lamp_With_A_Long_Name.obj', b'v 0 0 0\n')
+        fixture(self.root, f'{folder}/Inside/A.png', png((90, 60, 40)))
+        fixture(self.root, f'{folder}/Another_Folder_With_A_Long_Name/B.png', png((90, 60, 40)))
+        self.addCleanup(shutil.rmtree, self.root / folder)
+        self.server.hub.catalog(fresh=True)
+        self.server.hub.request_reviews([{'asset_id': self.lantern, 'summary': 'Sounds.', 'files': [
+            {'path': f'{folder}/{name}', 'caption': name} for name in ('SM_Lamp_With_A_Long_Name.obj', 'Door.png')]}])
+        # The narrow one is what a larger system font leaves of a phone.
+        for width, height, language in ((280, 700, 'ko'), (360, 780, 'ko'), (390, 844, 'ja'), (412, 891, 'en&theme=christmas'), (820, 1180, 'ko')):
+            for view in ('grid', 'list'):
+                for place in (f'folder={folder}', 'view=recent'):
+                    with self.subTest(width=width, view=view, place=place):
+                        page = self.open(f'{APP_PATH}?{place}&lang={language}', viewport={'width': width, 'height': height})
+                        page.locator(f'#view-modes [data-view={view}]').tap()
+                        page.locator('.tile-play').first.wait_for()
+                        self.assertEqual(page.evaluate(CARDS), [])
+                        page.context.close()
+
+    def test_what_belongs_to_the_pc_is_not_offered_on_a_phone(self):
+        page = self.open()
+        page.locator('#touch-nav [data-screen=files]').tap()
+        page.locator('#hub-settings').tap()
+        self.until(page, "document.querySelector('#settings-menu').matches(':popover-open')")
+        self.assertEqual(page.evaluate("[...document.querySelectorAll('[data-local]')].filter(node => node.checkVisibility()).length"), 0)
+        self.assertGreater(page.locator('[data-local]').count(), 10)
+        page.goto(f'http://{NAME}{APP_PATH}?file={ALPHA}/Renders/Lantern_with_a_very_long_file_name_1.png')
+        page.locator('#touch-nav [data-screen=files]').tap()
+        page.locator('.tile-open').first.dispatch_event('contextmenu')
+        menu = page.locator('[role=menu] :is([role=menuitem], button)')
+        menu.first.wait_for()
+        words = json.loads((HERE / 'static/locales/en.json').read_text(encoding='utf-8'))
+        self.assertNotIn(words['open_folder_in_file_explorer'], ' '.join(menu.all_inner_texts()))
+        self.assertEqual(self.problems, [])
+
+    def test_the_pc_offers_to_turn_off_while_tailscale_is_off(self):
+        self.tailscale.write(backend=None)
+        context = self.browser.new_context(locale='en-US')
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(15_000)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}{APP_PATH}')
+        page.locator('#hub-settings').click()
+        page.locator('#phone-open').click()
+        words = json.loads((HERE / 'static/locales/en.json').read_text(encoding='utf-8'))
+        dialog = page.locator('#phone-setup')
+        dialog.get_by_text(words['phone_stopped'], exact=True).wait_for()
+        off = dialog.get_by_role('button', name=words['phone_turn_off'], exact=True)
+        off.click()
+        off.wait_for(state='detached')
+        dialog.get_by_text(words['phone_stopped'], exact=True).wait_for()
+        self.assertEqual(self.server.hub.phone_approval()[0], None)
+
+    def test_a_pc_window_keeps_its_layout(self):
+        page = self.open(size='tablet on its side', is_mobile=False, has_touch=False, device_scale_factor=1)
+        self.assertEqual(page.evaluate("[...document.querySelectorAll('.touch-only')].filter(node => node.checkVisibility()).length"), 0)
+        self.assertLess(page.locator('#hub-settings').bounding_box()['height'], 40)
+
+
+if __name__ == '__main__':
+    unittest.main()

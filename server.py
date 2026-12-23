@@ -1,13 +1,17 @@
 """GameAssetHub: browse and review local asset files with Python 3.11+."""
 
 import argparse
+from base64 import b64decode, b64encode
 import codecs
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 import errno
+import gzip
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import mimetypes
@@ -22,23 +26,25 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Lock, RLock, Thread
+from threading import BoundedSemaphore, Lock, RLock, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
 from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt, choice_lines
 from batch_tools import FileTools, Organization, checked_location, checked_path, open_record, version as file_version
-from catalog import (AUDIO, BROWSER_MEDIA, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
+from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
                      relative_parts, visible_ref)
-from hub_config import cli_overrides, mcp_snippets
-from hub_i18n import LOCALES, msg
+from hub_config import (PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off, phone_on,
+                        phone_state, project_identity)
+from hub_i18n import LOCALES, msg, said
 from hub_update import CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, supervise, update_issue, version, write_object
 from image_headers import PNG_COLORS, image_header
 from index_cache import IndexCache, MISS
-from language_packs import LanguagePacks
-from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, answer_time, answered_after_request, attachment_snapshots,
-                           last_sent, public_review, public_sent, request_files, request_focus, round_state, sent_snapshot)
+from language_packs import MAX_PLUGIN_ZIP, LanguagePacks, PluginStore
+from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, IMAGE_REF, answer_time, answered_after_request,
+                           answer_options, attachment_snapshots, decision, last_sent, note_label, public_review, public_sent,
+                           request_files, request_focus, review_result, round_state, sent_snapshot)
 from thumbnails import (BLEND_THUMB_RENDERER, MAX_THUMB, ThumbnailCache, ThumbnailLocationError,
                         extract_blend_preview, glb_key, thumb_key)
 
@@ -51,7 +57,6 @@ TASTE_LOG = 'taste_log.jsonl'
 TASTE_WRITE_WARNING = msg('the_review_was_saved_but_the_preference')
 TASTE_PICTURE_REF = re.compile(r'\[\[image:([^\]\r\n]+)\]\]')
 CHOICE_FIELDS = ('picked', 'other', 'reason', 'option_notes', 'other_checked', 'used_precheck')
-IMAGE_REF = re.compile(r'(?<![\w#])#([0-9]+)\b')
 REQUEST_CHOICE_FIELDS = ('question', 'options', 'recommended')
 REQUEST_FILE_FIELDS = ('file', 'files')
 MAX_REQUEST_FILES = 32
@@ -59,18 +64,28 @@ MAX_CAPTION = 240
 OPTION_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
-STATIC = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
+# The page has a path of its own: Android tells installed web apps on one computer apart by path, not by port.
+APP_PATH = '/assethub/'
+STATIC = {APP_PATH: 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
+          '/theme-christmas.css': 'theme-christmas.css', '/christmas.js': 'christmas.js',
           '/i18n.js': 'i18n.js',
           '/viewer.js': 'viewer.js', '/viewer-controls.js': 'viewer-controls.js', '/model-assets.js': 'model-assets.js',
           '/fbx-animation.js': 'fbx-animation.js', '/uv-view.js': 'uv-view.js', '/uv-layout.js': 'uv-layout.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
           '/media-text.js': 'media-text.js', '/actions-menu.js': 'actions-menu.js', '/catalog-query.js': 'catalog-query.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
-          '/review-round.js': 'review-round.js', '/dom-sync.js': 'dom-sync.js',
+          '/review-round.js': 'review-round.js', '/review-result.js': 'review-result.js', '/dom-sync.js': 'dom-sync.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
+          '/fxrec.js': 'fxrec.js', '/effect-player.js': 'effect-player.js', '/flipbook.js': 'flipbook.js',
+          '/audio-player.js': 'audio-player.js', '/audio-view.js': 'audio-view.js',
           '/review-attachments.js': 'review-attachments.js', '/ai-delivery.js': 'ai-delivery.js',
           '/review-inbox.js': 'review-inbox.js', '/updates.js': 'updates.js',
+          '/mobile.css': 'mobile.css', '/mobile.js': 'mobile.js', '/touch.js': 'touch.js',
+          '/manifest.webmanifest': 'app-manifest.json', '/sw.js': 'sw.js',
+          '/phone-setup.js': 'phone-setup.js', '/qr.js': 'qr.js',
+          '/plugins.js': 'plugins.js', '/plugin-bridge.js': 'plugin-bridge.js',
+          '/plugin-settings.js': 'plugin-settings.js', '/plugin-frame.js': 'plugin-frame.js',
           '/daylight-interior.hdr': 'daylight-interior.hdr',
           **{f'/locales/{lang}.json': f'locales/{lang}.json' for lang in LOCALES}}
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg',
@@ -80,7 +95,33 @@ TYPES = {'.js': 'text/javascript; charset=utf-8', '.wav': 'audio/wav', '.ogg': '
          **VIDEO_TYPES, **OVERWRITE_TYPES}
 CSP = ("default-src 'self'; script-src 'self' https://esm.sh; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://esm.sh data: blob:; "
-       "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+       "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ")
+# What a person sees who opens an address that has no page or is not open to them.
+REFUSAL = '''<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GameAssetHub</title><style>:root {{color-scheme:light dark;font:16px/1.6 "Segoe UI",system-ui,sans-serif}}
+body {{min-height:90dvh;margin:0;padding:24px;display:grid;place-content:center;justify-items:center;gap:20px;text-align:center;word-break:keep-all}}
+p {{max-width:420px;margin:0}} a {{padding:11px 22px;border-radius:10px;background:#5059d5;color:#fff;font-weight:700;text-decoration:none}}</style></head>
+<body><p>{text}</p><a href="{home}">{link}</a></body></html>'''
+# A plugin frame has an origin of its own and no network at all; its files arrive by message.
+PLUGIN_CSP = ("sandbox allow-scripts; default-src 'none'; script-src 'sha256-{}' blob:; worker-src blob:; "
+              "style-src 'unsafe-inline'; img-src blob: data:; media-src blob: data:; font-src blob: data:; "
+              "base-uri 'none'; form-action 'none'; frame-ancestors ")
+# What another device may do: look, answer and deliver reviews, and keep its own collections and searches.
+# Whatever is not listed works only on the PC that runs the hub.
+FROM_AFAR = {
+    'GET': {'/api/build', '/api/update', '/api/plugins', '/api/plugins/bundle', '/api/plugins/allowed', '/api/plugins/file', '/api/file',
+            '/api/text', '/api/audio-info', '/api/image-info', '/api/image-meta', '/api/tree', '/api/review-picture',
+            '/api/folder-filter-index', '/api/folder', '/api/recent', '/api/thumb', '/api/blend-preview', '/api/organization',
+            '/api/config', '/api/settings/languages', '/api/catalog/signature', '/api/assets', '/api/asset', '/api/ai/status',
+            '/api/reviews', '/api/review-inbox', '/api/review-queue', '/api/review-deliveries', '/api/reviews/pending',
+            '/api/reviews/handoff', '/api/review', '/api/engine-sync'},
+    'POST': {'/api/update/heartbeat', '/api/review', '/api/reviews/batch', '/api/reviews/export', '/api/review-inbox/dismiss',
+             '/api/ai/send', '/api/save-markup', '/api/review-attachment', '/api/plugins/tags', '/api/collections', '/api/saved-filters'},
+    'DELETE': {'/api/review-attachment'}}
+APP_ICONS = ('/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/apple-touch-icon.png')
+SMALL_WIDTHS = {'320', '1440'}
+MAX_SMALL_PICTURES = 48 * 1024**2
+MAX_REQUESTS = 64
 CHUNK = 256 * 1024
 MAX_UPLOAD = 2 * 1024**3
 MAX_IMAGE = 40 * 1024**2
@@ -88,8 +129,14 @@ MAX_TEXT = 256 * 1024
 BLEND_PREVIEW_TIMEOUT = 30
 RESERVED = re.compile(r'(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])')
 TARGETS = {'root': '', 'concept': 'Concept', 'work': 'Work', 'render': 'Renders', 'export': 'Export', 'audio': 'Import'}
-TAILSCALE_NET = ipaddress.ip_network('100.64.0.0/10')
 LOCAL_HOSTNAMES = frozenset(filter(None, ('127.0.0.1', 'localhost', socket.gethostname().lower())))
+
+
+def plugin_frame():
+    # HTML parsing turns CRLF into LF before the browser hashes an inline script.
+    script = (HOME / 'static/plugin-frame.js').read_bytes().replace(b'\r\n', b'\n')
+    page = b'<!doctype html><html><head><meta charset="utf-8"></head><body><script>' + script + b'</script></body></html>'
+    return page, PLUGIN_CSP.format(b64encode(sha256(script).digest()).decode('ascii'))
 
 
 def build_token():
@@ -111,28 +158,12 @@ def build_token():
 STARTED_BUILD = build_token()
 
 
-def _allowed_host(host_header, port):
-    if not host_header:
-        return False
-    if ':' in host_header:
-        host, _, port_str = host_header.rpartition(':')
-        ts_https_proxy = host.lower().endswith('.ts.net') and port_str in ('443', '8443')
-        if port_str != str(port) and not ts_https_proxy:
-            return False
-    else:
-        host = host_header
-        if host.lower() not in LOCAL_HOSTNAMES and not (host.lower().endswith('.ts.net') and len(host) > len('.ts.net')):
-            return False
-    host_lower = host.lower()
-    if host_lower in LOCAL_HOSTNAMES:
-        return True
-    if host_lower.endswith('.ts.net') and len(host_lower) > len('.ts.net') and re.fullmatch(r'[a-z0-9.-]+', host_lower):
-        return True
+def names_this_pc(host, port):
     try:
-        addr = ipaddress.ip_address(host.strip('[]'))
+        place = urlsplit(f'//{host}')
+        return place.port in (None, port) and (place.hostname in LOCAL_HOSTNAMES or ipaddress.ip_address(place.hostname or '').is_loopback)
     except ValueError:
         return False
-    return addr.is_loopback or addr.is_private or addr in TAILSCALE_NET
 
 
 def safe_name(name):
@@ -428,8 +459,10 @@ def request_choice(data):
         if not isinstance(options, list) or not 2 <= len(options) <= 8:
             raise HubError(400, msg('enter_2_to_8_options'))
         for option in options:
-            if not isinstance(option, dict) or option.keys() != {'key', 'label'}:
+            if not isinstance(option, dict) or option.keys() - {'result'} != {'key', 'label'}:
                 raise HubError(400, msg('enter_a_key_and_name_for_each'))
+            if option.get('result', 'approved') not in ('approved', 'changes'):
+                raise HubError(400, msg('an_option_result_is_approved_or_changes'))
             key, label = option['key'], option['label']
             if (not isinstance(key, str) or not OPTION_KEY.fullmatch(key) or key in keys or key == 'other' or
                     not isinstance(label, str) or not label.strip() or len(label) > 500):
@@ -464,8 +497,9 @@ def choice_for(record):
     answer = record.get('choice', {})
     if not answer and not any(key in req for key in REQUEST_CHOICE_FIELDS):
         return None
-    choice = dict(question=req.get('question'), options=req.get('options', []),
-                  picked=answer.get('picked', []), other=answer.get('other', ''), reason=answer.get('reason', ''))
+    picked = answer.get('picked', [])
+    choice = dict(question=req.get('question'), options=answer_options(req.get('options', []), picked),
+                  picked=picked, other=answer.get('other', ''), reason=answer.get('reason', ''))
     for key in ('option_notes', 'other_checked', 'used_precheck'):
         if key in answer:
             choice[key] = answer[key]
@@ -486,7 +520,8 @@ def review_choice_answer(req, saved, data, completing):
     option_notes = data.get('option_notes', before.get('option_notes', {}))
     untouched = data.get('used_precheck', not (other or other_checked) and
                          (default_pick or ('picked' not in data and before.get('used_precheck', False))))
-    keys = [option['key'] for option in req.get('options', ())]
+    own_keys = [option['key'] for option in req.get('options', ())]
+    keys = [option['key'] for option in answer_options(req.get('options', []))]
     if (not isinstance(picked, list) or len(picked) > len(keys) or
             any(not isinstance(key, str) or key not in keys for key in picked) or len(set(picked)) != len(picked)):
         raise HubError(400, msg('check_the_options_in_the_current_review'))
@@ -497,7 +532,7 @@ def review_choice_answer(req, saved, data, completing):
         raise HubError(400, msg('check_the_length_of_other_500_characters'))
     if type(other_checked) is not bool or other_checked and not keys:
         raise HubError(400, msg('check_whether_other_is_selected'))
-    if (not isinstance(option_notes, dict) or option_notes.keys() - set(keys) or
+    if (not isinstance(option_notes, dict) or option_notes.keys() - set(own_keys) or
             any(not isinstance(text, str) or len(text) > 2000 for text in option_notes.values())):
         raise HubError(400, msg('check_the_notes_for_the_current_options'))
     answer = dict(picked=[key for key in keys if key in picked], other=other, reason=reason)
@@ -569,7 +604,8 @@ def taste_markdown(taste, local_time, asset, pictures, folder, paths):
                       lambda match: ''.join('\\' + char for char in match[0]), text)
 
     lines = [f'## {local_time:%H:%M} · {plain(asset.name)}', '',
-             f'- 애셋 경로: {plain(asset.folder_ref)}', f'- 판정: {STATUS_LABELS[taste["status"]]}', '']
+             f'- 에셋 경로: {plain(asset.folder_ref)}',
+             f'- 판정: {decision(taste["status"], taste) if taste["options"] else STATUS_LABELS[taste["status"]]}', '']
 
     def text_section(label, value):
         if not value:
@@ -598,7 +634,7 @@ def taste_markdown(taste, local_time, asset, pictures, folder, paths):
         lines.append('')
     text_section('기타 답변', taste['other'])
     text_section('이유', taste['reason'])
-    text_section('리뷰 메모', taste['note'])
+    text_section(note_label(taste['status']), taste['note'])
     for key, note in taste.get('option_notes', {}).items():
         text_section(f'선택지 {plain(key)} 메모', note)
     links = []
@@ -706,18 +742,22 @@ def review_counts(reviews):
 
 
 class Hub:
-    def __init__(self, paths, config_path=None, *, state_override=None, title_override=None):
+    def __init__(self, paths, config_path=None, *, state_override=None, title_override=None, plugins=True):
         self.paths = paths
         self.snapshot = None
         self.browser_inventory = None
         self.lock = RLock()
         self.inventory_lock = Lock()
+        self.phone_lock = Lock()
+        self.phone_door = PhoneDoor()
+        self.identity = project_identity(paths.repo, config_path, paths.state_dir if state_override is not None else None)
         self.inventory_pending = None
         self.cache = IndexCache(paths.state_dir, paths.repo)
         self.organization = Organization(paths)
         self.file_tools = FileTools(paths, self.organization)
         self.thumbs = ThumbnailCache(paths.state_dir / 'thumbs')
         self.languages = LanguagePacks(paths.state_dir)
+        self.plugins = PluginStore(paths.state_dir, disabled=not plugins)
         self.blend_lock = Lock()
         self.blend_pending = {}
         self.dispatch_lock = Lock()
@@ -727,8 +767,7 @@ class Hub:
 
     def config(self):
         engine = dict(id=self.paths.engine, name=self.paths.adapter.name) if self.paths.adapter else None
-        return dict(title=self.paths.title, engine=engine, markup_prefix=self.paths.markup_prefix)
-
+        return dict(title=self.paths.title, engine=engine, markup_prefix=self.paths.markup_prefix, project=self.identity)
 
     def inventory(self):
         with self.inventory_lock:
@@ -819,7 +858,7 @@ class Hub:
             path, info = checked_path(self.paths, ref, self.paths.edit_roots)
         except FileNotFoundError as exc:
             raise HubError(404, msg('original_file_not_found')) from exc
-        allowed = MODELS if write else MODELS | {'.blend'}
+        allowed = MODELS | EFFECTS | AUDIO if write else MODELS | EFFECTS | AUDIO | {'.blend'}
         if path.suffix.lower() not in allowed or not path.is_file():
             raise HubError(403, msg('this_format_does_not_support_thumbnails'))
         if requested_version is not None and requested_version != str(info.st_mtime_ns):
@@ -923,18 +962,19 @@ class Hub:
 
     def taste_settings(self):
         state = self.paths.state_dir
-        path = taste_output_path(state, SETTINGS_FILE)
-        try:
-            settings = read_json(path)
-        except FileNotFoundError:
-            settings = {}
-        except (ValueError, RecursionError) as exc:
-            raise HubError(409, msg('check_the_server_settings_file_format_settings')) from exc
-        data = settings.get('taste', {}) if isinstance(settings, dict) else None
+        data = self.read_settings().get('taste', {})
         if (not isinstance(data, dict) or type(data.get('enabled', False)) is not bool or
                 not isinstance(data.get('folder', ''), str)):
             raise HubError(409, msg('check_the_preference_log_setting_in_the'))
-        return dict(enabled=data.get('enabled', False), folder=data.get('folder', ''), default_folder=str(state))
+        return dict(enabled=data.get('enabled', False), folder=data.get('folder', ''), default_folder=str(state),
+                    url=self.paths.taste_url)
+
+    def asks_reason(self):
+        """Whether the answer form has a box for the reason: only while the log that keeps it is on."""
+        try:
+            return self.taste_settings()['enabled']
+        except (HubError, OSError):
+            return False
 
     def save_taste_settings(self, data):
         if data.keys() - {'enabled', 'folder'} or not data:
@@ -956,8 +996,58 @@ class Hub:
                     raise HubError(400, msg('could_not_create_or_write_to_the')) from exc
                 value = str(folder) if value.strip() else ''
             preferences = dict(enabled=enabled, folder=value)
-            write_object(taste_output_path(state, SETTINGS_FILE), {'taste': preferences})
-            return {**preferences, 'default_folder': str(state)}
+            self.write_settings(taste=preferences)
+            return self.taste_settings()
+
+    def read_settings(self):
+        try:
+            settings = read_json(taste_output_path(self.paths.state_dir, SETTINGS_FILE))
+        except FileNotFoundError:
+            return {}
+        except (ValueError, RecursionError) as exc:
+            raise HubError(409, msg('check_the_server_settings_file_format_settings')) from exc
+        if not isinstance(settings, dict):
+            raise HubError(409, msg('check_the_server_settings_file_format_settings'))
+        return settings
+
+    def write_settings(self, **changes):
+        write_object(taste_output_path(self.paths.state_dir, SETTINGS_FILE), {**self.read_settings(), **changes})
+
+    def phone(self, port, on=None):
+        """The private address of this hub. `on` lets other devices in through it, or keeps them out again."""
+        with self.phone_lock:
+            (accepted, made), problem = self.phone_approval(), {}
+            try:
+                if on:
+                    accepted, added = phone_on(port)
+                    made = accepted if added else made
+                    self.keep_phone(accepted, made)
+                elif on is False and (accepted or made):
+                    # Other devices are kept out first, whatever Tailscale says about its part.
+                    accepted = None
+                    self.keep_phone(accepted, made)
+                    if made:
+                        phone_off(port, made)
+                        made = None
+                        self.keep_phone(accepted, made)
+            except PhoneError as exc:
+                problem = {'problem': exc.args[0], 'allow': exc.link}
+            # The approval counts whether or not its address can be reached now, so it can always be taken back.
+            return {**phone_state(port, accepted, made), 'approved': accepted, **problem}
+
+    def phone_approval(self):
+        """The address this project let other devices in through, and the one it added. Projects can share a settings file."""
+        settings = self.read_settings()
+        return (settings.get('phone_address'), settings.get('phone_made')) if settings.get('phone_project') == self.identity else (None, None)
+
+    def keep_phone(self, accepted, made):
+        with self.review_transaction(write=True):
+            self.write_settings(phone_project=self.identity, phone_address=accepted, phone_made=made)
+
+    def lets_in(self, headers, port):
+        """Whether a request that came through Tailscale is from the owner's own device, by the address this project turned on."""
+        address = f'https://{headers.get("Host", "").lower()}'
+        return from_own_device(headers) and address == self.phone_approval()[0] and self.phone_door.private(address, port)
 
     def open_taste_folder(self):
         settings = self.taste_settings()
@@ -971,6 +1061,22 @@ class Hub:
         if info is None or not stat.S_ISDIR(info.st_mode):
             raise HubError(404, msg('language_folder_invalid'))
         return self.open_settings_folder(folder, 'language_folder_invalid')
+
+    def open_plugin_folder(self):
+        folder, _ = checked_location(self.plugins.root, self.paths.state_dir, allow_missing=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        return self.open_settings_folder(folder, 'plugin_folder_not_opened')
+
+    def plugin_file(self, query):
+        entry = self.plugins.allowed(query, 'files')
+        file = self.paths.media(query.get('path'))
+        if file.suffix.lower() not in FILES and file.suffix.lower() not in entry['extensions'] and not is_text(file):
+            raise HubError(403, msg('this_file_type_cannot_be_served'))
+        return file
+
+    def plugin_tags(self, data):
+        self.plugins.allowed(data, 'tags')
+        return self.batch_reviews({key: data[key] for key in ('asset_ids', 'add_tag', 'remove_tag') if key in data})
 
     @staticmethod
     def open_settings_folder(folder, error_id):
@@ -1096,9 +1202,18 @@ class Hub:
     def answer_review(self, asset_id, previous, fields, data, focus=None, *, complete_request=True):
         req = answer_request(previous)
         status = fields['status']
-        completing = complete_request and review_request_state(previous) == 'waiting' and status in ANSWERED_STATUSES
+        # Without a pressed result, the choice decides.
+        follows_choice = status == 'unreviewed' and req.get('options') and any(key in data for key in CHOICE_FIELDS)
+        completing = (complete_request and review_request_state(previous) == 'waiting' and
+                      (follows_choice or status in ANSWERED_STATUSES))
         old_choice = previous.get('choice')
-        answer = review_choice_answer(req, old_choice, data, completing)
+        # Only an approval without a choice of its own accepts the recommendation.
+        answer = review_choice_answer(req, old_choice, data, completing and status == 'approved')
+        if follows_choice:
+            status = review_result(answer_options(req['options']), answer or dict(picked=[], other=''))
+            if status is None:
+                raise HubError(400, msg('pick_a_result'))
+            fields = {**fields, 'status': status}
         before = review_fields(previous)
         changed = completing or answer != old_choice or any(fields[key] != before[key] for key in ('status', 'notes'))
         if previous and fields == before and not changed:
@@ -1119,19 +1234,22 @@ class Hub:
         at = record['updated_at']
         answer = record.get('choice') or dict(picked=[], other='', reason='')
         markups = record.get('markups', [])
-        images = list(dict.fromkeys(referenced_images(answer['reason'], markups, self.paths)
-                                    + referenced_images(answer['other'], markups, self.paths)))
-        if focus and focus not in images:
+        images = list(dict.fromkeys(path for text in (answer['reason'], answer['other'], record['notes'])
+                                    for path in referenced_images(text, markups, self.paths)))
+        sounds = [focus] if focus and Path(focus).suffix.lower() in AUDIO else []
+        if focus and not sounds and focus not in images:
             images.insert(0, focus)
         logged_answer = {key: value for key, value in answer.items() if key != 'other_checked'}
         taste = dict(schema=1, id=f'hub:{asset_id}:{at}', at=at, source='hub', project=self.paths.repo.name,
                      subject=req.get('question') or req.get('summary', ''), asset=asset_id,
-                     images=images, question=req.get('question'), options=req.get('options', []),
+                     images=images, question=req.get('question'), options=answer_options(req.get('options', []), answer['picked']),
                      **logged_answer, note=record['notes'], status=record['status'], recommended=req.get('recommended', []))
         option_images = {key: paths for key, text in answer.get('option_notes', {}).items()
                          if (paths := referenced_images(text, markups, self.paths))}
         if option_images:
             taste['option_images'] = option_images
+        if sounds:
+            taste['sounds'] = sounds
         pictures = [*images, *(item['path'] for item in markups), *(item['path'] for item in request_files(req))]
         for text in (req.get('summary', ''), req.get('question', ''), *(option['label'] for option in taste['options'])):
             pictures.extend(match[1] for match in TASTE_PICTURE_REF.finditer(text))
@@ -1324,7 +1442,7 @@ class Hub:
             if asset is not None:
                 chosen = next((f for f in asset.files if f['path'] == preview_file), None) if preview_file else None
                 if chosen is None:
-                    chosen = (next((f for f in asset.files if f['kind'] in ('model', 'image')), None)
+                    chosen = (next((f for f in asset.files if f['kind'] in ('model', 'effect', 'image')), None)
                               or (asset.files[0] if asset.files else None))
                 if chosen is not None:
                     preview_file = chosen['path']
@@ -1428,9 +1546,6 @@ class Hub:
                 raise HubError(403, msg('attachments_must_be_saved_in_a_real'))
             reviews = self.read_reviews()
             previous = reviews.get(asset.id, {})
-            review = review_fields(previous)
-            if review['status'] == 'unreviewed':
-                review['status'] = 'changes'
             folder.mkdir(parents=True, exist_ok=True)
             slug = safe_name(re.sub(r'[^\w-]+', '_', asset.id)[:80])
             stem = f'{slug}_{datetime.now():%Y%m%d_%H%M%S}'
@@ -1439,7 +1554,7 @@ class Hub:
             with staged_image(folder, data) as temp:
                 path = numbered_file(temp, folder, names)
                 entry = dict(path=self.paths.markup_prefix + path.name, **fields, created_at=iso_time())
-                record = reviews[asset.id] = review_event(previous, review, answer_request_on_save=False)
+                record = reviews[asset.id] = review_event(previous, review_fields(previous), answer_request_on_save=False)
                 record['markups'] = [*previous.get('markups', []), entry]
                 try:
                     self.write_reviews(reviews)
@@ -1488,10 +1603,12 @@ class Hub:
                            for other in attachment_snapshots(current, include_current=other_id != asset.id)
                            for item in other.get('markups', [])):
                         raise HubError(409, msg('this_attachment_is_used_by_another_or'))
-                record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
+                removed = previous.index(entry) + 1
+                fields = review_fields(original)
+                fields['notes'] = drop_image_ref(fields['notes'], removed)
+                record = reviews[asset.id] = review_event(original, fields, answer_request_on_save=False)
                 record['markups'] = [item for item in previous if item['path'] != ref]
                 if choice := original.get('choice'):
-                    removed = previous.index(entry) + 1
                     renumbered = dict(choice, reason=drop_image_ref(choice.get('reason', ''), removed),
                                       other=drop_image_ref(choice.get('other', ''), removed))
                     if 'option_notes' in choice:
@@ -1721,7 +1838,7 @@ class Hub:
             primary = {}
             if asset:
                 for file in asset.files:
-                    if file['kind'] in ('blend', 'model', 'image', 'audio', 'video', 'text', 'manifest'):
+                    if file['kind'] in ('blend', 'model', 'effect', 'image', 'audio', 'video', 'text', 'manifest'):
                         primary.setdefault(file['kind'], str(self.paths.repo / file['path']))
             sources = list(primary.values())
             attachments = self.review_attachments(record)
@@ -1732,8 +1849,8 @@ class Hub:
                              f'- 판 {lifecycle["round"]}{revision}', f'- 답변 버전: {lifecycle["answered_at"]}'))
             if choice := choice_for(record):
                 rows[-1]['choice'] = choice
-                markdown.extend(('', '### 리뷰 선택', *(f'- {line}' for line in choice_lines(choice))))
-            markdown.extend(('', '### 리뷰 메모', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
+                markdown.extend(('', '### 리뷰 선택', *(f'- {line}' for line in choice_lines(choice, fields['status']))))
+            markdown.extend(('', f'### {note_label(fields["status"])}', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
             markdown.extend((f'- {source}' for source in sources) if sources else ('- (없음)',))
             markdown.extend(('', '### 리뷰 첨부'))
             markdown.extend((f'- [{item["ref"]} · {ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
@@ -1904,7 +2021,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(length))
         self.send_header('Cache-Control', headers.pop('Cache_Control',
                          'no-cache' if status in (200, 206, 304) and 'ETag' in headers else 'no-store'))
-        self.send_header('Content-Security-Policy', CSP)
+        ancestors = self.server.hub.paths.embed_origins
+        if policy := headers.pop('Plugin_Policy', None):
+            # Every ancestor is checked, so a hub embedded elsewhere has to name that page here too.
+            self.send_header('Content-Security-Policy', policy + ' '.join(("'self'", *ancestors)))
+            self.send_header('X-DNS-Prefetch-Control', 'off')
+        else:
+            self.send_header('Content-Security-Policy', CSP + (' '.join(ancestors) or "'none'"))
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Referrer-Policy', 'no-referrer')
@@ -1912,9 +2035,35 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key.replace('_', '-'), value)
         self.end_headers()
 
+    @property
+    def on_this_pc(self):
+        return names_this_pc(self.headers.get('Host', ''), self.server.server_port) and not forwarded(self.headers)
+
+    def packed(self, data, headers):
+        """Text for another device, which may be on a slow line."""
+        if self.on_this_pc or len(data) < 1400 or 'gzip' not in self.headers.get('Accept-Encoding', ''):
+            return data
+        headers['Content_Encoding'] = 'gzip'
+        return gzip.compress(data, 5)
+
     def send_json(self, status, value, **headers):
-        data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        data = self.packed(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8'), headers)
         self.send_common(status, 'application/json; charset=utf-8', len(data), X_Asset_Hub_Build=STARTED_BUILD, **headers)
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    @property
+    def page_visit(self):
+        """Someone opened this address, instead of a page asking for data."""
+        return self.command in ('GET', 'HEAD') and (self.headers.get('Sec-Fetch-Mode') == 'navigate' or urlsplit(self.path).path == APP_PATH)
+
+    def refuse(self, status, problem):
+        if not self.page_visit:
+            return self.send_json(status, {'error': problem})
+        wanted = [name.strip()[:2].lower() for name in self.headers.get('Accept-Language', '').split(',')]
+        lang = next((name for name in wanted if name in LOCALES), 'en')
+        data = REFUSAL.format(lang=lang, home=APP_PATH, text=escape(said(problem, lang)), link=escape(said(msg('open_the_hub'), lang))).encode('utf-8')
+        self.send_common(status, 'text/html; charset=utf-8', len(data))
         if self.command != 'HEAD':
             self.wfile.write(data)
 
@@ -1923,13 +2072,21 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get('Origin')
         fetch_site = self.headers.get('Sec-Fetch-Site')
         req_path = urlsplit(self.path).path
+        # A page allowed to embed the hub opens it from another origin; frame-ancestors decides which pages may.
+        embedded = req_path in ('/', APP_PATH) and self.server.hub.paths.embed_origins and self.headers.get('Sec-Fetch-Dest') == 'iframe'
+        # The installed app's own service worker passes a visit on, and then the destination is 'empty'.
         top_nav = (self.command in ('GET', 'HEAD') and not req_path.startswith('/api/') and
                    self.headers.get('Sec-Fetch-Mode') == 'navigate' and
-                   self.headers.get('Sec-Fetch-Dest') in ('document', None))
-        if (self.client_address[0] not in ('127.0.0.1', '::1') or not _allowed_host(req_host, self.server.server_port) or
+                   (embedded or self.headers.get('Sec-Fetch-Dest') in ('document', 'empty', None)))
+        if (self.client_address[0] not in ('127.0.0.1', '::1') or
                 origin not in (None, f'http://{req_host}', f'https://{req_host}') or
                 (not top_nav and fetch_site in ('cross-site', 'same-site'))):
             raise HubError(403, msg('this_address_can_only_be_used_from'))
+        if not self.on_this_pc:
+            if not self.server.hub.lets_in(self.headers, self.server.server_port):
+                raise HubError(403, msg('phone_access_off' if from_own_device(self.headers) else 'this_address_can_only_be_used_from'))
+            if req_path.startswith('/api/') and not req_path.startswith('/api/file/') and req_path not in FROM_AFAR['GET' if self.command == 'HEAD' else self.command]:
+                raise HubError(403, msg('only_on_the_hub_pc'))
         if self.command in ('POST', 'DELETE') and self.headers.get('X-Asset-Hub') != '1':
             raise HubError(403, msg('only_requests_from_the_hub_are_allowed'))
 
@@ -1954,6 +2111,42 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(value, dict):
             raise HubError(400, msg('a_json_object_is_required'))
         return value
+
+    def send_data(self, data, content_type, etag, **headers):
+        if self.headers.get('If-None-Match') == etag:
+            self.send_common(304, content_type, 0, ETag=etag, **headers)
+            return
+        data = self.packed(data, headers) if content_type.startswith(('text/', 'application/')) else data
+        self.send_common(200, content_type, len(data), ETag=etag, **headers)
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def serve_static(self, path):
+        data = path.read_bytes()
+        content_type = ('application/manifest+json' if path.name == 'app-manifest.json' else
+                        'text/html; charset=utf-8' if path.suffix == '.html' else TYPES.get(path.suffix) or mimetypes.guess_type(path.name)[0])
+        if path.name == 'sw.js':
+            # The words shown while the hub is unreachable travel inside the worker, because nothing can be fetched then.
+            words = {lang: {key.removeprefix('offline_'): text for key, text in read_json(HOME / f'static/locales/{lang}.json').items()
+                            if key.startswith('offline_')} for lang in LOCALES}
+            data = data.replace(b'__WORDS__', json.dumps(words, ensure_ascii=False).encode('utf-8'))
+        if path.name == 'index.html' and not self.on_this_pc:
+            data = data.replace(b'<html ', b'<html data-afar ', 1)  # Hides what another device may not do.
+        self.send_data(data, content_type, f'"{blake2b(data, digest_size=12).hexdigest()}"')
+
+    def serve_picture(self, path, width, stamped):
+        """A small copy when it helps, or the file itself."""
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise HubError(404, msg('file_not_found_2')) from exc
+        small = self.server.small_picture(path, info, int(width))
+        if small is None:
+            self.serve_file(path)
+        else:
+            # Without a version the address stays the same when the original changes.
+            self.send_data(*small, f'"{info.st_mtime_ns:x}-{info.st_size:x}-{width}"',
+                           Cache_Control='private, max-age=86400' if stamped else 'no-cache')
 
     def serve_file(self, path, attachment=False):
         try:
@@ -2046,16 +2239,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.route()
         except HubError as exc:
-            self.send_json(exc.status, {'error': exc.message})
+            self.refuse(exc.status, exc.message)
         except UpdateError as exc:
-            self.send_json(409, {'error': exc.message})
+            self.refuse(409, exc.message)
         except (ConnectionError, TimeoutError):
             return
         except ValueError:
-            self.send_json(400, {'error': msg('the_request_value_or_data_format_is')})
+            self.refuse(400, msg('the_request_value_or_data_format_is'))
         except OSError as exc:
             self.log_error('Local file operation failed: %s', exc)
-            self.send_json(500, {'error': msg('could_not_read_or_write_the_program')})
+            self.refuse(500, msg('could_not_read_or_write_the_program'))
 
     def route(self):
         try:
@@ -2087,6 +2280,8 @@ class Handler(BaseHTTPRequestHandler):
                         if len(data) != length or not hub.thumbs.put_thumb(key, data, valid_png):
                             raise HubError(400, msg('send_a_valid_png_thumbnail'))
                     self.send_json(201, {'cached': True})
+                elif path == '/api/phone':
+                    self.send_json(200, hub.phone(self.server.server_port, self.read_body().get('on') is True))
                 elif path == '/api/settings/taste':
                     self.send_json(200, hub.save_taste_settings(self.read_body()))
                 elif path == '/api/settings/taste/open':
@@ -2099,6 +2294,26 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/settings/languages/open':
                     self.read_body()
                     self.send_json(200, hub.open_language_folder())
+                elif path == '/api/plugins/enable':
+                    self.send_json(200, hub.plugins.enable(self.read_body()))
+                elif path == '/api/plugins/disable':
+                    self.send_json(200, hub.plugins.disable(self.read_body()))
+                elif path == '/api/plugins/settings':
+                    self.send_json(200, hub.plugins.configure(self.read_body()))
+                elif path == '/api/plugins/install':
+                    if self.headers.get_content_type() != 'application/zip':
+                        raise HubError(415, msg('plugin_zip_invalid'))
+                    raw = self.rfile.read(self.length(MAX_PLUGIN_ZIP))
+                    self.send_json(201, hub.plugins.install(raw, replace=query.get('replace') == '1'))
+                elif path == '/api/plugins/template':
+                    self.send_json(201, hub.plugins.template(self.read_body()))
+                elif path == '/api/plugins/remove':
+                    self.send_json(200, hub.plugins.remove(self.read_body()))
+                elif path == '/api/plugins/open':
+                    self.read_body()
+                    self.send_json(200, hub.open_plugin_folder())
+                elif path == '/api/plugins/tags':
+                    self.send_json(200, hub.plugin_tags(self.read_body()))
                 elif path == '/api/review':
                     record, counts, warning = hub.save_review(self.read_body())
                     response = public_review(record)
@@ -2167,14 +2382,38 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, hub.action(self.read_body()))
                 else:
                     raise HubError(404, msg('address_not_found'))
+            elif path == '/':
+                self.send_common(302, 'text/plain', 0, Location=APP_PATH + (f'?{request.query}' if request.query else ''))
             elif path in STATIC:
-                self.serve_file(HOME / 'static' / STATIC[path])
+                self.serve_static(HOME / 'static' / STATIC[path])
+            elif path in APP_ICONS:
+                icon = b64decode(read_json(HOME / 'static/app-icons.json')[path[1:]])
+                self.send_data(icon, 'image/png', f'"{blake2b(icon, digest_size=12).hexdigest()}"')
+            elif path == '/api/phone':
+                self.send_json(200, hub.phone(self.server.server_port))
+            elif path == '/plugin-frame':
+                page, policy = plugin_frame()
+                self.send_common(200, 'text/html; charset=utf-8', len(page), Plugin_Policy=policy)
+                if self.command != 'HEAD':
+                    self.wfile.write(page)
+            elif path == '/api/plugins':
+                self.send_json(200, hub.plugins.listing())
+            elif path == '/api/plugins/bundle':
+                self.send_json(200, hub.plugins.bundle(query))
+            elif path == '/api/plugins/allowed':
+                hub.plugins.allowed(query, query.get('permission'))
+                self.send_json(200, {})
+            elif path == '/api/plugins/file':
+                self.serve_file(hub.plugin_file(query), True)
             elif path == '/api/file' or path.startswith('/api/file/'):
                 ref = query.get('path') if path == '/api/file' else unquote(path.removeprefix('/api/file/'))
                 file = hub.paths.media(ref)
                 if file.suffix.lower() not in FILES and not is_text(file):
                     raise HubError(403, msg('this_file_type_cannot_be_served'))
-                self.serve_file(file, file.suffix.lower() not in BROWSER_MEDIA)
+                if query.get('width') in SMALL_WIDTHS and file.suffix.lower() in IMAGES:
+                    self.serve_picture(file, query['width'], 'v' in query)
+                else:
+                    self.serve_file(file, file.suffix.lower() not in BROWSER_MEDIA)
             elif path in ('/api/text', '/api/audio-info'):
                 file = hub.paths.media(query.get('path'))
                 if not (is_text(file) if path == '/api/text' else file.suffix.lower() in AUDIO):
@@ -2219,7 +2458,9 @@ class Handler(BaseHTTPRequestHandler):
                 if data is None:
                     self.send_common(204, 'image/png', 0)
                 else:
-                    self.send_common(200, 'image/png', len(data), Cache_Control='public, max-age=3600')
+                    # Without a version the address stays the same when the original changes.
+                    self.send_common(200, 'image/png', len(data),
+                                     Cache_Control='public, max-age=3600' if query.get('v') else 'no-cache')
                     if self.command != 'HEAD':
                         self.wfile.write(data)
             elif path == '/api/blend-preview':
@@ -2238,13 +2479,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/catalog/signature':
                 reviews = hub.reviews()
                 self.send_json(200, {**hub.inventory().report, **review_counts(reviews),
-                                     'review_revision': review_revision(reviews)})
+                                     'review_revision': review_revision(reviews), 'taste_enabled': hub.asks_reason()})
             elif path == '/api/assets':
                 catalog = hub.catalog(fresh=True)
                 reviews = hub.reviews()
                 self.send_json(200, dict(assets=[a.summary(reviews.get(a.id, {})) for a in catalog.assets.values()],
                                          counts=catalog.counts(), folder_tree=catalog.folder_tree, signature=catalog.signature,
-                                         warnings=hub.catalog_warnings(catalog), **hub.config(), **review_counts(reviews),
+                                         taste_enabled=hub.asks_reason(), warnings=hub.catalog_warnings(catalog), **hub.config(), **review_counts(reviews),
                                          **({'engine_sync': catalog.engine_sync} if catalog.engine_sync is not None else {})))
             elif path == '/api/asset':
                 asset_id = query.get('id')
@@ -2285,27 +2526,107 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise HubError(404, msg('address_not_found'))
         except HubError as exc:
-            self.send_json(exc.status, {'error': exc.message})
+            self.refuse(exc.status, exc.message)
         except (ConnectionError, TimeoutError):
             return
         except ThumbnailLocationError:
-            self.send_json(403, {'error': msg('the_thumbnail_cache_must_be_a_real')})
+            self.refuse(403, msg('the_thumbnail_cache_must_be_a_real'))
         except ValueError:
-            self.send_json(400, {'error': msg('the_request_value_or_data_format_is')})
+            self.refuse(400, msg('the_request_value_or_data_format_is'))
         except OSError as exc:
             self.log_error('Local file operation failed: %s', exc)
-            self.send_json(500, {'error': msg('could_not_read_or_write_project_files')})
+            self.refuse(500, msg('could_not_read_or_write_project_files'))
 
     do_GET = do_HEAD = do_POST = do_DELETE = dispatch
 
 
+def small_picture(path, info, width):
+    """The picture no wider than asked, as (data, type), or None when the original is the better answer."""
+    if info.st_size < 60_000:
+        return None
+    try:  # Optional, and slow to load, so the hub does not wait for it at the start.
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    try:
+        with Image.open(path) as picture:
+            if getattr(picture, 'is_animated', False):
+                return None
+            picture.draft('RGB', (width, width * 4))
+            picture = ImageOps.exif_transpose(picture)
+            clear = (picture.mode in ('LA', 'PA') or 'transparency' in picture.info or
+                     picture.mode == 'RGBA' and picture.getextrema()[3][0] < 255)
+            picture = picture.convert('RGBA' if clear else 'RGB')
+            picture.thumbnail((width, width * 4))
+            kind, output = 'webp' if clear else 'jpeg', io.BytesIO()
+            picture.save(output, kind, quality=82)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    return (output.getvalue(), f'image/{kind}') if output.tell() < info.st_size else None
+
+
+class HubServer(ThreadingHTTPServer):
+    # A page load opens many connections at once; past the default of 5 waiting ones Windows refuses the rest.
+    request_queue_size = 64
+
+    def __init__(self, *args):
+        self.small_lock = Lock()
+        self.small = {}
+        self.decoding = BoundedSemaphore(2)
+        self.room = BoundedSemaphore(MAX_REQUESTS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.room.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.room.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.room.release()
+
+    def small_picture(self, path, info, width):
+        """A small copy for a slow line. The most recent ones stay in memory; whoever asks for one being made waits for it."""
+        key = path, info.st_mtime_ns, info.st_size, width
+        with self.small_lock:
+            made = self.small.pop(key, None)
+            mine = made is None
+            if mine:
+                made = Future()
+            self.small[key] = made
+        if mine:
+            try:
+                with self.decoding:
+                    made.set_result(small_picture(path, info, width))
+            except BaseException as exc:
+                made.set_exception(exc)
+            with self.small_lock:
+                room = MAX_SMALL_PICTURES
+                for old, copy in reversed(list(self.small.items())):
+                    if not copy.done():
+                        continue
+                    failed = copy.exception() is not None
+                    room -= 0 if failed else len(copy.result()[0]) if copy.result() else 1024
+                    if failed or room < 0:
+                        del self.small[old]
+        return made.result()
+
+
 def create_server(repo, port=8765, config=None, *, config_path=None, state_override=None, title_override=None,
-                  exact_port=False):
-    hub = Hub(Paths(repo, config), config_path, state_override=state_override, title_override=title_override)
+                  exact_port=False, plugins=True):
+    hub = Hub(Paths(repo, config), config_path, state_override=state_override, title_override=title_override,
+              plugins=plugins)
     stop = min(port + (1 if exact_port else 32), 65536) if port else 1
     for candidate in range(port, stop):
         try:
-            server = ThreadingHTTPServer(('127.0.0.1', candidate), Handler)
+            server = HubServer(('127.0.0.1', candidate), Handler)
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE and getattr(exc, 'winerror', None) != 10048:
                 raise
@@ -2313,6 +2634,23 @@ def create_server(repo, port=8765, config=None, *, config_path=None, state_overr
             server.hub = hub
             return server
     raise OSError('사용 가능한 루프백 포트를 찾을 수 없습니다.')
+
+
+def supervisor_pipe():
+    """The pipe that closes when the launcher ends.
+
+    A blocking read of the standard input stops every later library load on Windows (Pillow, NumPy),
+    so the pipe moves to its own descriptor and the standard input becomes empty.
+    """
+    try:
+        lifeline = os.dup(sys.stdin.fileno())
+        if not stat.S_ISFIFO(os.fstat(lifeline).st_mode):
+            raise ValueError
+    except (AttributeError, OSError, ValueError) as exc:
+        raise RuntimeError('A supervised hub needs the pipe of its launcher. Start server.py without ASSETHUB_SUPERVISED.') from exc
+    with open(os.devnull, 'rb') as empty:
+        os.dup2(empty.fileno(), sys.stdin.fileno())
+    return lifeline
 
 
 def main():
@@ -2324,6 +2662,9 @@ def main():
     parser.add_argument('--config', type=Path, help='Load this config file instead of discovering it')
     parser.add_argument('--state-dir', help='Override the state directory (absolute or project-relative)')
     parser.add_argument('--title', help='Override the display title')
+    parser.add_argument('--embed-origin', action='append', metavar='ORIGIN',
+                        help='Let a local page show the hub in a frame, such as http://127.0.0.1:4174 (repeatable)')
+    parser.add_argument('--no-plugins', action='store_true', help='Start without loading any plugin')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('--port must be in 0–65535')
@@ -2347,7 +2688,7 @@ def main():
                 repo = next((folder for folder in HOME.parents if (folder / '.git').exists()), HOME)
         if not repo.is_dir():
             raise ValueError(f'Asset directory does not exist: {repo}')
-        config = cli_overrides(config, args.state_dir, args.title)
+        config = cli_overrides(config, args.state_dir, args.title, args.embed_origin)
         config_path = config_path.resolve() if config_path else None
         ipc = os.environ.get('ASSETHUB_SUPERVISED')
         if ipc is None:
@@ -2361,11 +2702,17 @@ def main():
                 launch += ['--state-dir', str(paths.state_dir)]
             if args.title is not None:
                 launch += ['--title', args.title]
+            for origin in args.embed_origin or ():
+                launch += ['--embed-origin', origin]
+            if args.no_plugins:
+                launch.append('--no-plugins')
             if hasattr(signal, 'SIGBREAK'):
                 signal.signal(signal.SIGBREAK, signal.default_int_handler)
             return supervise(launch, paths.state_dir, protected, not args.no_browser)
+        lifeline = supervisor_pipe()
         server = create_server(repo, args.port, config, config_path=config_path, state_override=args.state_dir,
-                               title_override=args.title, exact_port=os.environ.get('ASSETHUB_FIXED_PORT') == '1')
+                               title_override=args.title, exact_port=os.environ.get('ASSETHUB_FIXED_PORT') == '1',
+                               plugins=not args.no_plugins)
     except (HubError, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'GameAssetHub: {exc}\n')
     restart = False
@@ -2389,7 +2736,7 @@ def main():
         write_object(handoff / 'ready.json', dict(port=server.server_port, version=state.current, title=server.hub.paths.title))
 
         def watch_supervisor():
-            os.read(sys.stdin.fileno(), 1)
+            os.read(lifeline, 1)
             server.shutdown()
 
         Thread(target=watch_supervisor, daemon=True).start()

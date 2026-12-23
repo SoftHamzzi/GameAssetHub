@@ -13,11 +13,15 @@ def msg(message_id, **params):
 
 
 @cache
-def _korean_table():
-    return json.loads((Path(__file__).resolve().parent / 'static/locales/ko.json').read_text(encoding='utf-8'))
+def _table(lang):
+    return json.loads((Path(__file__).resolve().parent / f'static/locales/{lang}.json').read_text(encoding='utf-8'))
+
+
+def said(value, lang):
+    if not isinstance(value, dict):
+        return value
+    return re.sub(r'\{(\w+)\}', lambda match: str(said(value['params'][match[1]], lang)), _table(lang)[value['id']])
 
 
 def korean(value):
-    if not isinstance(value, dict):
-        return value
-    return re.sub(r'\{(\w+)\}', lambda match: str(korean(value['params'][match[1]])), _korean_table()[value['id']])
+    return said(value, 'ko')

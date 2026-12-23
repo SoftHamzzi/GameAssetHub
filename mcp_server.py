@@ -48,11 +48,19 @@ REQUEST_FIELDS = {
                   items=dict(type='object', required=['path', 'caption'], additionalProperties=False,
                              properties=dict(path=string(minLength=1, maxLength=4096),
                                              caption=string(maxLength=MAX_CAPTION, description='One-line caption.')))),
-    'question': string(maxLength=2000, description='Optional question for the reviewer.'),
+    'question': string(maxLength=2000, description='Optional question for the reviewer. Ask what to choose or what to '
+                                                   'change. Ask why only when get_hub_status returns taste_enabled true: '
+                                                   'otherwise the form has no place for a reason.'),
     'options': dict(type='array', minItems=2, maxItems=8,
+                    description='The status of the answer is the result; changes with a picked option keeps that option as the '
+                                'base. The hub always adds "none of these" (key none, means changes) and "other" itself, so '
+                                'leave them out.',
                     items=dict(type='object', required=['key', 'label'], additionalProperties=False,
                                properties=dict(key=string(pattern=f'^{OPTION_KEY.pattern}$'),
-                                               label=string(minLength=1, maxLength=500)))),
+                                               label=string(minLength=1, maxLength=500),
+                                               result=string(enum=['approved', 'changes'], default='approved',
+                                                             description='What picking this option means. Use changes for an option '
+                                                                         'that rejects them all or asks for rework. The key none means changes by itself.')))),
     'recommended': {'type': ['array', 'string', 'null'], 'maxLength': 16, 'maxItems': 8,
                     'items': string(pattern=f'^{OPTION_KEY.pattern}$'),
                     'description': 'Recommended option keys, preselected and marked in the editor. A single key or null is also accepted.'},
@@ -78,7 +86,8 @@ TOOLS = [
     tool('request_asset_review', 'Queue a fresh round in the AI review inbox, closing the previous round for that asset. '
          'In summary, question, and option labels, use [[image:PROJECT/RELATIVE/FILE.png]] to link to a picture '
          'in this asset, another asset, or an earlier round. Use the exact catalog path with forward slashes. '
-         'An unambiguous bare filename from files also links to its preview.', {
+         'An unambiguous bare filename from files also links to its preview. '
+         'Do not ask for a reason, in any of these texts, unless get_hub_status returns taste_enabled true.', {
         'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
                              'description': 'Single asset ID or path to queue.'},
         **REQUEST_FIELDS,
@@ -92,7 +101,8 @@ TOOLS = [
         'query': string(default='', maxLength=512), 'sort': string(enum=SORTS, default='mtime-desc'),
         'limit': dict(type='integer', minimum=1, maximum=500, default=50),
     }),
-    tool('get_hub_status', 'Show project/library roots, catalog and queue counts, and effective configuration.'),
+    tool('get_hub_status', 'Show project/library roots, catalog and queue counts, and effective configuration. '
+         'config.taste_enabled false means reviewers are not asked for reasons: do not ask for them.'),
 ]
 SCHEMAS = {entry['name']: entry['inputSchema'] for entry in TOOLS}
 

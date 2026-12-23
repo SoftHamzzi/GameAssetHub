@@ -1,4 +1,4 @@
-import {t as $t, text as $text, message, errorText} from './i18n.js';
+import {t as $t, text as $text, prop as $prop, message, errorText} from './i18n.js';
 const $ = id => document.getElementById(id);
 
 export function makeUpdates({api, jsonPost, dirty, notify}) {
@@ -21,8 +21,8 @@ export function makeUpdates({api, jsonPost, dirty, notify}) {
       return;
     }
     $text($('hub-version'), `v${next.version}`);
-    $text($('hub-update-state'), message(next.error));
-    $('hub-update-state').hidden = !next.error;
+    // One line that is always there, so an error moves nothing. The rest of a long one is in the tooltip.
+    $text($('hub-update-state'), message(next.error)); $prop($('hub-update-state'), 'title', message(next.error));
     auto.checked = next.auto;
     auto.disabled = !next.eligible || setting || next.installing;
     button.hidden = !next.update;

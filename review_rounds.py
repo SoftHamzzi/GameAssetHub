@@ -1,5 +1,9 @@
-"""The state of a review round is shared by the catalog, editors, and delivery."""
+"""The state and the result of a review round are shared by the catalog, editors, and delivery."""
 
+import re
+
+# ASCII word edges, as in the page: a Korean particle may follow the number without a space.
+IMAGE_REF = re.compile(r'(?a:(?<![\w#])#([0-9]+)\b)')
 ANSWERED_STATUSES = ('approved', 'changes', 'hold')
 LABELS = {
     'waiting': '새 요청, 답 기다림',
@@ -65,6 +69,51 @@ def round_state(record):
                 acknowledged_at=acknowledged, handled_at=handled,
                 ai_note=record.get('handled_note') if state == 'handled' else record.get('acknowledged_note') if state == 'acknowledged' else None,
                 editable=state not in FOLDED, deliverable=state in DELIVERABLE)
+
+
+def rejects_all(option):
+    return option.get('result', 'changes' if option['key'] == 'none' else 'approved') == 'changes'
+
+
+def answer_options(options, picked=None):
+    """The options a reviewer chooses from: the request's own, then "none of these" unless the request brings one.
+
+    With `picked`, only an answer that picked the hub's own shows it.
+    """
+    if not options or any(option['key'] == 'none' for option in options) or picked is not None and 'none' not in picked:
+        return options
+    return [*options, dict(key='none', label='다 별로예요', result='changes', hub=True)]
+
+
+def note_label(status):
+    """What the form calls the free text next to this result."""
+    return '고칠 점' if status in ('changes', 'hold') else '메모'
+
+
+def review_result(options, choice):
+    """The result a choice suggests when no result was pressed, or None.
+
+    The free texts, a note on an option that was not picked and a picture suggest nothing.
+    static/review-result.js holds the same rule for the form.
+    """
+    picked, option_notes = choice['picked'], choice.get('option_notes', {})
+    if (choice['other'] or choice.get('other_checked') or
+            any(option['key'] in picked and rejects_all(option) for option in options) or
+            any(option_notes.get(key, '').strip() for key in picked)):
+        return 'changes'
+    return 'approved' if picked else None
+
+
+def decision(status, choice):
+    """The answer to a request with options in a few Korean words."""
+    kept = ', '.join(option['key'] for option in choice['options']
+                     if option['key'] in choice['picked'] and not rejects_all(option))
+    if status == 'hold':
+        return '보류'
+    if not kept:
+        return '승인' if status == 'approved' else '수정 요청'
+    kept += '으로' if kept[-1] in 'mnMN036' else '로'
+    return f'{kept} 정함' if status == 'approved' else f'{kept} 정하고 고치기'
 
 
 def request_files(request):

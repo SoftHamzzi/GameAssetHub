@@ -1,44 +1,27 @@
+<div align="center">
+
+<img src="docs/icon.png" width="140" alt="GameAssetHub icon">
+
 # GameAssetHub
 
-[![AGPL-3.0 License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
+**Browse and review game assets in the browser, right where the files are.**
+
+Point it at an ordinary folder. Look at models, sounds, pictures and effects, say what to change, and hand the answers to your AI agent.<br>
+It runs on your own computer. No account, no telemetry. Free under AGPL-3.0.
+
+[![Latest release](https://img.shields.io/github/v/release/SoftHamzzi/GameAssetHub)](https://github.com/SoftHamzzi/GameAssetHub/releases/latest)
+[![License AGPL-3.0](docs/badges/license.svg)](LICENSE)
+[![Python 3.11+](docs/badges/python.svg)](https://www.python.org/downloads/)
+[![Tested on Windows and Ubuntu](docs/badges/platforms.svg)](.github/workflows/tests.yml)
+[![MCP server](docs/badges/mcp.svg)](#connect-over-mcp)
+
 **English** · [한국어](README.ko.md)
 
-A local game-asset browser and review studio. Point it at an ordinary folder to inspect models, compare images, and collect feedback. Your files stay where they are; the server needs only the Python standard library.
+[Quick start](#quick-start) · [Tour](#tour) · [Phone and tablet](#use-it-as-an-app) · [AI review](#ai-review-handoff) · [Plugins](#plugins) · [Changelog](CHANGELOG.md)
 
-![Split studio with quad-style wireframe controls and asset folders](docs/screenshots/wireframe-studio.png)
+![A robot model on the 3D stage with the folder tree, the file grid and the details panel](docs/screenshots/studio.png)
 
-## Visual Tour
-
-The gallery shows the English interface. You can change the language in Settings.
-
-| 3D models and wireframe | Asset hierarchy and `.blend` previews |
-| --- | --- |
-| ![Lantern with quad-style edges and geometry details](docs/screenshots/wireframe-studio.png) | ![Prop folder with an embedded Blender thumbnail and model details](docs/screenshots/asset-hierarchy.png) |
-| **Animation and skeleton playback** | **Audio waveform deck** |
-| ![Animated mechanical beacon with bone overlay, clip picker, and timeline](docs/screenshots/animation-skeleton.png) | ![Sword sound in the waveform deck with playback and loop controls](docs/screenshots/audio-deck.png) |
-| **Image sketch and crop studio** | **A/B image compare** |
-| ![Concept art marked up with an arrow, ellipse, and text](docs/screenshots/image-sketch-editor.png) | ![Two versions of the character concept aligned on an overlay slider](docs/screenshots/image-compare.png) |
-| **Review inspector** | **AI delivery history** |
-| ![Changes-requested review with numbered references](docs/screenshots/review-inspector.png) | ![Delivered reviews with a target and delivery actions](docs/screenshots/ai-delivery-mcp.png) |
-| **Grouped list** | **Engine-linked assets** |
-| ![Files grouped by type in List view](docs/screenshots/grouped-list.png) | ![Engine integration filter and copyable engine paths](docs/screenshots/engine-links.png) |
-| **Language setting** | |
-| ![Display settings with the language selector and the Add a language form](docs/screenshots/language-settings.png) | |
-
-## Interface language
-
-Open **Settings → Display → Language** and choose **Follow system settings** (the default), **한국어**, **English**, **日本語**, or **简体中文**. The system option uses the first supported language in your browser's preferred-language list, or English if there is no match. Changes apply immediately and this browser remembers your choice.
-
-File and folder names, user tags, review content, and AI delivery prompts are not translated.
-
-### Add a language
-
-In **Settings → Display**, choose **Add a language**, enter a code such as `pt-BR` and the language's own name, then create the translation file. It is saved in `state_dir/languages`, outside the program files. Use **Copy AI translation prompt** to pass the file to an AI of your choice, or edit it yourself:
-
-> Translate the empty `text` fields using the adjacent English `source`. Check the language code and native name in the `language` header. Keep keys, placeholders, `source`, `source_fingerprint`, and finished translations unchanged. Save valid JSON in the same file.
-
-Reopen Settings after saving. A complete, current file can be selected; a blocked file shows why. **Export entries to update** refreshes entries that need work without replacing finished translations. If your selected language becomes blocked, the hub uses your system language and returns to your selection when it is valid again. Right-to-left layouts are not supported yet.
+</div>
 
 ## Quick Start
 
@@ -58,11 +41,140 @@ python server.py --dir "/path/to/my-assets"
 
 On Windows, use a path such as `D:\Art\MyAssets` or pass the same options to `launch_hub.bat`. No config file is needed; this mode ignores config files and uses `<asset-folder>/.assethub/` for state. Add `--title "Prop Review"` or `--state-dir "../review-state"` to override the title or storage location. A relative state path is resolved from the chosen asset folder, not the terminal.
 
-The browser opens at `http://127.0.0.1:8765` by default. If occupied, the server chooses a nearby port and prints the actual URL. Use `--port 0` for an OS-assigned port, `--no-browser` to skip opening the tab, and `Ctrl+C` to stop. The server binds to loopback only and is not intended for sharing on a network. Run one instance per state directory.
+The browser opens at `http://127.0.0.1:8765` by default. If occupied, the server chooses a nearby port and prints the actual URL. Use `--port 0` for an OS-assigned port, `--no-browser` to skip opening the tab, and `Ctrl+C` to stop. The server binds to loopback only; to open it on your phone, see [Use it as an app](#use-it-as-an-app). Run one instance per state directory.
 
 ```sh
 git clone https://github.com/SoftHamzzi/GameAssetHub.git
 ```
+
+## Tour
+
+### 3D models
+
+GLB, glTF, FBX and OBJ open with wireframe, UV layout, normals, lighting and texture views.
+
+![Street lantern with quad-style edges and geometry details](docs/screenshots/wireframe-studio.png)
+
+### Folders as they are
+
+Your folder tree is the library. Nothing is imported or moved. `.blend` files show their embedded thumbnail without Blender.
+
+![A prop folder with a Blender thumbnail and model details](docs/screenshots/asset-hierarchy.png)
+
+### Animation and skeleton
+
+Pick a clip, scrub it, and see the bones through the mesh.
+
+![An animated signal beacon with its bones, the clip picker and the timeline, in the dark theme](docs/screenshots/animation-skeleton.png)
+
+### Effects
+
+An effect recorded from Unreal plays on the 3D stage: turn around it, scrub it, switch emitters off. [How to record](docs/fxrec.md).
+
+![A recorded firework burst with its emitter list](docs/screenshots/effects.png)
+
+### Sounds
+
+Waveforms, looping, loudness and a card for every other sound in the folder.
+
+![A sound as a full-width stereo waveform with playback controls and waveform cards](docs/screenshots/audio-deck.png)
+
+### Compare two versions
+
+Pictures side by side or under a slider. Sounds on one time scale, switched with A and B.
+
+![Two colour versions of the robot under an overlay slider](docs/screenshots/image-compare.png)
+
+![Two sounds compared on one time scale](docs/screenshots/audio-compare.png)
+
+### Draw on a picture
+
+Arrows, shapes and text on the picture or on a 3D view, saved as a review attachment or a new version.
+
+![The robot concept marked up with a circle, an arrow and a note](docs/screenshots/image-sketch-editor.png)
+
+### Answer what the AI asks
+
+The AI asks over MCP with options to pick from. You answer on one screen.
+
+![Three requests on the left, the robot concept with both colour versions in the middle, the answer form on the right](docs/screenshots/review-inbox.png)
+
+### Say what to change
+
+A verdict, a sentence and numbered pictures that the sentence points at.
+
+![A changes-requested review of the lantern with two numbered attachments](docs/screenshots/review-inspector.png)
+
+### Send it to your AI
+
+Saved answers go to the agent you pick. The delivery history keeps what was asked and what you answered.
+
+![Delivery history with the request, the answer that was sent and the pictures](docs/screenshots/ai-delivery-mcp.png)
+
+### Preference log
+
+Off by default. Turn it on to keep why you chose, as JSON Lines and daily Markdown on your computer. [Details](#preference-log).
+
+![An answer with a reason box, and the preference log setting](docs/screenshots/preference-log.png)
+
+### Plugins
+
+Add panels, actions and previews for new file types. Each plugin shows what it can do before you allow it. [Details](#plugins).
+
+![The plugin list over a file that a plugin checks](docs/screenshots/plugins.png)
+
+### Lists and filters
+
+Grid and list group files by type.
+
+![Files grouped by type in list view](docs/screenshots/grouped-list.png)
+
+### Engine paths
+
+Filter to what is in the engine and copy its path. Unreal, Unity, Godot or your own layout.
+
+![Engine integration filter and copyable engine paths](docs/screenshots/engine-links.png)
+
+## Use it as an app
+
+**On this computer:** open the hub in Chrome or Edge and press **Install as an app** in **Settings → App and phone**. It then opens in its own window. Without the button, use the browser's menu.
+
+**On a phone or tablet:**
+
+![Review list, one review, a 3D model and a folder on a phone](docs/screenshots/phone.png)
+
+![A review on a tablet, two panels side by side](docs/screenshots/tablet.png)
+
+1. Install [Tailscale](https://tailscale.com/download) on this computer and on the phone, and sign in to both with the same account. It connects your own devices privately and is free for personal use.
+2. On the computer, open **Settings → App and phone → Use on a phone** and press **Turn on phone access**. The hub shows what it will add before you press.
+3. Point the phone's camera at the code and open the address.
+4. Add it to the home screen. Android: the browser's menu, then "Install app" or "Add to Home screen". iPhone and iPad: Safari's share button, then "Add to Home Screen".
+
+![Setting up the phone](docs/screenshots/phone-setup.png)
+
+- The computer must be on with the hub running. Otherwise the app says that it cannot reach the computer.
+- Only devices in your Tailscale network can open the address, and it is never opened to the internet. Everyone in that network can see your assets, save reviews and deliver them to AI. Everything else, such as uploads, settings and plugins, works only on the computer.
+- An HTTPS address needs a certificate, and certificates are listed publicly, so your computer's Tailscale name becomes visible there. Its contents do not.
+- If Tailscale asks you to allow HTTPS once for your network, the hub shows the link.
+- Phone access is turned on for each project. If you already made an address for the hub with `tailscale serve`, turning it on uses that one.
+- **Turn off phone access** keeps other devices out at once and removes the address if the hub added it.
+- With [Pillow](https://pypi.org/project/pillow/) installed (`python -m pip install Pillow`), the phone gets smaller copies of pictures and loads the original when you zoom in. Without it everything works, only slower on a weak connection.
+
+## Interface language
+
+![Display settings with the language selector and the Add a language form](docs/screenshots/language-settings.png)
+
+Open **Settings → Display → Language** and choose **Follow system settings** (the default), **한국어**, **English**, **日本語**, or **简体中文**. The system option uses the first supported language in your browser's preferred-language list, or English if there is no match. Changes apply immediately and this browser remembers your choice.
+
+File and folder names, user tags, review content, and AI delivery prompts are not translated.
+
+### Add a language
+
+In **Settings → Display**, choose **Add a language**, enter a code such as `pt-BR` and the language's own name, then create the translation file. It is saved in `state_dir/languages`, outside the program files. Use **Copy AI translation prompt** to pass the file to an AI of your choice, or edit it yourself:
+
+> Translate the empty `text` fields using the adjacent English `source`. Check the language code and native name in the `language` header. Keep keys, placeholders, `source`, `source_fingerprint`, and finished translations unchanged. Save valid JSON in the same file.
+
+Reopen Settings after saving. A complete, current file can be selected; a blocked file shows why. **Export entries to update** refreshes entries that need work without replacing finished translations. If your selected language becomes blocked, the hub uses your system language and returns to your selection when it is valid again. Right-to-left layouts are not supported yet.
 
 ## Updates
 
@@ -110,7 +222,7 @@ Copy [`hub_config.example.json`](hub_config.example.json) to `hub_config.json` a
 
 Run `python server.py` without `--dir`. It looks for `hub_config.json` in the working directory, then next to the script. Without config, it browses the working directory, excluding hidden folders, `node_modules`, and `__pycache__`. Library paths are relative to the project root and must not overlap. By default, the config folder is the project root; use `--config path/to/hub_config.json` to select a file or `--repo-root path/to/project` to set another base. An embedded legacy config beside the script can infer the enclosing Git checkout.
 
-`state_dir` may be project-relative or absolute. It stores `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, and `saved_filters.json`. Back up the state directory to keep reviews, attachments and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. Older `reviews.json` in the state directory, `_AssetHub/reviews.json`, and `organization.json` are read until their replacement is first written and are not modified.
+`state_dir` may be project-relative or absolute. It stores `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`, `plugins/` and `plugins.json`. Back up the state directory to keep reviews, attachments and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. Older `reviews.json` in the state directory, `_AssetHub/reviews.json`, and `organization.json` are read until their replacement is first written and are not modified.
 
 For older layouts, use any of `source_art`, `source_audio`, and `art_docs` instead of `roots`.
 
@@ -138,6 +250,16 @@ Point Unity at the project's `Assets` directory. For Godot, `content` can be the
 
 The hub matches supported engine files by exact source-file stem, ignoring case, then by a unique source asset name in the engine path. It does not import assets or open them in the engine. Use the **Engine integration** filter and copy paths from **Info → Engine paths**. Restart the hub and reconnect any running MCP client after changing the config.
 
+### Show the hub inside another local page
+
+By default no page may show the hub in a frame. To put it in a dashboard on the same computer, name the dashboard's address in `hub_config.json` as `"embed_origins": ["http://127.0.0.1:4174"]`, or start the hub with `--embed-origin http://127.0.0.1:4174` (repeat it for more pages; it replaces the config list). Only `http://127.0.0.1:<port>` and `http://localhost:<port>` are accepted. The dashboard can show the hub but cannot call it. Add `allow="clipboard-write"` to its `<iframe>` so that the hub's copy buttons work there.
+
+The address can set how that page starts: `lang` (`ko`, `en`, `ja`, `zh`), `theme` (`cyberpunk`, `dark`, `forest`, `gray`, `light`, `midnight`, `mint-gum`, `pastel`, `vampire`), and `folders=0` and `details=0` to close the side columns, as in `http://127.0.0.1:8765/?lang=en&theme=dark&folders=0&details=0`. This holds for one page load and does not change your saved settings.
+
+## Plugins
+
+Plugins add a panel, a menu action, an action for selected files, or a preview for a new file type. Install, allow, set and remove them in **Settings → Plugins**. A plugin stays off until you have seen what it can do and allowed it, and runs in a closed browser frame, never in the hub's server. Two examples come with the hub: a texture check and an Aseprite preview. Start with `--no-plugins` to load none. [Make your own plugin](docs/plugins.md).
+
 ## Features
 
 **Settings** separates display, version and update controls, library tools, and AI connections. Hover a tool icon for its name. The file browser shows a project path notice only if a configured list is missing or unreadable.
@@ -147,31 +269,36 @@ The hub matches supported engine files by exact source-file stem, ignoring case,
 - **Inspect and compare:** WebGL previews for GLB, glTF, FBX, and OBJ show geometry, bounds, textures, materials, animation, and lighting. Animation-only FBX, GLB, and glTF show the skeleton and auto-play the first clip. On a skinned mesh, turn on the skeleton overlay to see joints through the mesh.
 - **UV layout:** The toolbar's **UV** button puts the checkerboard on the model and slides in its UV layout beside the 3D view (above it when the preview is narrow). Each material slot has a colour; click a legend entry to show it alone. The base color texture appears behind the layout when the shown slots share one. Wheel zooms, drag pans, double-click fits, models with several UV sets get a picker, and pointing at the model marks the spot on the layout.
 - **3D shading and HDR:** Use the toolbar icons for normals, UV checkerboard, and environment presets. The Wireframe chevron opens X-Ray and the outline/quad-style versus triangle modes. **Advanced 3D settings** groups related controls and shows slider values; choose the bundled daylight HDR or a local Radiance HDR there. Turning HDR off restores the previous background and lighting.
+- **Visual effects:** An effect recorded from the engine (`.fxrec`) opens on the same 3D stage as a model. Turn, pan and zoom around it while it plays, stop it, scrub, loop, change the speed, and switch single emitters off. The number of particles is shown for every frame. The picture button shows the same frame as the engine drew it, from the same place. The pencil and note buttons put the current frame into the review. Record Unreal Niagara systems with [`exporters/unreal/record_niagara.py`](https://github.com/SoftHamzzi/GameAssetHub/blob/main/exporters/unreal/record_niagara.py) from the open editor; it changes nothing in your project. The redraw has limits: moving material graphs, scene lighting, distortion and bloom are missing or simplified. [How to record, the limits, and the file format for other engines](https://github.com/SoftHamzzi/GameAssetHub/blob/main/docs/fxrec.md).
+- **Flipbooks:** An image whose name gives a grid, such as `Blast_8x8.png`, plays as a flipbook. For any other sheet press **Play as a flipbook**. Set columns, rows, frame count, speed, background and additive blending behind the gear; this browser remembers them for each file.
 - **Missing textures:** An FBX can resolve a unique exact texture filename elsewhere in its own asset, ignoring case. Ambiguous matches aren't used. A missing color texture displays magenta in the preview and thumbnail; other missing maps are left out.
 - Uncompressed/gzip `.blend` files can show embedded thumbnails without opening Blender. Install Blender for interactive `.blend` conversion; use `BLENDER_EXE` if discovery fails. Three.js loads from `esm.sh` on first 3D use; 3D viewing requires an internet connection and WebGL 2. The Python server needs no packages.
-- **Review media:** Click Compare in the image toolbar to hold the current image as A, open another image, then click Compare again to view them side by side or with a slider. The hub also offers pixel/channel inspection, zoom and tiling, audio A/B and waveform, video playback and frame capture, and bounded, read-only text/Markdown previews. Media playback depends on browser codec support. On Windows, use the folder icon to the right of the inspector tabs to find the original file.
-- **Draw and attach:** Click **✎ 스케치** to draw on the full image. In Image Studio, select **✂ 영역 따기** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Each attachment appears as a numbered preview above the review note and is cited in the text as `#1`, `#2`. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
+- **Review media:** Click Compare below an image or a sound to hold it as A, open another one, then click Compare again. Images show side by side or with a slider; sounds show both waveforms on one time scale, and A and B switch between them at the same position. The hub also offers pixel/channel inspection, zoom and tiling, sound looping and loudness, video playback and frame capture, and bounded, read-only text/Markdown previews. Media playback depends on browser codec support. On Windows, use the folder icon to the right of the inspector tabs to find the original file.
+- **Draw and attach:** Press **Sketch** to draw on the full image. In Image Studio, press **Select area** and drag a rectangle to sketch on just that area. A 3D view can also be captured for sketching. Attach PNG, JPEG, or WebP by picking, pasting, or dropping. Each attachment appears as a numbered preview above the review note and is cited in the text as `#1`, `#2`. Label an attachment as a sketch, markup, reference, or photo. Save sketches as review attachments or save a new image version alongside the original. Overwriting a supported still image is a separate, confirmed action.
 - **Deliver:** Preview and download selected files or collections as ZIP, print a contact sheet, check exact duplicates, or export review JSON. In Settings, choose **Upload AI-generated files** to add files to the AI-generated inbox without unpacking archives. The **AI Generation** filter includes files from supported tools such as Meshy.
 
 ## AI Review Handoff
 
-1. Open **Review** and choose a verdict. Write the issue and expected result in **Reason**, or add a note to a requested option. Paste or drop an image into a field or use its photo or sketch action. Attachments save immediately and insert a numbered reference such as `#1`. Select a number to cite it again, or remove the attachment to renumber later references. Save the answer with **Save review** or `Ctrl+Enter`.
+1. Open **Review**. Press **Approved**, **Changes requested** or **On hold**, or tick an option when the AI offered some. Write what to change in **What to fix**; next to **Approved** the box is folded to **+ Note**. Its text never changes the verdict. While the [preference log](#preference-log) is on, the box is **Reason** instead. Paste or drop an image into a field or use its photo or sketch action. Attachments save immediately and insert a numbered reference such as `#1`. Select a number to cite it again, or remove the attachment to renumber later references. Save the answer with **Save review** or `Ctrl+Enter`.
 2. The red badge counts each asset once: an unanswered AI request or a saved review that still needs to be sent. Open your AI CLI in [Tern](https://github.com/stencil-hq/tern) with the project as its working directory and make sure the native `tern` executable is on `PATH`.
-3. Open **AI delivery**. **Review queue** holds unanswered requests and unsent reviews; **Delivery history** shows the last delivered review per asset, newest first. Opening it sends nothing. Choose a target and send one review or a batch. To deliver manually, choose **Copy results**, paste into your AI session, then mark the copied results as delivered. Corrections return to the queue without changing the delivered copy.
+3. Press **Reviews** at the top right; the same button then reads **Assets** and takes you back. **Review queue** holds unanswered requests and unsent reviews; **Delivery history** shows the last delivered review per asset, newest first. It turns the main screen into a review and sends nothing by itself. Choose a target and send one review or a batch. To deliver manually, choose **Copy results**, paste into your AI session, then mark the copied results as delivered. Corrections return to the queue without changing the delivered copy.
 4. The prompt contains saved notes, relative asset paths and **absolute local attachment paths**, not the attachment bytes. Attachments are listed as `[#1] kind: path`, so a `#1` in the note points at one file. Send to a trusted target. A “sent” result means Tern accepted paste and Enter, or a configured webhook returned success; it does not mean the AI read or completed the work.
 
 No Tern connection is required for manual copy or MCP. Tern discovery uses the window selected by `tern ls` and doesn't automatically send to an unrelated project or a generic terminal. A configured `ai_dispatch` can instead offer an explicitly selected webhook target. Replace the example's `null` with `{"webhook_url":"https://example.com/review-inbox","label":"Team AI"}` to enable it. The hub posts JSON `{"text":"..."}` to the exact URL without following redirects. Use HTTPS (loopback HTTP is allowed for local services), without URL credentials, a query, or a fragment.
 
 ### Review inbox
 
-![Review queue with two requests, numbered concept previews, and a recommended choice](docs/screenshots/review-inbox.png)
+An AI can ask you to look at its work instead of waiting for you to find it. It calls the MCP tool `request_asset_review` (or `POST /api/review-inbox`) with the asset and a short note, and the asset shows up under **Reviews → Review queue**, with the number of waiting items in the red badge.
 
-An AI can ask you to look at its work instead of waiting for you to find it. It calls the MCP tool `request_asset_review` (or `POST /api/review-inbox`) with the asset and a short note, and the asset shows up under **AI 전달 → 검토 대기** with the red badge.
-
-- Each card shows the AI's note and lets you choose **승인** (Approve), **수정요청** (Changes requested), or **보류** (Hold), write the review, and save without leaving the form. Click the thumbnail, asset name, or path to open the asset in the catalog. Click a **그림** number or picture link to change the center preview while you keep writing. The inbox moves beside the preview the first time you open a picture; the form stays open with your draft. Use **리뷰로 돌아가기** after following a link to another asset.
-- The review tab and inbox show the AI's request before your answer. Numbered links open the matching request pictures. The AI's suggested options have a thumbs-up mark labeled **AI 추천**; they start checked, and after saving, your picks take precedence. Open **+ 메모 수정** on an option, even when it is unchecked. **기타** (Other) has one text field and no separate note. Enter or Escape closes an option note to a short preview; Shift+Enter adds a line. **리뷰 저장** saves the whole review. **이유** (Reason) is available even without options. Previous review memos stay visible and read-only.
-- Use the paperclip, paste, or drop to put numbered photo references in an option note or the reason. The pencil opens the image or 3D view for a sketch and puts its `#N` back in the same field.
-- The send icon (**지금 바로 AI에 전달**) sends only saved reviews and tells the AI how many requests are still unanswered. **저장 후 바로 전송** saves and sends one card. **×** on a request dismisses it without reviewing it. Hover an icon for its name.
+- **Three columns.** Requests are on the left, the request's file is large in the middle with its other files in a strip below, and your answer is on the right. Click a file, a numbered link, or press `1` to `9` to open it; sounds, videos, animations and effects play from the beginning. On a narrow window the columns stack in the same order.
+- **Saved or not.** A saved request has a tinted background, a check and **Saved** with your answer, in the list and in the form. One you have started but not saved says **Not saved**. Unsaved answers stay when you switch requests, leave, or reload the page.
+- **The next one.** After saving, **Next request** is ready under the form; press Enter to go on. A delivered request leaves the list and the next one opens.
+- **Back to where you were.** Esc, **Assets** (the same button at the top right) or **×** returns you to the same folder, file, camera, scroll position and column widths.
+- **Verdict:** press **Approved**, **Changes requested** or **On hold**. They are always there, and the one you press is what is saved. Text in **What to fix**, **Note** or **Reason** and pictures never change it.
+- **Options:** choosing one lights a verdict as a suggestion until you press one yourself. An option lights **Approved**; an option with a note of its own, **None of these** and **Other** light **Changes requested**. The hub adds the last two to every request with options. **None of these** and the other options clear each other. A note on an option you did not choose is only a remark.
+- The AI's suggested options have a thumbs-up mark labeled **AI recommendation**; they start checked, and after saving, your picks take precedence. Open **+ Edit note** on an option to add a note, even when it is unchecked. Enter or Escape closes it to a short preview; Shift+Enter adds a line.
+- Use the paperclip, paste, or drop to put numbered photo references in an option note or the text box. The pencil opens the image or 3D view for a sketch and puts its `#N` back in the same field.
+- **Send to AI** sends only saved reviews and tells the AI how many requests are still unanswered. **Save and send now** saves and sends the request on show. **×** on a request dismisses it without reviewing it. Hover an icon for its name.
 
 For local automation, `GET /api/review-inbox?scope=all|waiting|reviewed` lists requests, `POST /api/review-inbox` queues `{"items":[{"asset_id":...,"summary":...,"file":...}]}`, and `POST /api/review-inbox/dismiss` takes `{"asset_ids":[...]}`. `POST /api/ai/send` accepts the statuses `inbox_reviewed` (reviewed requests) and `actionable` (those plus unsent reviews).
 
@@ -179,7 +306,7 @@ For local automation, `GET /api/ai/status` lists available targets and queue cou
 
 ### Connect over MCP
 
-Open the **설정** (Settings) gear to the left of **AI 전달**, expand **MCP 연결 설정** (MCP setup), and copy the snippet for your client. The same gear lets you view or copy machine-readable JSON. Merge the snippet into your client's MCP configuration and reload the client:
+Open the **Settings** gear to the left of **Reviews**, expand **MCP connection settings**, and copy the snippet for your client. The same gear lets you view or copy machine-readable JSON. Merge the snippet into your client's MCP configuration and reload the client:
 
 | Client | Configuration |
 | --- | --- |
@@ -198,9 +325,11 @@ Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, u
 
 The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `acknowledge_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
 
-`request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Supply them on the single-asset call or separately in each `items` entry.
+Do not ask for a reason unless `get_hub_status` returns `config.taste_enabled` as `true`: otherwise the answer form has no place for one.
 
-Use `files` to add up to 32 ordered `{path, caption}` entries from the reviewed asset. Use the exact project-relative path and a one-line caption (up to 240 characters, or `""`). The inbox opens the first listed file when you open the asset from the card. `file` still works as the single-entry form without a caption; don't send both. Each round keeps its own list.
+`request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Choosing an option means it is approved. Give an option `"result": "changes"` when choosing it means "none of these, redo it"; the key `none` means that by itself. Supply them on the single-asset call or separately in each `items` entry.
+
+Use `files` to add up to 32 ordered `{path, caption}` entries from the reviewed asset. Use the exact project-relative path and a one-line caption (up to 240 characters, or `""`). Opening the request shows the first listed file. `file` still works as the single-entry form without a caption; don't send both. Each round keeps its own list.
 
 In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/FILE.png]]` for a preview link to an existing catalog file, even in another asset or an earlier round. Use `/` between folders. A bare filename links when it uniquely matches one of the request's `files` entries. Links point to the file at that path, not a frozen copy of its pixels. These links are separate from the reviewer's `#1` attachment references.
 
@@ -217,21 +346,21 @@ In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/
 }
 ```
 
-The inspector, inbox, and asset badge show the same round number and state: waiting, saved but unsent, sent, received, handled, or corrected and ready to resend. Sending preserves a read-only copy. Use **답변 고치기** to reopen the editor; edits do not change what was already sent. A new request closes the previous round and keeps it in history.
+The inspector, inbox, and asset badge show the same round number and state: waiting, saved but unsent, sent, received, handled, or corrected and ready to resend. Sending preserves a read-only copy. Use **Edit answer** to reopen the editor; edits do not change what was already sent. A new request closes the previous round and keeps it in history.
 
 The delivery prompt identifies each asset, its `round`, and its `answer_version`. Call `acknowledge_review` with those values (`asset_id_or_path`, `round`, `answer_version`), `state: "received"` and a one-line Korean progress `note`. When you finish, call it again with `state: "handled"` and a one-line result. Use the new answer version after a correction is sent; a stale acknowledgement cannot change the current round.
 
-When a request or review has choice data, `list_pending_reviews` returns `choice` on its row, and `get_asset_review` returns it under `review.choice`: `question`, `options`, `picked`, `other`, `reason`, and `recommended` (always an array). `option_notes` maps lettered options to text. An older separate Other note is appended to `other` when the review is read. `other_checked` is true if Other was selected without text. The previous memo stays separate and can still be updated through MCP's `note` argument. AI delivery includes the picks, recommendations, notes, reason, and picture refs.
+When a request or review has choice data, `list_pending_reviews` returns `choice` on its row, and `get_asset_review` returns it under `review.choice`: `question`, `options`, `picked`, `other`, `reason`, and `recommended` (always an array). `option_notes` maps lettered options to text. An older separate Other note is appended to `other` when the review is read. `other_checked` is true if Other was selected without text. `picked` is `["none"]` for the hub's own "none of these", and `options` then includes it. The review's `note` holds text from MCP and from the separate "What to fix" field of older hubs. AI delivery includes the picks, recommendations, notes, reason, and picture refs.
 
-A new request for the same asset starts a new round and stays in the inbox until that round is saved. It does not reuse the old status, answer, or images when delivering to the AI. Past rounds remain available in the inspector's **이전 검토** and in `get_asset_review` under `review.history` (`kind: "round"`).
+A new request for the same asset starts a new round and stays in the inbox until that round is saved. It does not reuse the old status, answer, or images when delivering to the AI. Past rounds remain available in the inspector under **Previous reviews** and in `get_asset_review` under `review.history` (`kind: "round"`).
 
-Recommendations left pre-checked are saved in `picked` with `used_precheck: true` and sent as **선택 (추천 그대로)**. A deliberate selection does not carry that marker, even if it matches the recommendation. Clearing all selections saves `picked: []` and sends each option as unselected.
+Recommendations left pre-checked are saved in `picked` with `used_precheck: true` and sent as `선택 (추천 그대로)` (picked, as recommended). A deliberate selection does not carry that marker, even if it matches the recommendation. Clearing all selections saves `picked: []` and sends each option as unselected.
 
 ### Preference log
 
-In **Settings → Preference log**, turn on **Log review answers** to keep a local history from the next new or changed answer. It is off by default. Leave the folder blank to use the hub's state folder, or enter a full path to use another folder, such as an Obsidian vault.
+In **Settings → Preference log**, turn on **Log review answers** to add a **Reason** box to the answer form and keep a local history from the next new or changed answer. It is off by default: the form then asks only what to fix, and nothing is recorded. Open forms follow the switch and keep what is written. Leave the folder blank to use the hub's state folder, or enter a full path to use another folder, such as an Obsidian vault. If you keep a page that shows these records, put its address in `hub_config.json` as `"taste_url"` and Settings links to it here.
 
-The hub writes JSON Lines to `taste_log.jsonl` and Markdown to `YYYY-MM-DD.md` (one file per local day). Markdown includes the asset, verdict, choices, notes, and picture links. Links to pictures outside the export folder only work on this computer. Turning the log off keeps earlier entries; a write error never undoes the review. MCP's `get_hub_status` reports `config.taste_log` and `config.taste_enabled`.
+The hub writes JSON Lines to `taste_log.jsonl` and Markdown to `YYYY-MM-DD.md` (one file per local day). In the JSON, the file you reviewed is under `images`, or under `sounds` if it is a sound. Markdown includes the asset, verdict, choices, notes, and picture links. Links to pictures outside the export folder only work on this computer. Turning the log off keeps earlier entries; a write error never undoes the review. MCP's `get_hub_status` reports `config.taste_log` and `config.taste_enabled`.
 
 ## Keyboard shortcuts
 
@@ -249,12 +378,12 @@ The hub writes JSON Lines to `taste_log.jsonl` and Markdown to `YYYY-MM-DD.md` (
 
 ## Tests and credits
 
-Run `python -B -m unittest test_asset_hub` from the source folder. Node.js enables browser-module checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also run browser scenarios. See the [contribution guide](CONTRIBUTING.md).
+Run `python -B -m unittest test_asset_hub test_phone` from the source folder. Node.js enables browser-module checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also run browser scenarios. See the [contribution guide](CONTRIBUTING.md).
 
 The studio layout was inspired by [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager). The 3D viewer uses [Three.js](https://threejs.org/), and the embedded thumbnail reader follows [Blender’s `.blend` file header and block format](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py). The screenshots use procedural demo assets.
 
 The bundled daylight HDR is Greg Zaal's [Lebombo](https://polyhaven.com/a/lebombo) from Poly Haven, redistributed under [CC0](https://polyhaven.com/license). The wireframe controls take inspiration from Blender's [Viewport Shading and X-Ray](https://docs.blender.org/manual/en/latest/editors/3dview/display/shading.html).
 
-[GameDevHub](https://github.com/SoftHamzzi/GameDevHub) integrates this studio with a game-development workflow and the ProjectMap dashboard.
+[GameDevHub](https://github.com/SoftHamzzi/GameDevHub) integrates this studio with a game-development workflow and the GameDevHub dashboard.
 
 [GNU AGPL v3.0](LICENSE) · © 2026 SoftHamzzi · [GitHub](https://github.com/SoftHamzzi/GameAssetHub)

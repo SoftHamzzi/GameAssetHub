@@ -22,6 +22,8 @@ const iconPaths = {
   swap: 'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4',
   slider: 'M4 5h16v14H4zM12 5v14m-3-7-2 2m2-2-2-2m8 2 2 2m-2-2 2-2',
   back: 'm14 5-7 7 7 7',
+  arrowLeft: 'M20 12H4m7-7-7 7 7 7',
+  inbox: 'M3 13 6 4h12l3 9v7H3zM3 13h5l2 3h4l2-3h5',
   forward: 'm10 5 7 7-7 7',
   up: 'm5 14 7-7 7 7',
   folder: 'M3 19V5h7l2 3h9v11z',
@@ -38,6 +40,7 @@ const iconPaths = {
   starOff: 'm8 7 4-4 2.8 5.7 6.2.9-4.5 4.4m.6 3 .4 3.2-5.5-3-5.5 3 1-6.2L3 9.6l3-.5M3 3l18 18',
   play: 'M7 4v16l13-8z',
   pause: 'M7 4h3v16H7zM14 4h3v16h-3z',
+  stop: 'M6 6h12v12H6z',
   volume: 'M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14',
   mute: 'M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6-6 6',
   repeat: 'M4 10V6h15m-3-3 3 3-3 3m4 5v4H5m3-3-3 3 3 3',
@@ -64,7 +67,9 @@ const iconPaths = {
   print: 'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 12h1',
   crop: 'M6 2v16h16M2 6h16v16',
   more: 'M5 12h.1m7 0h.1m7 0h.1',
+  note: 'M4 4h16v12h-9l-5 5v-5H4zM8 8h8m-8 4h5',
   solid: 'M4 4h16v16H4zM4 20 20 4',
+  plugin: 'M9 3v5m6-5v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v4',
   bone: 'M7 7l10 10m-9-9c3-3 0-6-2-4-2-2-5 1-3 3-1 3 3 4 5 1Zm8 8c-3 3 0 6 2 4 2 2 5-1 3-3 1-3-3-4-5-1Z',
 };
 
@@ -215,7 +220,7 @@ export function makeActions(definitions, {getContext, getModal, closeModal, item
     if (event.altKey) return;
     const key = event.key === '?' && !event.ctrlKey && !event.metaKey ? '?' :
       `${event.ctrlKey ? 'Ctrl+' : ''}${event.metaKey ? 'Meta+' : ''}${event.shiftKey ? 'Shift+' : ''}${event.key.length === 1 ? event.key.toUpperCase() : event.key}`;
-    const ctx = {target, modal, help: showHelp};
+    const ctx = {target, modal, key, help: showHelp};
     for (const def of actions.values()) {
       const match = def.match ?? def.key;
       if ((Array.isArray(match) ? !match.includes(key) : match !== key) || event.repeat && !def.repeat || modal && !def.modal) continue;

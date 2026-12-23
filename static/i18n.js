@@ -47,7 +47,7 @@ export function t(id, params = {}) {
       if (!Object.hasOwn(params, key)) throw new Error(`Missing parameter ${key}: ${id}`);
       const value = params[key];
       return typeof value === 'number' ? String(number(value)) : String(value ?? '');
-    });
+    }).replace(particle, resolveParticle);
   });
 }
 
@@ -55,6 +55,15 @@ export function message(value) {
   if (!value) return '';
   return t(value.id, Object.fromEntries(Object.entries(value.params).map(([key, item]) =>
     [key, item && typeof item === 'object' ? message(item) : item])));
+}
+
+// "(\uc73c)\ub85c" in a message becomes the Korean particle the word before it takes: after a batchim
+// other than \u3139, or a letter or digit read with one. A closing quote does not count.
+const particle = /([\p{L}\p{N}])([^\p{L}\p{N}]?)\(\uc73c\)\ub85c/gu;
+function resolveParticle(_, last, quote) {
+  const code = last.charCodeAt(0) - 0xac00, tail = code % 28;
+  const closed = code >= 0 && code < 11172 ? tail && tail !== 8 : /[mn036]/i.test(last);
+  return `${last}${quote}${closed ? '\uc73c\ub85c' : '\ub85c'}`;
 }
 
 // Names and labels from the catalog are usually file data. Only synthetic names
@@ -68,7 +77,7 @@ export class MessageError extends Error {
   constructor(value) { super(String(value)); this.localized = value; }
 }
 export function apiError(data, status) {
-  return new MessageError(message(data.error) || t('request_failed', {p1: String(status)}));
+  return Object.assign(new MessageError(message(data.error) || t('request_failed', {p1: String(status)})), {id: data.error?.id});
 }
 export function errorText(error) { return error.localized ?? t('operation_failed'); }
 
@@ -176,9 +185,9 @@ export async function refreshLanguagePacks() {
   populateSelector();
 }
 
-export async function initLanguage(preference) {
+export async function initLanguage(preference, start) {
   selector = document.getElementById('language-select');
-  const saved = preference('asset-hub-language');
+  const saved = languages.includes(start) ? start : preference('asset-hub-language');
   choice = customTag.test(saved ?? '') ? saved : '';
   await apply(choice);
   if (isCustom(choice)) {

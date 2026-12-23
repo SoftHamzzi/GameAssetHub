@@ -15,12 +15,14 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from hub_i18n import msg
 from catalog import HubError
+from review_rounds import decision, note_label
 
 AI_NAME = re.compile(r'(?<![\w-])(?:omp|claude|codex|gemini|aider|lead[ _-]+agent|agent)(?!\w)', re.I)
 BLOCK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
 SHELL_PROGRAMS = frozenset('bash cmd dash fish ksh nu powershell pwsh sh zsh'.split())
 AI_PROGRAMS = frozenset('omp claude codex gemini aider'.split())
 STATUS_LABELS = {'unreviewed': '미검토', 'approved': '승인', 'changes': '수정요청', 'hold': '보류'}
+NEXT_STEPS = {'approved': '이대로 진행해 주세요.', 'hold': '나중에 다시 답합니다. 아직 진행하지 마세요.'}
 ATTACHMENT_LABELS = {'3d_sketch': '3D 스케치', 'image_markup': '그림 마크업', 'reference': '레퍼런스', 'photo': '사진'}
 
 
@@ -226,10 +228,15 @@ def send_to_tern(block_id, prompt):
     return target
 
 
-def choice_lines(choice):
+def choice_lines(choice, status):
     def memo(value):
         return clean(value).strip().replace('\n', '\n   ')
 
+    if choice['options']:
+        verdict = decision(status, choice)
+        step = NEXT_STEPS.get(status) or ('고른 안을 바탕으로 적은 내용만 반영한 뒤 다시 보여 주세요.' if verdict.endswith('고치기')
+                                         else '적은 내용을 반영한 뒤 다시 보여 주세요.')
+        yield f'결정: {verdict}. {step}'
     if choice.get('question'):
         yield f'질문: {memo(choice["question"])}'
     notes = choice.get('option_notes', {})
@@ -253,26 +260,27 @@ def choice_lines(choice):
 def build_prompt(reviews, *, remaining_inbox=0):
     if not reviews:
         return ''
-    lines = [f'# GameAssetHub 리뷰 {len(reviews)}건', '아래 애셋 리뷰를 확인하고 요청 사항을 검토해 주세요.']
+    lines = [f'# GameAssetHub 리뷰 {len(reviews)}건', '아래 에셋 리뷰를 확인하고 요청 사항을 검토해 주세요.']
     for index, review in enumerate(reviews, 1):
         path = clean(review['path']).replace('\n', ' ')
-        note = clean(review['note']).strip().replace('\n', '\n   ') or '(없음)'
+        note = clean(review['note']).strip().replace('\n', '\n   ')
         lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
         if info := review.get('round_state'):
             revision = ' (고친 답변, 같은 판)' if info['state'] == 'corrected' else ''
-            lines.append(f'   판 {info["round"]}{revision} · 애셋 ID: {clean(review["asset_id"])}')
+            lines.append(f'   판 {info["round"]}{revision} · 에셋 ID: {clean(review["asset_id"])}')
             lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}')
         if choice := review.get('choice'):
-            lines.extend(f'   {line}' for line in choice_lines(choice))
+            lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
         for idx, item in enumerate(review['attachments'], 1):
             attachment_note = label(item.get('note'))
             ref = item.get('ref') or f'#{idx}'
             lines.append(f'   - [{ref}] {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}'
                          + (f' ({attachment_note})' if attachment_note else ''))
-        lines.append(f'   메모: {note}')
+        if note:
+            lines.append(f'   {note_label(review["status"])}: {note}')
     if remaining_inbox:
-        lines.extend(('', f'※ 검토 대기함에 아직 미확인 애셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
-    lines.extend(('', '`game-asset-hub` MCP의 `acknowledge_review`로 애셋 ID, 판 번호, 답변 버전을 넘겨 주세요.',
+        lines.extend(('', f'※ 검토 대기함에 아직 미확인 에셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
+    lines.extend(('', '`game-asset-hub` MCP의 `acknowledge_review`로 에셋 ID, 판 번호, 답변 버전을 넘겨 주세요.',
                   '받으면 `received`로 진행 상황을, 마치면 `handled`로 결과를 한국어 한 줄로 남겨 주세요.'))
     return '\n'.join(lines)
 

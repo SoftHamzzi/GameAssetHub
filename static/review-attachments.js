@@ -1,5 +1,6 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
+import {afar} from './touch.js';
 
 export const attachmentKinds = {reference: $t('reference'), photo: $t('photo'), image_markup: $t('image_markup'), '3d_sketch': $t('3d_sketch')};
 const types = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'};
@@ -204,7 +205,7 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
       };
       lead.append(tag, badge); top.append(lead, type); edit.append(memo, update);
       actions.append(setIconButton(button('', () => studio.open(files, file, data.id, true), 'quiet'), 'pencil', $t('sketch_again')),
-        setIconButton(button('', () => action('explorer', item.path), 'quiet'), 'folderOpen', $t('file_location')),
+        ...(afar ? [] : [setIconButton(button('', () => action('explorer', item.path), 'quiet'), 'folderOpen', $t('file_location'))]),
         setIconButton(button('', () => discard(true), 'quiet studio-danger'), 'trash', $t('remove_attachment_2')));
       body.append(top, edit); row.append(body, actions); manage.append(row);
     }
