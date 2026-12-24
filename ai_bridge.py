@@ -1,21 +1,28 @@
 """Discover local Tern blocks and deliver only to explicitly eligible destinations."""
 
-from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+from tempfile import TemporaryFile
+from threading import Lock, Thread
 import time
+from typing import NamedTuple
 import unicodedata
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from hub_i18n import msg
+from hub_update import off_screen
 from catalog import HubError
-from review_rounds import decision, note_label
+from review_rounds import FOLDED, decision, note_label
 
 AI_NAME = re.compile(r'(?<![\w-])(?:omp|claude|codex|gemini|aider|lead[ _-]+agent|agent)(?!\w)', re.I)
 BLOCK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
@@ -23,6 +30,15 @@ SHELL_PROGRAMS = frozenset('bash cmd dash fish ksh nu powershell pwsh sh zsh'.sp
 AI_PROGRAMS = frozenset('omp claude codex gemini aider'.split())
 STATUS_LABELS = {'unreviewed': '미검토', 'approved': '승인', 'changes': '수정요청', 'hold': '보류'}
 NEXT_STEPS = {'approved': '이대로 진행해 주세요.', 'hold': '나중에 다시 답합니다. 아직 진행하지 마세요.'}
+# Seconds one check may take in all, however many questions it asks Tern. The page gives the whole request 10.
+CHECK_LIMIT = 7
+# A delivery is worth waiting for: this long to confirm its session, then for the paste and for Enter.
+SEND_LIMIT = 20
+MAX_NAMED_ANSWERS = 20
+# Tern says this whatever its language. Only a socket that is not there, or refuses, means closed: a session daemon that
+# is too busy to answer gets the same sentence with another reason.
+TERN_CLOSED = re.compile(r'no Tern is running\b.*\(os error (?:2|3|61|111|10061)\)', re.S)
+TERN_NO_BLOCK = re.compile(r'\bno block is called\b')
 ATTACHMENT_LABELS = {'3d_sketch': '3D 스케치', 'image_markup': '그림 마크업', 'reference': '레퍼런스', 'photo': '사진'}
 
 
@@ -40,24 +56,146 @@ def label(value):
 
 
 def tern_executable():
-    executable = shutil.which('tern')
+    executable = None if off_screen() else shutil.which('tern')
     if executable and (os.name != 'nt' or Path(executable).suffix.lower() in ('.exe', '.com')):
         return executable
     return None
 
 
-def tern_run(executable, *args):
-    return subprocess.run([executable, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=3,
-                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+def start_windows_tree(command, **streams):
+    """Start a command inside a job of its own. Returns it with two functions: end the whole job, and let go of it.
+
+    The job also ends when this hub does, so nothing is pasted that no hub waits for any more.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64), ('flags', wintypes.DWORD),
+                    ('least_memory', ctypes.c_size_t), ('most_memory', ctypes.c_size_t), ('processes', wintypes.DWORD),
+                    ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD)]
+
+    class Limits(ctypes.Structure):
+        _fields_ = [('basic', BasicLimits), ('transfers', ctypes.c_uint64 * 6), ('memory', ctypes.c_size_t * 4)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = ctypes.c_void_p, wintypes.LPCWSTR
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+    kernel.AssignProcessToJobObject.argtypes = wintypes.HANDLE, wintypes.HANDLE
+    kernel.TerminateJobObject.argtypes = wintypes.HANDLE, wintypes.UINT
+    kernel.CloseHandle.argtypes = wintypes.HANDLE,
+    resume = ctypes.WinDLL('ntdll').NtResumeProcess
+    resume.argtypes = wintypes.HANDLE,
+
+    def check(result):
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
+    def limit(flags):
+        limits = Limits(BasicLimits(flags=flags))
+        return kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+
+    def release():
+        limit(0x800)
+        kernel.CloseHandle(job)
+
+    job = check(kernel.CreateJobObjectW(None, None))
+    try:
+        # JOB_OBJECT_LIMIT_BREAKAWAY_OK: what leaves the job on purpose, such as Tern's session daemon, is not ours to end.
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Windows closes the job when this process is gone.
+        check(limit(0x800 | 0x2000))
+        # CREATE_SUSPENDED: nothing it starts can be missing from the job.
+        process = subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW | 0x4, **streams)
+        handle = int(process._handle)
+        try:
+            check(kernel.AssignProcessToJobObject(job, handle))
+            if resume(handle):
+                raise OSError('The command could not be started.')
+        except OSError:
+            process.kill()
+            process.wait()
+            raise
+    except OSError:
+        kernel.CloseHandle(job)
+        raise
+    return process, lambda: kernel.TerminateJobObject(job, 1), release
+
+
+# Runs a command and waits for its own input to end, which it does when the hub is gone.
+POSIX_TREE = '''exec 3<&0
+"$@" </dev/null 3<&- &
+child=$!
+{ read line; kill -s KILL -- -$$; } <&3 &
+watcher=$!
+wait $child
+code=$?
+kill -s KILL $watcher
+exit $code'''
+
+
+def start_posix_tree(command, **streams):
+    """`start_windows_tree` with a session of its own in place of the job."""
+    alive, hold = os.pipe()
+    try:
+        process = subprocess.Popen(['/bin/sh', '-c', POSIX_TREE, 'sh', *command], start_new_session=True, **{**streams, 'stdin': alive})
+    except OSError:
+        os.close(hold)
+        raise
+    finally:
+        os.close(alive)
+    return process, lambda: os.killpg(process.pid, signal.SIGKILL), lambda: os.close(hold)
+
+
+class OutcomeUnknown(Exception):
+    """A delivery began, and nothing says whether it arrived."""
+
+    def __init__(self, message):
+        super().__init__(str(message))
+        self.message = message
+
+
+def tern_run(executable, *args, timeout, commit=nullcontext):
+    """Run a short `tern` command. At its limit it ends together with everything it started. It is started inside `commit`."""
+    start = start_windows_tree if os.name == 'nt' else start_posix_tree
+    # Not pipes: a program that `tern` starts can hold a pipe open long after `tern` itself is gone.
+    with TemporaryFile() as output, TemporaryFile() as errors:
+        with commit():
+            process, end_tree, release = start([executable, *args], stdin=subprocess.DEVNULL, stdout=output, stderr=errors)
+        try:
+            process.wait(timeout)
+        except BaseException:
+            end_tree()
+            process.wait()
+            raise
+        finally:
+            release()
+        output.seek(0)
+        errors.seek(0)
+        return subprocess.CompletedProcess(process.args, process.returncode, output.read().decode('utf-8', 'replace'),
+                                           errors.read().decode('utf-8', 'replace'))
+
+
+def ask_tern(executable, *question, deadline):
+    """(state, answer): 'answered' with the object Tern gives, or None with 'closed' or 'unanswered' (see Lookup)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return 'unanswered', None
+    try:
+        result = tern_run(executable, *question, '--json', timeout=left)
+        if result.returncode:
+            return 'closed' if TERN_CLOSED.search(result.stderr) else 'unanswered', None
+        answer = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'unanswered', None
+    return ('answered', answer) if isinstance(answer, dict) else ('unanswered', None)
 
 
 def tern_blocks(document):
     def objects(value):
         return (item for item in value if isinstance(item, dict)) if isinstance(value, list) else ()
 
-    if not isinstance(document, dict):
-        return
     for session in objects(document.get('sessions')):
         for tab in objects(session.get('tabs')):
             for block in objects(tab.get('blocks')):
@@ -82,6 +220,7 @@ def program_name(program):
 
 
 def windows_processes():
+    """Every process as id -> (parent id, program), or None when Windows does not say."""
     import ctypes
     from ctypes import wintypes
 
@@ -102,7 +241,7 @@ def windows_processes():
 
     handle = snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
     if handle == ctypes.c_void_p(-1).value:
-        return {}
+        return None
     try:
         entries = {}
         entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
@@ -115,8 +254,11 @@ def windows_processes():
         close(handle)
 
 
-def shell_ai_programs(executable, shell_ids):
+def shell_ai_programs(executable, shell_ids, deadline):
+    """The AI program in each of these shell blocks (None: no AI). A block Tern gave no answer about is left out."""
     processes = windows_processes()
+    if processes is None:
+        return {}
     ancestors = {}
     for pid, (parent, name) in processes.items():
         if name not in AI_PROGRAMS:
@@ -131,61 +273,67 @@ def shell_ai_programs(executable, shell_ids):
                     ancestors[parent] = (distance, name)
             parent = next_parent
     if not ancestors:
-        return {}
+        return dict.fromkeys(shell_ids)
+    programs, waiting = {}, iter(shell_ids)
 
-    def resolve(block_id):
-        try:
-            result = tern_run(executable, 'process', block_id, '--json')
-            document = json.loads(result.stdout) if not result.returncode else None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return block_id, None
-        if not isinstance(document, dict) or str(document.get('pane')) != block_id:
-            return block_id, None
-        child = document.get('child')
-        pid = child.get('pid') if isinstance(child, dict) else None
-        return block_id, ancestors[pid][1] if type(pid) is int and pid in ancestors else None
+    def resolve():
+        for block_id in waiting:
+            _, answer = ask_tern(executable, 'process', block_id, deadline=deadline)
+            if answer is not None and str(answer.get('pane')) == block_id:
+                child = answer.get('child')
+                pid = child.get('pid') if isinstance(child, dict) else None
+                programs[block_id] = ancestors[pid][1] if type(pid) is int and pid in ancestors else None
 
-    with ThreadPoolExecutor(max_workers=min(4, len(shell_ids))) as pool:
-        return {block_id: name for block_id, name in pool.map(resolve, shell_ids) if name}
-
-
-@lru_cache(maxsize=4)
-def cached_shell_ai_programs(executable, shell_ids, time_bucket):
-    return shell_ai_programs(executable, shell_ids)
+    # Daemon threads: a hub that stops does not wait for Tern.
+    workers = [Thread(target=resolve, daemon=True) for _ in range(min(4, len(shell_ids)))]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    return programs
 
 
-def discover_tern(project_root=None, *, executable=None, requester_id=None, only_block=None):
-    executable = executable or tern_executable()
+class Lookup(NamedTuple):
+    """What Tern said: 'answered', 'missing' (not installed), 'closed' (not running) or 'unanswered' (failed, or too slow).
+
+    `blocks` maps the id of each live block to (session, tab, block, program); the program is None when Tern did not
+    say what runs in that shell.
+    """
+    state: str
+    blocks: dict = {}
+
+
+def look_up(limit, only_block=None):
+    deadline = time.monotonic() + limit
+    executable = tern_executable()
     if not executable:
-        return []
-    try:
-        result = tern_run(executable, 'ls', '--json')
-        if result.returncode:
-            return []
-        document = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
+        return Lookup('missing')
+    state, document = ask_tern(executable, 'ls', deadline=deadline)
+    if document is None:
+        return Lookup(state)
     blocks = {}
     for session, tab, block in tern_blocks(document):
         raw_id = block.get('id')
         if (type(raw_id) not in (int, str) or not BLOCK_ID.fullmatch(block_id := str(raw_id))
                 or block.get('live') is not True or only_block is not None and block_id != only_block):
             continue
-        blocks[block_id] = (session, tab, block)
-    shell_ai = {}
+        blocks[block_id] = (session, tab, block, text(block.get('program')))
     if os.name == 'nt':
-        shell_ids = tuple(sorted(block_id for block_id, (_, _, block) in blocks.items()
-                                 if program_name(text(block.get('program'))) in SHELL_PROGRAMS
-                                 and block.get('carly') is not True))
-        if shell_ids:
-            shell_ai = (shell_ai_programs(executable, shell_ids) if only_block is not None
-                        else cached_shell_ai_programs(executable, shell_ids, int(time.monotonic() // 3)))
+        shells = tuple(sorted(block_id for block_id, (_, _, block, program) in blocks.items()
+                              if program_name(program) in SHELL_PROGRAMS and block.get('carly') is not True))
+        inside = shell_ai_programs(executable, shells, deadline) if shells else {}
+        for block_id in shells:
+            session, tab, block, program = blocks[block_id]
+            blocks[block_id] = session, tab, block, (inside[block_id] or program) if block_id in inside else None
+    return Lookup('answered', blocks)
 
+
+def tern_targets(lookup, project_root=None, requester_id=None):
     targets = {}
     at_root = set()
-    for block_id, (session, tab, block) in blocks.items():
-        program, title, cwd = (text(block.get(key)) for key in ('program', 'title', 'cwd'))
-        program = shell_ai.get(block_id, program)
+    for block_id, (session, tab, block, found) in lookup.blocks.items():
+        title, cwd = text(block.get('title')), text(block.get('cwd'))
+        program = text(block.get('program')) if found is None else found
         tab_name, session_name = label(tab.get('name')), label(session.get('name'))
         ai = any(AI_NAME.search(value) for value in (program, title, tab_name))
         executable_name = program_name(program)
@@ -198,34 +346,50 @@ def discover_tern(project_root=None, *, executable=None, requester_id=None, only
         targets[block_id] = dict(id=block_id, provider='tern', label=label(title) or label(program) or tab_name or block_id,
                                  session=session_name, tab=tab_name, program=label(program), cwd=clean(cwd),
                                  score=100 * (directory is not None) + 50 * ai + 10 * visible,
-                                 recommended=False, can_send=can_send)
+                                 recommended=False, can_send=can_send, unknown=found is None)
     ordered = sorted(targets.values(), key=lambda target: (-target['score'], target['id']))
     # Never automatically route a review outside its project, even when it is the only listed target.
     eligible = [target for target in ordered if target['can_send'] and target['score'] >= 150]
-    if eligible:
-        requester = next((target for target in eligible if target['id'] == requester_id), None)
+    requester = targets.get(requester_id)
+    # Nor to another AI while Tern has not said whether the one that asked is still there.
+    if eligible and not (requester and requester['unknown']):
         project = next((target for target in eligible if target['id'] in at_root), eligible[0])
-        (requester or project)['recommended'] = True
+        (requester if requester in eligible else project)['recommended'] = True
     return ordered
 
 
-def send_to_tern(block_id, prompt):
+def send_to_tern(block_id, prompt, commit):
     executable = tern_executable()
-    targets = discover_tern(executable=executable, only_block=block_id) if executable else ()
-    target = next((target for target in targets if target['id'] == block_id), None)
-    if target is None or not target['can_send']:
-        raise HubError(409, msg('the_selected_tern_ai_session_is_disconnected'))
+    if not executable:
+        raise HubError(409, msg('tern_is_not_installed'))
     if os.name == 'nt' and len(subprocess.list2cmdline([executable, 'send', block_id, 'paste', prompt]).encode('utf-16-le')) // 2 >= 32767:
         raise HubError(413, msg('the_review_is_too_long_for_one'))
+    started = False
+
+    @contextmanager
+    def starting():
+        nonlocal started
+        with commit():
+            yield
+            started = True
+
     try:
-        if tern_run(executable, 'send', block_id, 'paste', prompt).returncode:
-            raise HubError(502, msg('could_not_paste_the_prompt_into_tern'))
+        pasted = tern_run(executable, 'send', block_id, 'paste', prompt, timeout=SEND_LIMIT, commit=starting)
+        if pasted.returncode:
+            # Only these two say that nothing was typed. Any other failure, such as a session that did not answer in time,
+            # can come after the text.
+            if TERN_CLOSED.search(pasted.stderr):
+                raise HubError(409, msg('tern_is_closed_not_sent'))
+            if TERN_NO_BLOCK.search(pasted.stderr):
+                raise HubError(502, msg('could_not_paste_the_prompt_into_tern'))
+            raise OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the'))
         time.sleep(.12)
-        if tern_run(executable, 'send', block_id, 'keys', 'Enter').returncode:
-            raise HubError(502, msg('check_the_tern_input_the_text_was'))
+        if tern_run(executable, 'send', block_id, 'keys', 'Enter', timeout=SEND_LIMIT).returncode:
+            raise OutcomeUnknown(msg('check_the_tern_input_the_text_was'))
     except (OSError, subprocess.SubprocessError) as exc:
-        raise HubError(502, msg('could_not_confirm_tern_delivery_check_the')) from exc
-    return target
+        if not started:
+            raise HubError(502, msg('could_not_paste_the_prompt_into_tern')) from exc
+        raise OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the')) from exc
 
 
 def choice_lines(choice, status):
@@ -257,7 +421,7 @@ def choice_lines(choice, status):
         yield f'이유: {memo(choice["reason"])}'
 
 
-def build_prompt(reviews, *, remaining_inbox=0):
+def build_prompt(reviews, *, remaining_inbox=0, unconfirmed=()):
     if not reviews:
         return ''
     lines = [f'# GameAssetHub 리뷰 {len(reviews)}건', '아래 에셋 리뷰를 확인하고 요청 사항을 검토해 주세요.']
@@ -266,9 +430,11 @@ def build_prompt(reviews, *, remaining_inbox=0):
         note = clean(review['note']).strip().replace('\n', '\n   ')
         lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
         if info := review.get('round_state'):
-            revision = ' (고친 답변, 같은 판)' if info['state'] == 'corrected' else ''
+            revision = (' (고친 답변, 같은 판)' if info['state'] == 'corrected' else
+                        ' (다시 보낸 답변. 이미 받았으면 확인만 남겨 주세요)' if info['state'] in FOLDED else '')
             lines.append(f'   판 {info["round"]}{revision} · 에셋 ID: {clean(review["asset_id"])}')
-            lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}')
+            lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}'
+                         + (f' · 전달 번호: {review["delivery"]}' if 'delivery' in review else ''))
         if choice := review.get('choice'):
             lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
         for idx, item in enumerate(review['attachments'], 1):
@@ -280,7 +446,18 @@ def build_prompt(reviews, *, remaining_inbox=0):
             lines.append(f'   {note_label(review["status"])}: {note}')
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 에셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
+    if unconfirmed:
+        lines.extend(('', f'※ 먼저 보냈지만 받았다는 확인이 없는 답변 {len(unconfirmed)}건이 있습니다. '
+                          '이 세션이 맡은 것이면 `get_asset_review`로 읽고 똑같이 확인해 주세요.'))
+        for answer in unconfirmed[:MAX_NAMED_ANSWERS]:
+            sent_to = label(answer['target'].get('label'))
+            lines.append(f'   - 에셋 ID: {label(answer["asset_id"])} · 판 {answer["round"]} · 답변 버전: {answer["answer_version"]}'
+                         f' · 전달 번호: {answer["delivery"]}' + (f' · 보낸 곳: {sent_to}' if sent_to else ''))
+        if len(unconfirmed) > MAX_NAMED_ANSWERS:
+            lines.append('   - 나머지는 `list_pending_reviews`의 `unconfirmed_answers`에 있습니다.')
     lines.extend(('', '`game-asset-hub` MCP의 `acknowledge_review`로 에셋 ID, 판 번호, 답변 버전을 넘겨 주세요.',
+                  '전달 번호는 `delivery`로 함께 넘겨 주세요.' if any('delivery' in review for review in reviews) else
+                  '손으로 복사한 글이라 전달 번호는 없어도 됩니다.',
                   '받으면 `received`로 진행 상황을, 마치면 `handled`로 결과를 한국어 한 줄로 남겨 주세요.'))
     return '\n'.join(lines)
 
@@ -290,9 +467,51 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def post_to_webhook(url, prompt, commit):
+    started = False
+
+    class Post:
+        """Everything that can still fail harmlessly comes first: the name, the proxy, the connection and its certificate."""
+
+        def request(self, *args, **kwargs):
+            nonlocal started
+            self.connect()
+            with commit():
+                started = True
+                super().request(*args, **kwargs)
+
+    plain, secure = (type('Connection', (Post, connection), {}) for connection in (HTTPConnection, HTTPSConnection))
+
+    class Plain(HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(plain, req)
+
+    class Secure(HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(secure, req, context=self._context)
+
+    request = Request(url, json.dumps({'text': prompt}, ensure_ascii=False).encode('utf-8'),
+                      {'Content-Type': 'application/json; charset=utf-8'})
+    try:
+        # Any answer but a success is raised here, a redirect too.
+        build_opener(NoRedirect(), Plain(), Secure()).open(request, timeout=3).close()
+    except HTTPError as exc:
+        exc.close()
+        if 400 <= exc.code < 500:
+            raise HubError(502, msg('the_ai_webhook_refused', p1=exc.code)) from exc
+        raise OutcomeUnknown(msg('could_not_confirm_webhook_delivery')) from exc
+    except (OSError, HTTPException) as exc:
+        if not started:
+            raise HubError(502, msg('could_not_reach_the_ai_webhook')) from exc
+        raise OutcomeUnknown(msg('could_not_confirm_webhook_delivery')) from exc
+
+
 class AIBridge:
     def __init__(self, root, custom=None):
         self.root = root
+        self.lock = Lock()
+        self.looking = None
+        self.turn = Lock()
         self.webhook = None
         if custom is None:
             return
@@ -307,24 +526,74 @@ class AIBridge:
         _ = parts.port  # Validate the optional port before serving requests.
         self.webhook = (url, name)
 
-    def targets(self, requester_id=None):
-        targets = discover_tern(self.root, requester_id=requester_id)
-        if self.webhook:
-            _, name = self.webhook
-            targets.append(dict(id='webhook', provider='webhook', label=name, session='', tab='', program='', cwd='',
-                                score=0, recommended=False, can_send=True))
-        return targets
+    def ask(self, limit, only_block=None):
+        """Ask Tern anew. It gets one lookup at a time, and waiting for the turn is part of the limit."""
+        deadline = time.monotonic() + limit
+        if not self.turn.acquire(timeout=limit):
+            return Lookup('unanswered')
+        try:
+            return look_up(deadline - time.monotonic(), only_block)
+        finally:
+            self.turn.release()
 
-    def send(self, target_id, prompt):
+    def look(self):
+        """Checks that overlap share one lookup, and none waits longer than a check may take."""
+        with self.lock:
+            shared = self.looking
+            if shared is None:
+                shared = self.looking = Future()
+                Thread(target=self.finish_look, args=(shared,), daemon=True).start()
+        try:
+            return shared.result(CHECK_LIMIT + 1)
+        except TimeoutError:
+            return Lookup('unanswered')
+
+    def finish_look(self, shared):
+        lookup = Lookup('unanswered')
+        try:
+            lookup = self.ask(CHECK_LIMIT)
+        finally:
+            with self.lock:
+                self.looking = None
+            shared.set_result(lookup)
+
+    def webhook_target(self):
+        return dict(id='webhook', provider='webhook', label=self.webhook[1], session='', tab='', program='', cwd='',
+                    score=0, recommended=False, can_send=True, unknown=False)
+
+    def targets(self, requester_id=None):
+        """How Tern answered (see Lookup), and where a review could go."""
+        lookup = self.look()
+        targets = tern_targets(lookup, self.root, requester_id)
+        if self.webhook:
+            targets.append(self.webhook_target())
+        return lookup.state, targets
+
+    def confirm(self, target_id=None, requester_id=None):
+        """The destination, asked for again right before a delivery. Without an id, the recommended one or None."""
         if target_id == 'webhook' and self.webhook:
-            url, name = self.webhook
-            request = Request(url, json.dumps({'text': prompt}, ensure_ascii=False).encode('utf-8'),
-                              {'Content-Type': 'application/json; charset=utf-8'})
-            try:
-                with build_opener(NoRedirect()).open(request, timeout=3) as response:
-                    if not 200 <= response.status < 300:
-                        raise HubError(502, msg('the_ai_webhook_did_not_accept_the'))
-            except OSError as exc:
-                raise HubError(502, msg('the_ai_webhook_did_not_accept_the')) from exc
-            return {'label': name, 'provider': 'webhook'}
-        return send_to_tern(target_id, prompt)
+            return self.webhook_target()
+        # A check that began before the user pressed Send says nothing about now, so this never joins one.
+        lookup = self.ask(SEND_LIMIT, target_id)
+        targets = tern_targets(lookup, self.root, requester_id)
+        target = next((target for target in targets if target['recommended' if target_id is None else 'can_send']), None)
+        if target:
+            return target
+        if lookup.state == 'closed':
+            raise HubError(409, msg('tern_is_closed_not_sent'))
+        if lookup.state == 'unanswered' or any(target['unknown'] for target in targets):
+            raise HubError(504, msg('tern_did_not_answer_not_sent'))
+        if target_id is None:
+            return None
+        raise HubError(409, msg('tern_is_not_installed' if lookup.state == 'missing' else 'the_selected_tern_ai_session_is_disconnected'))
+
+    def send(self, target, prompt, commit):
+        """Deliver to a destination from `confirm`. The step that cannot be called back is made inside `commit()`, once
+        everything else is ready. What `commit()` raises ends the delivery before that step.
+
+        A HubError means that nothing was delivered, OutcomeUnknown that nobody knows.
+        """
+        if target['provider'] == 'tern':
+            send_to_tern(target['id'], prompt, commit)
+        else:
+            post_to_webhook(self.webhook[0], prompt, commit)

@@ -20,6 +20,8 @@ function fileGroup(file) {
   return file.kind === 'blend' ? 'model' : fileGroups.has(file.kind) ? file.kind : 'other';
 }
 const defaultSort = 'mtime-desc';
+// A long list draws only a window of its tiles: this many to begin with and at each step, and never more than `mostTiles`.
+const tileStep = 200, mostTiles = 600;
 const tones = {model: 'model', effect: 'video', image: 'image', blend: 'blend', audio: 'audio', video: 'video', text: 'text'};
 export const bytes = size => $live(() => size < 1024 ? `${number(size)} B` :
   size < 1024 ** 2 ? `${storageSize.format(size / 1024)} KB` : `${storageSize.format(size / 1024 ** 2)} MB`);
@@ -62,6 +64,63 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     schedule();
   }, {root: grid});
   const targets = new WeakMap();
+  // Bars before and after the window are as high as the tiles that are not drawn. `near` holds those close to the screen.
+  let rowHeight = 0, following = 0, resting = 0;
+  const near = new Set();
+  const ahead = new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) if (isIntersecting) near.add(target); else near.delete(target);
+    follow();
+  }, {root: grid, rootMargin: '600px 0px'});
+  function follow(rested = false) {
+    clearTimeout(resting);
+    for (const key of new Set([...near].map(bar => bar.parentNode.dataset.group))) sections.get(key).follow(rested);
+  }
+  grid.addEventListener('scroll', () => {
+    if (near.size) following ||= requestAnimationFrame(() => { following = 0; follow(); });
+  }, {passive: true});
+  // The first tile on the screen and where it is. None at the very top of a list, where a new file is to show.
+  function firstVisible() {
+    if (!grid.scrollTop) return null;
+    const {top, bottom} = grid.getBoundingClientRect();
+    for (const body of grid.querySelectorAll('.file-group-items:not([hidden])')) {
+      if (body.getBoundingClientRect().bottom <= top) continue;
+      let low = 0, high = body.children.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (body.children[middle].getBoundingClientRect().bottom > top) high = middle; else low = middle + 1;
+      }
+      const tile = body.children[low], at = tile?.getBoundingClientRect().top;
+      return at < bottom ? {tile, at, group: body.parentNode.dataset.group, path: tile.dataset.entry} : null;
+    }
+    return null;
+  }
+  // Changes the tiles and puts the first visible one back where it was. `change` returns another tile to put there instead.
+  function steadily(change) {
+    const seen = firstVisible(), scrolled = grid.scrollTop;
+    // The browser's own way of doing this must not add to it. It forgets the tile it holds on to only when the list scrolls.
+    grid.style.overflowAnchor = 'none';
+    const tile = change(seen) ?? seen?.tile;
+    const place = tile?.isConnected && seen ? grid.scrollTop + tile.getBoundingClientRect().top - seen.at : scrolled;
+    grid.scrollTop = place ? place - 1 : 1;
+    grid.scrollTop = place;
+    grid.style.overflowAnchor = '';
+  }
+  // Where the first visible tile is in the new lists. If it is gone: the next one in the old order that is still there,
+  // or else the last one before it. `before` and `after` hold the shown entries of each group, in order.
+  function survivor(seen, before, after) {
+    const old = [];
+    let start = 0;
+    for (const [group, entries] of before) {
+      if (group === seen.group) start = old.length + entries.findIndex(entry => entry.path === seen.path);
+      entries.forEach(({path}, index) => old.push({group, path, index}));
+    }
+    const places = new Map([...after].map(([group, entries]) => [group, new Map(entries.map(({path}, index) => [path, index]))]));
+    const found = item => places.get(item.group)?.has(item.path);
+    const item = old.slice(start).find(found) ?? old.slice(0, start).findLast(found);
+    if (!item) return null;
+    const index = places.get(item.group).get(item.path);
+    return {...item, index, by: index - item.index};
+  }
   function thumbURL(url) { return cacheEpoch && url?.startsWith('/api/thumb?') ? `${url}&cache=${cacheEpoch}` : smaller(url, 320); }
   const dropThumbnail = host => { for (const img of host.querySelectorAll('img')) img.remove(); };
   // The new picture loads underneath the old one, which leaves only once it can be replaced.
@@ -230,6 +289,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     selected = folder?.path ?? file?.path ?? null;
     selectedGroup = folder ? 'folder' : file && fileGroup(file);
     address(file && !folder && file.path !== current.hero?.path ? file.path : null);
+    if (scroll) sections.get(selectedGroup)?.reveal(selected);
     paintSelection();
     if (scroll) grid.querySelector(`[data-entry="${CSS.escape(selected)}"]`)?.scrollIntoView({block: 'nearest'});
     return onSelect(file, folder, current);
@@ -242,7 +302,8 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     window.history.replaceState(window.history.state, '', location.pathname + (query.size ? `?${query}` : ''));
   }
   const folderURL = (path, recursive) => '/api/folder?' + new URLSearchParams({path, recursive: Number(recursive)});
-  async function navigate(path, {move, preferred, preserve = false, choose = true, recent = false, searchScope = scope.value} = {}) {
+  // Throws when it could not be read, and leaves what is on show.
+  async function read(path, {move, preferred, preserve = false, choose = true, recent = false, searchScope = scope.value} = {}) {
     listing?.abort(); const request = listing = new AbortController(), {signal} = request;
     try {
       const props = {signal};
@@ -257,7 +318,7 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
         history = history.slice(0, cursor + 1); history.push({path: local.path, recent, searchScope}); cursor++;
       }
       const moved = !same(current);
-      if (moved) { grid.scrollTop = 0; checks.clear(); anchor = null; }
+      if (moved) { restart(); checks.clear(); anchor = null; }
       scope.value = searchScope;
       current = {...local, recent, searchScope}; sourceFiles = data.files;
       index.clear();
@@ -269,33 +330,50 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
       for (const crumb of local.breadcrumbs) expanded.add(crumb.path);
       paintNav(); paint(moved, choose);
       if (moved) onTravel();
-      if (!choose) return;
-      // On a phone a file loads when it is opened, not with its folder.
-      if (phone.matches && !preferred) { if (moved) address(); return; }
-      // A selection that is still listed stays mounted; its own changes are the caller's to apply.
-      const listed = entry => entry.path === selected;
-      if (preserve && !preferred && selected &&
-          (shownFolders.some(listed) || shown.some(listed) || current.hero?.path === selected)) return;
-      const pathToSelect = preferred || (preserve ? selected : null);
-      const folder = shownFolders.find(f => f.path === pathToSelect);
-      const requested = index.get(pathToSelect);
-      const hero = !recent && searchScope === 'current' && !narrowed() && !$('search').value.trim() &&
-        local.hero && !collapsed.has(fileGroup(local.hero)) ? local.hero : null;
-      const file = folder ? folder.hero : shown.includes(requested) ? requested : hero ?? shown[0];
-      if (file || folder || selected || !preserve) await select(file, folder, Boolean(preferred));
+      if (choose) await chooseEntry({moved, preferred, preserve});
     } catch (error) {
       if (signal.aborted) return;
-      if (path && (!current || !folders.has(path))) return navigate('');
-      notify(errorText(error), true);
-      if (!current) grid.replaceChildren(el('p', 'empty', errorText(error)));
-    }
+      // The hub says that the folder is gone. Without an answer it may well be there.
+      if (path && error.status < 500 && (!current || !folders.has(path))) return read('');
+      throw error;
+    } finally { if (listing === request) listing = null; }
+  }
+  const navigate = (path, options) => read(path, options).catch(error => notify(errorText(error), true));
+  async function chooseEntry({moved = false, preferred, preserve = false} = {}) {
+    // On a phone a file loads when it is opened, not with its folder.
+    if (phone.matches && !preferred) { if (moved) address(); return; }
+    // A selection that is still listed stays mounted; its own changes are the caller's to apply.
+    const listed = entry => entry.path === selected;
+    if (preserve && !preferred && selected &&
+        (shownFolders.some(listed) || shown.some(listed) || current.hero?.path === selected)) return;
+    const pathToSelect = preferred || (preserve ? selected : null);
+    const folder = shownFolders.find(f => f.path === pathToSelect);
+    const requested = index.get(pathToSelect);
+    const hero = !current.recent && current.searchScope === 'current' && !narrowed() && !$('search').value.trim() &&
+      current.hero && !collapsed.has(fileGroup(current.hero)) ? current.hero : null;
+    const file = folder ? folder.hero : shown.includes(requested) ? requested : hero ?? shown[0];
+    if (file || folder || selected || !preserve) await select(file, folder, Boolean(preferred));
+  }
+  // Another list starts at its top, with few tiles.
+  function restart() {
+    grid.scrollTop = 0;
+    for (const group of sections.values()) group.restart();
+  }
+  function relist() { restart(); paint(); }
+  // The whole library in one list. Once that is read, only what is taken from it changes.
+  function showAll() {
+    scope.value = 'all';
+    if (listing || !current || current.path || current.recent || current.searchScope !== 'all') return navigate('');
+    restart(); paint(false, true);
+    return chooseEntry();
+  }
+  function markTile(tile) {
+    const path = tile.dataset.entry, checked = checks.has(path);
+    pressed(tile.querySelector('.tile-open'), path === selected || checked);
+    const checkbox = tile.querySelector('.batch-checkbox'); if (checkbox) checkbox.checked = checked;
   }
   function paintSelection(root = grid) {
-    for (const tile of root.querySelectorAll('[data-entry]')) {
-      const path = tile.dataset.entry, checked = checks.has(path);
-      pressed(tile.querySelector('.tile-open'), path === selected || checked);
-      const checkbox = tile.querySelector('.batch-checkbox'); if (checkbox) checkbox.checked = checked;
-    }
+    for (const tile of root.querySelectorAll('[data-entry]')) markTile(tile);
     updateSelectionCount();
   }
   function updateSelectionCount() {
@@ -427,9 +505,13 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   function card(file, options) {
     const folder = Boolean(options.folder), key = cardKey(file, folder);
     let tile = cards.get(key);
-    if (!tile) cards.set(key, tile = createCard(file, folder));
+    if (!tile) { cards.set(key, tile = createCard(file, folder)); markTile(tile.entry); }
     tile.update(file, options);
     return tile.entry;
+  }
+  // Tiles that left the window are not kept.
+  function dropLoose() {
+    for (const [key, {entry}] of cards) if (!entry.isConnected) { forgetThumb(entry); cards.delete(key); }
   }
   function updateShown() {
     shown = [];
@@ -445,22 +527,52 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   function createSection(key, name) {
     const section = el('section', 'file-section');
     section.dataset.group = key;
-    const heading = el('h3', 'file-group'), body = el('div', 'file-group-items'), amount = el('small');
+    const heading = el('h3', 'file-group'), body = el('div', 'file-group-items'), amount = el('small'), before = el('div'), after = el('div');
     body.id = `file-group-items-${key}`;
-    let entries = [], options;
+    // Drawn are the entries from `from` up to `to`, whole rows of them.
+    let entries = [], options, from = 0, to = 0;
     function expose() {
       const open = !collapsed.has(key);
       control.setAttribute('aria-expanded', open);
       if (!open && body.contains(document.activeElement)) control.focus();
       body.hidden = !open;
     }
-    const fill = () => syncChildren(body, entries.map(file => card(file, options)));
+    const fill = () => syncChildren(body, entries.slice(from, to).map(file => card(file, options)));
+    const columns = () => getComputedStyle(body).gridTemplateColumns.split(' ').length;
+    const gap = () => parseFloat(getComputedStyle(body).rowGap) || 0;
+    // The window with `count` tiles that begins at `start`, as near to that as whole rows and the ends of the list allow.
+    function place(start, count) {
+      const across = columns(), most = Math.floor(mostTiles / across) * across;
+      count = Math.min(count, most);
+      from = Math.max(0, Math.floor(Math.min(start, entries.length - count) / across) * across);
+      to = Math.min(entries.length, from + count);
+      // Starting on a whole row may leave out the last ones.
+      if (to < entries.length && start >= entries.length - count) to = Math.min(entries.length, from + most);
+    }
+    function measure() {
+      if (to > from && body.offsetHeight) rowHeight = (body.offsetHeight + gap()) / Math.ceil((to - from) / columns());
+    }
+    function bars() {
+      const across = columns(), rows = count => Math.ceil(count / across);
+      for (const [bar, count] of [[before, rows(from)], [after, rows(entries.length) - rows(to)]]) {
+        ahead.unobserve(bar); near.delete(bar);
+        bar.hidden = body.hidden || !count;
+        if (bar.hidden) continue;
+        bar.style.height = `${Math.max(1, count * rowHeight - gap())}px`;
+        // Observing afresh reports again, also when the bar is still close.
+        ahead.observe(bar);
+      }
+    }
+    // A window somewhere else in the list. The bars keep the measure, so what the screen was aimed at comes to it.
+    function jump(start) { steadily(() => { place(start, 2 * tileStep); fill(); bars(); dropLoose(); }); }
     const control = button('', () => {
       if (!collapsed.delete(key)) collapsed.add(key);
       preference(collapsedKey, [...collapsed].join(','));
-      expose();
-      if (!body.hidden) fill();
-      else for (const tile of queued.keys()) if (body.contains(tile)) queued.delete(tile);
+      steadily(() => {
+        expose();
+        if (body.hidden) from = to = 0; else place(0, tileStep);
+        fill(); measure(); bars(); dropLoose();
+      });
       if (key === 'folder') shownFolders = body.hidden ? [] : entries;
       else updateShown();
       if (!body.hidden) paintSelection(body);
@@ -472,20 +584,64 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     chevron.setAttribute('aria-hidden', 'true');
     control.append(chevron, el('span', '', name), amount);
     heading.append(control);
-    section.append(heading, body);
-    return {section, render(next, nextOptions) {
-      entries = next; options = nextOptions;
-      setText(amount, $t('display_count_2', {p1: entries.length}));
-      expose();
-      if (body.hidden) syncChildren(body, []);
-      else fill();
-    }};
-  }
-  function groupSection(key, name, entries, options) {
-    let group = sections.get(key);
-    if (!group) sections.set(key, group = createSection(key, name));
-    group.render(entries, options);
-    return group.section;
+    section.append(heading, before, body, after);
+    return {
+      section,
+      shown: () => body.hidden ? [] : entries,
+      // Draws the window again, with at least `room` tiles, and returns how many there are. `held` is the tile that keeps
+      // its place on the screen when it is one of these: its place in the list, and by how much that moved.
+      render(next, nextOptions, room, held) {
+        entries = next; options = nextOptions;
+        setText(amount, $t('display_count_2', {p1: entries.length}));
+        expose();
+        const count = Math.max(to - from, room);
+        if (body.hidden) from = to = 0;
+        else {
+          place(from + (held?.by ?? 0), count);
+          if (held && (held.index < from || held.index >= to)) place(held.index - (count >> 1), Math.max(count, tileStep));
+        }
+        fill();
+        return to - from;
+      },
+      restart() { entries = []; from = to = 0; },
+      settle() { measure(); bars(); },
+      // A bar is close: move the window towards the middle of the screen, a step at a time while they touch. A place far
+      // from it gets a window of its own once the scrolling rests, so nothing in between is drawn.
+      follow(rested) {
+        const across = columns(), view = grid.getBoundingClientRect(), middle = view.top + view.height / 2;
+        // Which entry the middle of the screen is at, drawn or not.
+        let centre = entries.length;
+        for (const [part, first, last] of [[before, 0, from], [body, from, to], [after, to, entries.length]]) {
+          const {top, height} = part.getBoundingClientRect();
+          if (!height || middle >= top + height) continue;
+          centre = first + Math.floor(Math.max(0, middle - top) / height * (last - first));
+          break;
+        }
+        if (centre < from - across || centre > to + across) {
+          if (rested) jump(centre - tileStep); else resting = setTimeout(follow, 80, true);
+          return;
+        }
+        const most = Math.floor(mostTiles / across) * across;
+        const best = Math.max(0, Math.min(Math.ceil((entries.length - most) / across), Math.floor((centre - most / 2) / across)) * across);
+        const step = Math.ceil(tileStep / across) * across;
+        // A screen that shows more than the window holds has both bars close at once: the window rests in the middle.
+        if (near.has(before) && near.has(after) && Math.abs(best - from) < step / 2 && to - from > most - across && best > 0 && best + most < entries.length) return;
+        let start = from, end = to;
+        if (near.has(after)) {
+          end = Math.max(end, Math.min(entries.length, end + step, best + most));
+          start = Math.max(start, Math.ceil((end - most) / across) * across);
+        } else if (near.has(before)) {
+          start = Math.min(start, Math.max(0, Math.floor((start - step) / across) * across, best));
+          end = Math.min(end, start + most);
+        }
+        if (start === from && end === to) return;
+        steadily(() => { from = start; to = end; fill(); measure(); bars(); dropLoose(); });
+      },
+      reveal(path) {
+        const at = body.hidden ? -1 : entries.findIndex(entry => entry.path === path);
+        if (at >= 0 && (at < from || at >= to)) jump(at - tileStep);
+      },
+    };
   }
   function paint(reveal = false, choosing = false) {
     if (!current) return;
@@ -545,18 +701,30 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     const matching = current.recent || flatScope && !matchingFolders ? [] :
       current.folders.filter(folder => !matchingFolders || matchingFolders.has(folder.path)).sort(sortRows);
     shownFolders = collapsed.has('folder') ? [] : matching;
-    const blocks = [], now = Date.now() / 1000;
-    if (matching.length) blocks.push(groupSection('folder', $t('folder'), matching, {folder: true, now}));
-    for (const [key, files] of groups) {
-      if (files.length) blocks.push(groupSection(key, fileGroups.get(key), files, {showParent, latest, now}));
-    }
-    // Touch cards are one height, so they all leave a line for reviews as soon as one of them needs it.
-    grid.toggleAttribute('data-reviews', matching.some(folder => folder.round_state || folder.review_status !== 'unreviewed') ||
-      [...groups.values()].flat().some(file => file.round_state));
-    syncChildren(grid, blocks.length ? blocks : [emptyNote]);
-    const kept = new Set(matching.map(file => cardKey(file, true)));
-    for (const files of groups.values()) for (const file of files) kept.add(cardKey(file, false));
-    for (const [key, {entry}] of cards) if (!kept.has(key)) { forgetThumb(entry); cards.delete(key); }
+    const now = Date.now() / 1000;
+    let room = tileStep;
+    steadily(seen => {
+      const before = seen && [...grid.children].map(({dataset: {group}}) => [group, sections.get(group).shown()]);
+      const held = seen && survivor(seen, before, new Map([['folder', shownFolders],
+        ...[...groups].filter(([key]) => !collapsed.has(key))]));
+      const blocks = [];
+      function block(key, name, entries, options) {
+        let group = sections.get(key);
+        if (!entries.length) { group?.restart(); return; }
+        if (!group) sections.set(key, group = createSection(key, name));
+        room -= group.render(entries, options, room, held?.group === key ? held : null);
+        blocks.push(group);
+      }
+      block('folder', $t('folder'), matching, {folder: true, now});
+      for (const [key, files] of groups) block(key, fileGroups.get(key), files, {showParent, latest, now});
+      // Touch cards are one height, so they all leave a line for reviews as soon as one of them needs it.
+      grid.toggleAttribute('data-reviews', matching.some(folder => folder.round_state || folder.review_status !== 'unreviewed') ||
+        [...groups.values()].flat().some(file => file.round_state));
+      syncChildren(grid, blocks.length ? blocks.map(group => group.section) : [emptyNote]);
+      dropLoose();
+      for (const group of blocks) group.settle();
+      return held && cards.get(cardKey(held, held.group === 'folder')).entry;
+    });
     if (!choosing && selected && (collapsed.has(selectedGroup) || filtering &&
         !(selectedGroup === 'folder' ? shownFolders : shown).some(entry => entry.path === selected))) select();
     else paintSelection();
@@ -597,7 +765,8 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
     if (playing && tile) { soundingCard = tile; tile.sound(true, fraction); }
   }
   const openFolder = path => navigate(path, {searchScope: 'current'});
-  const refresh = options => navigate(current.path, {recent: current.recent, searchScope: current.searchScope, ...options});
+  const again = (load, options) => current ? load(current.path, {recent: current.recent, searchScope: current.searchScope, ...options}) : Promise.resolve();
+  const refresh = options => again(navigate, options);
   const travel = place => navigate(place.path, {...place, choose: false});
   function nav(which) {
     if (!current) return;
@@ -632,8 +801,10 @@ export function makeBrowser({el, button, pressed, api, notify, fileURL, owner, m
   view(preference('asset-hub-file-view') === 'list' ? 'list' : 'grid');
   $('view-modes').onclick = event => { if (event.target.dataset.view) view(event.target.dataset.view); };
   return {
-    setTree, navigate, openFolder, refresh, paint, select, step, sounding, nav, travel, setSort, sort: () => activeSort,
-    openInitial: () => navigate(first.get('folder') ?? '', {recent: first.get('view') === 'recent', preferred: first.get('file')}),
+    setTree, navigate, openFolder, paint, relist, showAll, select, step, sounding, nav, travel, setSort, sort: () => activeSort,
+    // Both leave a failure to the caller.
+    reread: options => again(read, options),
+    openInitial: () => read(first.get('folder') ?? '', {recent: first.get('view') === 'recent', preferred: first.get('file')}),
     current: () => current, visible: () => shown, hasChecked: () => checks.size > 0,
     file: path => index.get(path), folder: path => current?.folders.find(folder => folder.path === path),
     checked: () => [...checks.values()],

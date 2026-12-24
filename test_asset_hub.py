@@ -3,7 +3,7 @@
 from ast import FunctionDef, literal_eval, parse, walk
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import file_digest, sha256
@@ -23,12 +23,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+import time
 from types import SimpleNamespace
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 import warnings
 import wave
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -36,16 +37,45 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ai_bridge import AIBridge, discover_tern, send_to_tern  # noqa: E402
+# People work on the PC while the tests run. Every hub started from here on opens nothing on its screen and reaches no Tern.
+os.environ['ASSETHUB_NO_SCREEN'] = '1'
+WINDOWED = {'explorer', 'notepad', 'xdg-open', 'open', 'tern', 'msedge', 'chrome'}
+
+
+def refuse_windows(event, args):
+    """Stops what would still open something on the screen without asking the hub's `show_on_screen`."""
+    if event == 'subprocess.Popen':
+        command = args[1] if isinstance(args[1], str) else subprocess.list2cmdline(map(os.fsdecode, args[1]))
+        program = PurePosixPath(re.match(r'"([^"]*)"|\S*', command)[0].strip('"').replace('\\', '/')).stem.lower()
+        if program not in WINDOWED and (program != 'blender' or '--background' in command):
+            return
+    elif event not in ('webbrowser.open', 'os.startfile', 'os.startfile/2'):
+        return
+    raise AssertionError(f'A test tried to open something on the screen: {event} {args[:2]}')
+
+
+sys.addaudithook(refuse_windows)
+
+
+def headless_edge(case, **options):
+    """Edge for a class of page tests. It has no window, also when PWDEBUG asks Playwright for one."""
+    from playwright.sync_api import sync_playwright
+
+    playwright = sync_playwright().start()
+    case.addClassCleanup(playwright.stop)
+    case.browser = playwright.chromium.launch(channel='msedge', headless=True, **options)
+    case.addClassCleanup(case.browser.close)
+from ai_bridge import AIBridge, Lookup, OutcomeUnknown, build_prompt, look_up, tern_executable, tern_run, tern_targets  # noqa: E402
 from batch_tools import open_record  # noqa: E402
 from catalog import FILE_KINDS, IMAGE_SOURCES, Catalog, HubError, Paths, read_json  # noqa: E402
 from hub_config import project_identity  # noqa: E402
 from hub_i18n import LOCALES, msg  # noqa: E402
 from language_packs import MAX_BYTES as MAX_LANGUAGE_BYTES, plugin_manifest, source_catalog  # noqa: E402
 import hub_update as update  # noqa: E402
+import server as server_module  # noqa: E402
 from index_cache import CACHE_FILE, MISS, SCHEMA_VERSION  # noqa: E402
-from review_rounds import review_result  # noqa: E402
-from server import (APP_PATH, MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
+from review_rounds import overdue_answers, review_result, round_state  # noqa: E402
+from server import (APP_PATH, AnswersChanged, MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
                     blender_executable, create_server, valid_png)
 from thumbnails import BLEND_THUMB_RENDERER, MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
 
@@ -638,6 +668,48 @@ class FixtureAPI(HTTPFixture):
                 self.request('/api/action', 'POST', {'action': action, 'path': path}, expected=403)
             self.request('/api/action', 'POST', {'action': 'blender', 'path': f'{ALPHA}/Missing.blend'}, expected=404)
             launch.assert_not_called()
+
+
+class ScreenTests(HTTPFixture):
+    """A test run must never open a page, a folder or a program on the PC it runs on."""
+
+    def test_a_started_hub_opens_no_page_even_without_the_option(self):
+        # BUG: a test started the program without --no-browser, and each run left a dead hub page in the user's browser.
+        seen = self.root / 'opened.txt'
+        browser = fixture(self.root, 'browser.py', b'import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(sys.argv[2])\n')
+        # Python asks this one first, so a page that does open is recorded and never reaches a real browser.
+        command = ' '.join(f'"{Path(part).as_posix()}"' for part in (sys.executable, browser, seen)) + ' %s'
+        hub = subprocess.Popen([sys.executable, '-B', str(HERE / 'server.py'), '--port', '0', '--dir', str(self.root),
+                                '--state-dir', str(self.root / 'screen-state')], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env={**os.environ, 'BROWSER': command})
+        try:
+            self.assertIn(b'http://127.0.0.1:', hub.stdout.readline())
+            end = time.monotonic() + 3
+            while not seen.exists() and time.monotonic() < end:
+                time.sleep(.05)
+            self.assertFalse(seen.exists(), 'The hub opened a page')
+        finally:
+            hub.stdin.close()
+            hub.terminate()
+            hub.wait(10)
+            hub.stdout.close()
+
+    def test_no_request_opens_a_folder_or_a_program(self):
+        text = f'{ALPHA}/Notes.txt'
+        picture = f'{ALPHA}/Screen.png'
+        fixture(self.root, text, b'notes')
+        fixture(self.root, picture, png((10, 20, 30)))
+        fixture(self.root, f'{ALPHA}/Screen.blend', b'BLENDER')
+        opened = Mock()
+        with patch('server.blender_executable', return_value=Path('blender')), \
+                patch('server.os.startfile', opened, create=True), patch('server.subprocess.Popen', opened):
+            for action, path in (('folder', picture), ('explorer', picture), ('explorer', ALPHA), ('open', picture), ('open', text),
+                                 ('blender', f'{ALPHA}/Screen.blend')):
+                with self.subTest(action=action, path=path):
+                    self.request('/api/action', 'POST', {'action': action, 'path': path}, expected=500 if os.name == 'nt' else 501)
+            self.request('/api/plugins/open', 'POST', {}, expected=400)
+        opened.assert_not_called()
+        self.assertIsNone(tern_executable())
 
 
 class BatchAPreviews(HTTPFixture):
@@ -2167,7 +2239,7 @@ class Localization(unittest.TestCase):
         allowed = {
             'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'build_prompt'}),
             'mcp_server.py': (r"""\s*'(?:round|answer_version)':\s.*description=""", set()),
-            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sent|acknowledged|handled|corrected)':""", {'answer_options', 'decision', 'note_label'}),
+            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sending|unknown|sent|acknowledged|handled|closed|corrected)':""", {'answer_options', 'decision', 'note_label'}),
             'server.py': (r'\s*raise OSError\(', {'taste_markdown', 'review_handoff'}),
             'review-round.js': (r'\s*// Korean particles may follow', set()),
         }
@@ -3069,15 +3141,9 @@ assert.deepEqual(cloned.map(slot => slot.triangles), [4]); // loader clones of o
 class PreviewBrowser(HTTPFixture):
     @classmethod
     def setUpClass(cls):
-        from playwright.sync_api import sync_playwright
-
         super().setUpClass()
-        playwright = sync_playwright().start()
-        cls.addClassCleanup(playwright.stop)
-        cls.browser = playwright.chromium.launch(
-            channel='msedge', ignore_default_args=['--hide-scrollbars'],
-            args=['--enable-unsafe-swiftshader', '--disable-features=OverlayScrollbar,FluentOverlayScrollbar'])
-        cls.addClassCleanup(cls.browser.close)
+        headless_edge(cls, ignore_default_args=['--hide-scrollbars'],
+                      args=['--enable-unsafe-swiftshader', '--disable-features=OverlayScrollbar,FluentOverlayScrollbar'])
 
     def setUp(self):
         (self.root / STORE).unlink(missing_ok=True)
@@ -3745,7 +3811,9 @@ class PreviewBrowser(HTTPFixture):
         paths = [f'{ALPHA}/Renders/{name}.png' for name in ('Front', 'Side', 'Back')]
         outside = f'{BETA}/Renders/Other.png'
         for index, path in enumerate([*paths, outside]):
-            fixture(self.root, path, png((80 * index, 128, 240), dimensions=(32, 32)))
+            picture = fixture(self.root, path, png((80 * index, 128, 240), dimensions=(32, 32)))
+            # Written at the same instant they would be listed by name, and Side would be the last one.
+            os.utime(picture, (1_700_000_000 + index,) * 2)
         self.get('/api/assets')
         captions = ('가나다라마바사아자차카타파하거너더러머버서어저', '옆면', '뒷면')
         descriptions = ('정면이에요.', '아주 긴 설명이에요. ' * 40, '')
@@ -4008,6 +4076,252 @@ class PreviewBrowser(HTTPFixture):
             dict(asset_id=f'Props/{name}', file=path, **request) for name, path in zip(names, paths)]))
         return paths
 
+    def test_a_slow_tern_keeps_the_ai_list_and_comes_back_by_itself(self):
+        # BUG: a check past its limit emptied the list and said "Could not check the AI connection" until a manual refresh.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('SlowTern')
+        tern = FakeTern(tern_fixture(self.root))
+        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run), \
+                patch('ai_bridge.windows_processes', return_value={}), patch('ai_bridge.CHECK_LIMIT', .5):
+            page = self.page
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            target, message = page.locator('#ai-target'), page.locator('#ai-connection-message')
+            expect(target).to_have_value('26')
+            target.select_option('21')
+            tern.delays['ls'] = 60
+            page.locator('#ai-refresh').click()
+            expect(message).to_contain_text('Tern이 바빠서 아직 답하지 않았어요')
+            expect(target).to_have_value('21')
+            expect(target).to_be_enabled()
+            expect(target.locator('option')).to_have_count(5)
+            page.route('**/api/ai/status', lambda route: route.abort())
+            expect(message).to_contain_text('허브가 답하지 않았어요', timeout=20_000)
+            expect(target).to_have_value('21')
+            page.unroute('**/api/ai/status')
+            tern.delays.clear()
+            expect(message).to_be_hidden(timeout=30_000)
+            expect(target).to_have_value('21')
+        self.assertTrue(all('ERR_FAILED' in error for error in self.errors), self.errors)
+
+    def test_what_is_wrong_with_the_connection_is_said_also_on_a_short_screen(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('ShortScreen')
+        tern = FakeTern(tern_fixture(self.root))
+        with patch('ai_bridge.tern_executable', return_value='tern') as installed, patch('ai_bridge.tern_run', tern.run), \
+                patch('ai_bridge.windows_processes', return_value={}), patch('ai_bridge.CHECK_LIMIT', .5):
+            context = self.browser.new_context(viewport=dict(width=780, height=360), has_touch=True, is_mobile=True, locale='ko-KR')
+            self.addCleanup(context.close)
+            page = context.new_page()
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            target, message = page.locator('#ai-target'), page.locator('#ai-connection-message')
+            expect(target).to_have_value('26')
+            # Tern restarts: the choice stays and is there again by itself.
+            tern.failing.add('ls')
+            tern.complaint = 'tern ls: no Tern is running (no session daemon on tern.sock: No such file (os error 2)); start Tern'
+            page.locator('#ai-refresh').click()
+            expect(message).to_contain_text('Tern이 꺼져 있어요')
+            expect(message).to_be_visible()
+            expect(target).to_have_value('26')
+            tern.failing.clear()
+            expect(message).to_be_hidden(timeout=20_000)
+            tern.document = dict(sessions=[], detached=[])
+            page.locator('#ai-refresh').click()
+            expect(message).to_contain_text('연결된 AI가 없어요')
+            expect(message).to_be_visible()
+            installed.return_value = None
+            page.locator('#ai-refresh').click()
+            expect(message).to_contain_text('Tern이 설치되어 있지')
+            expect(message).to_be_visible()
+
+    def test_an_answer_goes_to_the_session_that_was_chosen_at_the_click(self):
+        # BUG: a check that came in while the answer was being saved could swap the session it then went to.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Chosen')
+        other = dict(LOCAL_AI, id='22', label='Other AI', tab='Other', recommended=False)
+        page = self.page
+        with patch.object(AIBridge, 'targets', return_value=('answered', [LOCAL_AI, other])) as targets, \
+                patch.object(AIBridge, 'confirm', side_effect=HubError(409, msg('the_selected_tern_ai_session_is_disconnected'))) as confirm:
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            target = page.locator('#ai-target')
+            expect(target).to_have_value('21')
+            target.select_option('22')
+            page.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
+            held = []
+            page.route('**/api/review', lambda route: held.append(route))
+            with page.expect_request('**/api/review'):
+                page.get_by_role('button', name='저장하고 바로 전달').click()
+            while not held:
+                page.wait_for_timeout(50)
+            targets.return_value = 'answered', [LOCAL_AI]
+            page.locator('#ai-refresh').click()
+            expect(target).to_have_value('21')
+            held[0].continue_()
+            expect(page.locator('#pending-feedback')).to_contain_text('연결되어 있지 않습니다')
+            self.assertEqual(confirm.call_args.args[0], '22')
+        self.assertEqual(self.get('/api/review', id='Props/Chosen')['round_state']['state'], 'unsent')
+
+    def test_an_unconfirmed_answer_shows_on_the_button_and_in_the_inbox_and_is_sent_again(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Lost', 'Later')
+        self.request('/api/review', 'POST', dict(asset_id='Props/Lost', status='approved'))
+        page = self.page
+        with ai_sessions(LOCAL_AI), sending() as send:
+            self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#delivered')
+            row = page.locator('#pending-cards .queue-row')
+            expect(row.locator('.queue-receipt')).to_have_text('AI가 아직 확인 안 함')
+            expect(page.locator('#review-sent .delivery-receipt')).to_contain_text('전달 대상: Local AI · Work')
+            expect(page.locator('#overdue')).to_be_hidden()
+            with patch('review_rounds.RECEIPT_LIMIT', timedelta(0)):
+                # Time alone makes it late: the open list and the notice follow without a reload.
+                expect(row).to_have_attribute('data-overdue', '', timeout=20_000)
+                page.get_by_role('tab', name='검토 대기').click()
+                expect(page.locator('#overdue')).to_contain_text('확인하지 않은 답변이 1건')
+                page.locator('#pending').click()
+                expect(page.locator('#pending-badge')).to_have_text('2')
+                expect(page.locator('#pending')).to_have_attribute('aria-label', re.compile('AI가 확인하지 않은 답변 1건'))
+                page.locator('#pending').click()
+                page.get_by_role('button', name='모두 다시 전달').click()
+                expect(page.locator('#pending-feedback')).to_have_text('"Local AI"로 답변 1건을 다시 전달했어요!')
+                self.assertEqual(send.call_count, 2)
+                info = self.get('/api/review', id='Props/Lost')['round_state']
+                self.server.hub.acknowledge_review('Props/Lost', info['round'], info['answered_at'], 'handled', '반영했어요')
+                expect(page.locator('#overdue')).to_be_hidden(timeout=20_000)
+            page.get_by_role('tab', name='전달함').click()
+            receipt = page.locator('#review-sent .delivery-receipt:not([data-other])')
+            expect(row.locator('.queue-receipt')).to_have_text('처리 끝')
+            expect(receipt).to_contain_text('반영했어요')
+            # The answer went out twice, and the other time is listed as well.
+            expect(page.locator('#review-sent .delivery-receipt[data-other]')).to_contain_text('AI가 아직 확인 안 함')
+            # BUG: the open card kept its first word from the AI while its row in the list already had the next one.
+            info = self.request('/api/review', 'POST', dict(asset_id='Props/Later', status='approved'))[0]['round_state']
+            self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
+            row = page.locator('#pending-cards .queue-row[data-asset="Props/Later"]')
+            row.locator('.queue-open').click(timeout=20_000)
+            for state, note, words in (('received', '읽고 있어요', 'AI가 받음'), ('handled', '다 고쳤어요', '처리 끝')):
+                expect(receipt).not_to_contain_text(note)
+                self.server.hub.acknowledge_review('Props/Later', info['round'], info['answered_at'], state, note)
+                expect(row.locator('.queue-receipt')).to_have_text(words, timeout=20_000)
+                expect(receipt).to_contain_text(note)
+                expect(receipt).to_contain_text(words)
+        self.assertEqual(self.errors, [])
+
+    def test_save_and_deliver_sends_only_the_answer_that_was_saved_with_it(self):
+        # BUG: the page named only the asset, so an answer another window saved in between went out in its place.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Named')
+        page = self.page
+        with ai_sessions(LOCAL_AI), sending() as send:
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            page.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
+            held = []
+            page.route('**/api/ai/send', lambda route: held.append(route))
+            with page.expect_request('**/api/ai/send'):
+                page.get_by_role('button', name='저장하고 바로 전달').click()
+            while not held:
+                page.wait_for_timeout(50)
+            self.request('/api/review', 'POST', dict(asset_id='Props/Named', status='changes', notes='Written elsewhere',
+                                                     base_updated_at=self.get('/api/review', id='Props/Named')['updated_at']))
+            held[0].continue_()
+            expect(page.locator('#pending-feedback')).to_contain_text('이번에는 보내지 않았어요')
+            send.assert_not_called()
+        stored = self.get('/api/review', id='Props/Named')
+        self.assertEqual((stored['notes'], stored['round_state']['state']), ('Written elsewhere', 'unsent'))
+        self.assertEqual(self.errors, [])
+
+    def test_a_lost_answer_or_a_failed_refresh_is_not_called_a_failed_delivery(self):
+        # BUG: the refresh after a delivery failed, or its answer got lost, and the page said that it had not been sent.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Said', 'Mute')
+        page, feedback = self.page, self.page.locator('#pending-feedback')
+
+        def answer(name):
+            page.goto('about:blank')
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox={quote(f"Props/{name}", safe="")}')
+            page.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
+
+        with ai_sessions(LOCAL_AI), sending() as send:
+            answer('Said')
+            page.route('**/api/folder?*', lambda route: route.abort())
+            page.get_by_role('button', name='저장하고 바로 전달').click()
+            expect(feedback).to_contain_text('바로 전달했어요')
+            expect(feedback).to_have_attribute('data-error', 'false')
+            page.unroute('**/api/folder?*')
+            answer('Mute')
+            # The hub sends it, and the page never hears of that.
+            page.route('**/api/ai/send', lambda route: (route.fetch(), route.abort()), times=1)
+            page.get_by_role('button', name='저장하고 바로 전달').click()
+            expect(feedback).to_contain_text('전달함을 확인해 주세요')
+            self.assertEqual(send.call_count, 2)
+            # The history has it, so nothing invites to a second delivery.
+            page.get_by_role('tab', name='전달함').click()
+            row = page.locator('#pending-cards .queue-row[data-asset="Props/Mute"]')
+            expect(row.locator('.queue-receipt')).to_have_text('AI가 아직 확인 안 함')
+        self.assertEqual(self.get('/api/ai/status')['unsent_count'], 0)
+
+    def test_send_all_again_sends_what_the_badge_counted_and_nothing_else(self):
+        # BUG: the press sent whatever was late by then, also an answer that had been confirmed or sent again meanwhile.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Seen', 'Gone')
+        for name in ('Seen', 'Gone'):
+            self.request('/api/review', 'POST', dict(asset_id=f'Props/{name}', status='approved'))
+        page = self.page
+        with ai_sessions(LOCAL_AI), sending() as send, patch('review_rounds.RECEIPT_LIMIT', timedelta(0)):
+            self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            expect(page.locator('#overdue')).to_contain_text('2건')
+            info = self.get('/api/review', id='Props/Gone')['round_state']
+            self.server.hub.acknowledge_review('Props/Gone', info['round'], info['answered_at'], 'handled', '반영했어요')
+            page.get_by_role('button', name='모두 다시 전달').click()
+            expect(page.locator('#pending-feedback')).to_contain_text('이번에는 보내지 않았어요')
+            self.assertEqual(send.call_count, 1)
+            expect(page.locator('#overdue')).to_contain_text('1건', timeout=20_000)
+            page.get_by_role('button', name='모두 다시 전달').click()
+            expect(page.locator('#pending-feedback')).to_contain_text('1건을 다시 전달했어요')
+            self.assertEqual(send.call_count, 2)
+            self.assertIn('Props/Seen', send.call_args.args[1])
+            self.assertNotIn('Props/Gone', send.call_args.args[1])
+
+    def test_a_delivery_nobody_knows_about_is_shown_as_such_and_waits_for_the_user(self):
+        # BUG: it went back to the queue as not sent, and the next delivery could paste it a second time.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Doubt', 'Open')
+        page = self.page
+        with ai_sessions(LOCAL_AI), sending(OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the'))) as send:
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox={quote("Props/Doubt", safe="")}')
+            page.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
+            page.get_by_role('button', name='저장하고 바로 전달').click()
+            expect(page.locator('#pending-feedback')).to_contain_text('전달함에서 다시 전달을 눌러 주세요')
+            expect(page.locator('#overdue')).to_contain_text('1건')
+            # It is no longer among those a batch takes along.
+            expect(self.queue_row('Doubt')).to_have_count(0)
+            page.get_by_role('tab', name='전달함').click()
+            row = page.locator('#pending-cards .queue-row')
+            receipt = page.locator('#review-sent .delivery-receipt:not([data-other])')
+            expect(row.locator('.queue-receipt')).to_have_text('전해졌는지 알 수 없음')
+            expect(receipt).to_contain_text('AI 쪽을 먼저 확인해 주세요')
+            page.wait_for_timeout(300)
+            self.assertEqual(send.call_count, 1)
+            # BUG: a press on the mark while the lists were still read anew did nothing and said nothing.
+            page.route('**/api/folder?*', lambda route: (time.sleep(1), route.continue_()))
+            row.get_by_role('button', name='다시 전달').click()
+            expect(page.locator('#pending-feedback')).to_contain_text('전달을 확인하지 못했습니다')
+            self.assertEqual(send.call_count, 2)
+            row.get_by_role('button', name='전달 완료로 표시').click()
+            expect(row.locator('.queue-receipt')).to_have_text('전달 완료로 직접 표시함')
+            expect(receipt).to_contain_text('전달 대상: Local AI · Work')
+            expect(page.locator('#overdue')).to_be_hidden()
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.errors, [])
+
     def queue_row(self, name):
         return self.page.locator(f'#inbox-cards .queue-row[data-asset="Props/{name}"]')
 
@@ -4254,9 +4568,7 @@ class PreviewBrowser(HTTPFixture):
         self.keep_reasons()
         self.queue_pictures('Answered', 'Later', question='어느 쪽?', options=[
             dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
-        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
-                      cwd=str(self.root), score=160, recommended=True, can_send=True)
-        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as send:
+        with ai_sessions(LOCAL_AI), sending() as send:
             url = f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FAnswered'
             other = self.browser.new_page(viewport={'width': 1440, 'height': 900}, locale='ko-KR')
             self.addCleanup(other.close)
@@ -4518,6 +4830,217 @@ class PreviewBrowser(HTTPFixture):
         self.assertEqual((saved['status'], saved['choice']['picked']), ('changes', []))
         self.assertFalse(saved['choice'].get('used_precheck', False))
 
+    def open_collection_fixture(self, bulk=700):
+        """Two small assets beside one with more files than a list draws at once, and a count of what one step costs."""
+        store = self.root / STATE / 'collections.json'
+        store.unlink(missing_ok=True)
+        self.addCleanup(store.unlink, missing_ok=True)
+        props = f'{ART}/Props'
+        for name, count in (('CollectOne', 2), ('CollectTwo', 2), ('CollectBulk', bulk)):
+            for index in range(count):
+                fixture(self.root, f'{props}/{name}/Work/{name}{index:03}.txt', b'note')
+            self.addCleanup(shutil.rmtree, self.root / props / name)
+        page = self.page
+        # The page's own look at the disk every few seconds would count as work of the step it falls into.
+        page.add_init_script("""{
+          const every = window.setInterval;
+          window.setInterval = (run, wait, ...rest) => wait >= 5000 ? 0 : every(run, wait, ...rest);
+          window.made = 0;
+          new MutationObserver(records => {
+            for (const {addedNodes} of records) for (const node of addedNodes) {
+              if (node.nodeType === 1) window.made += 1 + node.querySelectorAll('*').length;
+            }
+          }).observe(document, {childList: true, subtree: true});
+        }""")
+        self.prompt, self.sent, self.waiting = '', [], set()
+        page.on('request', lambda request: (self.sent.append(f'{request.method} {urlsplit(request.url).path}'), self.waiting.add(request)))
+        for done in ('requestfinished', 'requestfailed'):
+            page.on(done, lambda request: self.waiting.discard(request))
+        page.on('dialog', lambda dialog: dialog.accept(self.prompt))
+        self.open_preview(f'{props}/CollectOne/Work/CollectOne000.txt')
+        page.locator('.collection-admin summary').click()
+
+    def settle(self):
+        """Waits until the page has sent nothing for a while and every answer is in."""
+        still, count = 0, len(self.sent)
+        while still < 6:
+            self.page.wait_for_timeout(50)
+            still = still + 1 if count == len(self.sent) and not self.waiting else 0
+            count = len(self.sent)
+
+    def cost(self, step):
+        """Elements made, requests sent and disk scans for one step of the user."""
+        inventory, scans = server_module.DiskInventory, []
+        self.settle()
+        self.sent.clear()
+        self.page.evaluate('window.made = 0')
+        with patch('server.DiskInventory', side_effect=lambda paths: scans.append(1) or inventory(paths)):
+            step()
+            self.settle()
+        return SimpleNamespace(made=self.page.evaluate('window.made'), scans=len(scans),
+                               sent=[request for request in self.sent if request != 'GET /api/update'])
+
+    def test_a_collection_change_draws_only_what_it_changed(self):
+        # BUG: every change read the whole library again and drew each of its files, so the page froze for up to ten seconds.
+        from playwright.sync_api import expect
+
+        self.open_collection_fixture()
+        page = self.page
+        press = lambda name: lambda: page.locator(f'#collection-{name}').click()
+        rows, tiles = page.locator('#collection-list button'), page.locator('#grid .file-tile:not([data-folder])')
+        only = ['POST /api/collections']
+        for self.prompt in ('First', 'Second'):
+            step = self.cost(press('create'))
+            self.assertEqual((step.sent, step.scans), (only, 0))
+            self.assertLess(step.made, 10)
+        expect(rows).to_have_text(['모음 필터 해제', 'First0', 'Second0'])
+        step = self.cost(press('add'))
+        self.assertEqual((step.made, step.sent, step.scans), (0, only, 0))
+        expect(rows.nth(2)).to_have_text('Second1')
+        rows.nth(2).click()
+        expect(tiles).to_have_count(2)
+        kept = tiles.first.element_handle()
+        # The collection on show gets another name: its files stay as they are.
+        self.prompt = 'Renamed'
+        step = self.cost(press('rename'))
+        self.assertEqual((step.made, step.sent, step.scans), (0, only, 0))
+        expect(rows.nth(2)).to_have_text('Renamed1')
+        expect(rows.nth(2)).to_have_attribute('aria-pressed', 'true')
+        self.assertTrue(kept.evaluate('node => node.isConnected'))
+        step = self.cost(press('remove'))
+        self.assertEqual((step.sent, step.scans), (only, 0))
+        expect(tiles).to_have_count(0)
+        # Without the collection every file of the library is listed again; only those near the screen are drawn.
+        step = self.cost(press('delete'))
+        self.assertEqual((step.sent, step.scans), (only, 0))
+        expect(rows).to_have_text(['모음 필터 해제', 'First0'])
+        self.assertLess(tiles.count(), 450)
+        self.assertLess(step.made, 450 * 25)
+        self.assertEqual(self.errors, [])
+
+    def test_a_long_list_draws_its_files_as_they_come_close(self):
+        from playwright.sync_api import expect
+
+        self.open_collection_fixture()
+        page = self.page
+        page.locator('#catalog-sort').select_option('name-asc')
+        page.locator('#categories .tree-choice[data-path$="/CollectBulk"]').click()
+        self.settle()
+        page.locator('#search-scope').select_option('recursive')
+        tile = lambda index: page.locator(f'#grid [data-entry$="/CollectBulk{index:03}.txt"]')
+        expect(tile(0)).to_be_visible()
+        expect(tile(699)).to_have_count(0)
+        expect(page.locator('#file-count')).to_contain_text('700')
+        end = 'grid => { grid.scrollTop = grid.scrollHeight; }'
+        self.assertGreater(page.locator('#grid').evaluate('grid => grid.scrollHeight'), 4000)
+        # A jump into the part that is not drawn yet ends where it was aimed at.
+        aimed = page.locator('#grid').evaluate('grid => grid.scrollTop = Math.round(grid.scrollHeight / 2)')
+        self.settle()
+        self.assertAlmostEqual(page.locator('#grid').evaluate('grid => grid.scrollTop'), aimed, delta=60)
+        expect(tile(699)).to_have_count(0)
+        page.locator('#grid').evaluate(end)
+        expect(tile(699)).to_have_count(1)
+        page.locator('#grid').evaluate(end)
+        expect(tile(699)).to_be_in_viewport()
+        # Files that are not drawn yet still take part in a selection.
+        page.locator('#search').fill('CollectBulk')
+        page.locator('#filter-button').click()
+        page.locator('#select-filtered').click()
+        expect(page.locator('#batch-count')).to_contain_text('700 파일')
+        self.assertEqual(self.errors, [])
+
+    def test_a_long_list_holds_few_tiles_and_what_is_on_the_screen_stays_there(self):
+        # BUG: a jump or a repaint drew every file up to there, and the page froze for seconds.
+        from playwright.sync_api import expect
+
+        self.open_collection_fixture(3000)
+        page, grid = self.page, self.page.locator('#grid')
+        page.locator('#catalog-sort').select_option('name-asc')
+        page.locator('#categories .tree-choice[data-path$="/CollectBulk"]').click()
+        self.settle()
+        page.locator('#search-scope').select_option('recursive')
+        tile = lambda index: page.locator(f'#grid [data-entry$="/CollectBulk{index:03}.txt"]')
+        expect(tile(0)).to_be_visible()
+        page.evaluate("""() => {
+          const grid = document.querySelector('#grid'), tiles = () => [...grid.querySelectorAll('.file-tile')];
+          window.most = 0;
+          new MutationObserver(() => { most = Math.max(most, tiles().length); }).observe(grid, {childList: true, subtree: true});
+          window.top1 = () => {
+            const top = grid.getBoundingClientRect().top;
+            const tile = tiles().find(item => item.getBoundingClientRect().bottom > top);
+            return [tile?.dataset.entry.slice(-8, -4), tile && Math.round(tile.getBoundingClientRect().top - top)];
+          };
+          window.where = path => {
+            const tile = tiles().find(item => item.dataset.entry.endsWith(path));
+            return tile && Math.round(tile.getBoundingClientRect().top - grid.getBoundingClientRect().top);
+          };
+        }""")
+        jump = lambda to: lambda: grid.evaluate('(grid, to) => { grid.scrollTop = to * grid.scrollHeight; }', to)
+        # Jumps to the end, the middle and back draw what is there and nothing in between.
+        for to, index in ((1, None), (1, 2999), (.5, None), (0, 0)):
+            step = self.cost(jump(to))
+            self.assertLess(step.made, 700 * 25, to)
+            if index is not None:
+                expect(tile(index)).to_be_in_viewport()
+        # Scrolling through the list: tiles come and go outside the screen, none on it moves.
+        for direction in (1, -1):
+            for _ in range(24):
+                before = page.evaluate("""by => { document.querySelector('#grid').scrollTop += by; return top1(); }""", 900 * direction)
+                page.wait_for_timeout(60)
+                if before[0]:
+                    now = page.evaluate('path => where(path)', f'{before[0]}.txt')
+                    self.assertAlmostEqual(now, before[1], delta=2, msg=before)
+        self.assertLessEqual(page.evaluate('most'), 600)
+
+        # The list is read again in the middle: with new files before it, and without the one at its top.
+        step = self.cost(jump(.5))
+        first, at = page.evaluate('top1()')
+        folder = f'{ART}/Props/CollectBulk/Work'
+        for index in range(30):
+            fixture(self.root, f'{folder}/CollectBulk000-{index}.txt', b'note')
+        page.keyboard.press('Escape')
+        step = self.cost(lambda: page.locator('#refresh').click())
+        self.assertLess(step.made, 700 * 25)
+        self.assertAlmostEqual(page.evaluate('path => where(path)', f'{first}.txt'), at, delta=2)
+        (self.root / folder / f'CollectBulk{first}.txt').unlink()
+        self.cost(lambda: page.locator('#refresh').click())
+        self.assertIsNone(page.evaluate('path => where(path)', f'{first}.txt'))
+        self.assertAlmostEqual(page.evaluate('path => where(path)', f'{int(first) + 1}.txt'), at, delta=2)
+        self.assertLessEqual(page.evaluate('most'), 600)
+        self.assertEqual(self.errors, [])
+
+        # A link to a file far down opens the list there.
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/?' + urlencode({'folder': folder, 'file': f'{folder}/CollectBulk2500.txt'}))
+        expect(tile(2500)).to_be_in_viewport()
+        self.assertLessEqual(page.locator('#grid .file-tile').count(), 600)
+
+    def test_a_refused_collection_change_shows_what_the_hub_has(self):
+        from playwright.sync_api import expect
+
+        self.open_collection_fixture()
+        page = self.page
+        rows, tiles = page.locator('#collection-list button'), page.locator('#grid .file-tile:not([data-folder])')
+        self.prompt = 'Shared'
+        page.locator('#collection-create').click()
+        expect(rows).to_have_count(2)
+        page.locator('#collection-add').click()
+        expect(rows.nth(1)).to_have_text('Shared1')
+        rows.nth(1).click()
+        expect(tiles).to_have_count(2)
+        page.locator('#search').fill('CollectTwo')
+        expect(tiles).to_have_count(0)
+        # Another tab deletes the collection this one shows.
+        row = self.get('/api/organization')['collections'][0]
+        self.request('/api/collections', 'POST', dict(op='delete', id=row['id']))
+        self.prompt = 'Too late'
+        page.locator('#collection-rename').click()
+        expect(rows).to_have_text(['모음 필터 해제'])
+        expect(page.locator('#toast')).to_have_attribute('data-error', 'true')
+        expect(page.locator('#collection-rename')).to_be_disabled()
+        # The search still holds, now for the whole library.
+        expect(tiles).to_have_count(2)
+        expect(page.locator('#grid [data-entry$="/CollectTwo000.txt"]')).to_be_visible()
+
     def test_kind_and_search_filters_keep_only_matching_folder_ancestors(self):
         from playwright.sync_api import expect
 
@@ -4554,9 +5077,8 @@ class PreviewBrowser(HTTPFixture):
         path = f'{ART}/Props/Delivery/Review.png'
         image = fixture(self.root, path, preview_png(8, 8, bytes((44, 108, 96, 255)) * 64))
         self.page.set_default_timeout(6000)
-        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
-                      cwd=str(self.root), score=160, recommended=True, can_send=True)
-        with patch.object(AIBridge, 'targets', return_value=[]) as discovery, patch.object(AIBridge, 'send', return_value=target) as send:
+        with ai_sessions(LOCAL_AI), patch.object(AIBridge, 'targets', return_value=('answered', [])) as discovery, \
+                sending() as send:
             self.open_preview(path)
             self.page.locator('#review-tab').click()
             statuses = self.page.locator('.review-buttons button')
@@ -4577,7 +5099,7 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#inbox-copy-prompt')).to_be_enabled()
             expect(self.queue_row('Delivery')).to_have_attribute('data-state', 'saved')
             expect(fix).to_have_value('빛 방향 변경')
-            discovery.return_value = [target]
+            discovery.return_value = 'answered', [LOCAL_AI]
             self.page.locator('#ai-refresh').click()
             expect(self.page.locator('#ai-target')).to_have_value('21')
             self.page.locator('#pending-close').click()
@@ -4597,7 +5119,7 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(0)
             self.page.locator('#pending-close').click()
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[0], '21')
+            self.assertEqual(send.call_args.args[0], LOCAL_AI)
             self.assertIn('빛 방향 변경', send.call_args.args[1])
 
             self.page.get_by_role('button', name='답변 고치기').click()
@@ -4661,10 +5183,8 @@ class PreviewBrowser(HTTPFixture):
             dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁', file=image),
             dict(asset_id='Props/Beta', file=text),
         ]))
-        primary = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
-                       cwd=str(self.root), score=160, recommended=True, can_send=True)
-        other = dict(primary, id='22', label='Alternate AI', tab='Other', recommended=False)
-        with patch.object(AIBridge, 'targets', return_value=[primary, other]) as targets:
+        other = dict(LOCAL_AI, id='22', label='Alternate AI', tab='Other', recommended=False)
+        with patch.object(AIBridge, 'targets', return_value=('answered', [LOCAL_AI, other])) as targets:
             self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
             target = self.page.locator('#ai-target')
             alpha, beta = self.queue_row('Alpha'), self.queue_row('Beta')
@@ -4681,19 +5201,19 @@ class PreviewBrowser(HTTPFixture):
             expect(self.page.locator('#stage-surface')).to_contain_text('No thumbnail')
 
             target.select_option('22')
-            targets.return_value = [primary, dict(other, id='99', label='Renamed AI')]
+            targets.return_value = 'answered', [LOCAL_AI, dict(other, id='99', label='Renamed AI')]
             self.page.reload()
             expect(beta.locator('.queue-open')).to_have_attribute('aria-pressed', 'true')
             expect(self.page.locator('#stage-surface')).to_contain_text('No thumbnail')
             expect(target).to_have_value('99')
 
-            targets.return_value = [primary]
+            targets.return_value = 'answered', [LOCAL_AI]
             self.page.locator('#ai-refresh').click()
             expect(target).to_have_value('21')
-            targets.return_value = [dict(other, id='100', cwd=str(self.root.parent))]
+            targets.return_value = 'answered', [dict(other, id='100', cwd=str(self.root.parent))]
             self.page.locator('#ai-refresh').click()
             expect(target).to_have_value('')
-            targets.return_value = [dict(other, id='100')]
+            targets.return_value = 'answered', [dict(other, id='100')]
             self.page.locator('#ai-refresh').click()
             expect(target).to_have_value('100')
             self.assertEqual(self.errors, [])
@@ -4722,27 +5242,155 @@ class PreviewBrowser(HTTPFixture):
         expect(notice).to_be_visible()
         expect(notice).to_contain_text('허브가 다시 시작됐어요.')
 
-    def test_review_list_failures_replace_loading_and_can_be_retried(self):
+    def test_one_failed_request_leaves_the_review_list_and_says_nothing(self):
+        # BUG: one request without an answer emptied the list and asked for a click.
         from playwright.sync_api import expect
 
-        def fail_once(endpoint):
-           self.page.route(f'**/api/{endpoint}', lambda route: route.fulfill(
-               status=503, json={'error': 'raw service error'}), times=1)
+        self.queue_pictures('Steady')
+        page, row = self.page, self.page.locator('#inbox-cards .queue-row')
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+        expect(row).to_have_count(1)
+        # Everything the page says from here on.
+        page.evaluate("""() => {
+          window.said = [];
+          for (const id of ['inbox-count', 'connection', 'toast', 'ai-connection-message']) {
+            new MutationObserver(() => said.push(document.getElementById(id).textContent))
+              .observe(document.getElementById(id), {childList: true, characterData: true, subtree: true});
+          }
+          window.rows = [];
+          new MutationObserver(() => rows.push(document.querySelectorAll('#inbox-cards .queue-row').length))
+            .observe(document.getElementById('inbox-cards'), {childList: true});
+        }""")
+        failed = []
+        page.route('**/api/review-queue', lambda route: (failed.append(1), route.abort()), times=1)
+        self.queue_pictures('Later')
+        # The page follows the change by itself, misses once, and has both requests a moment later without a click.
+        expect(row).to_have_count(2, timeout=20_000)
+        self.assertEqual((failed, page.evaluate('rows')), ([1], [2]))
+        self.assertFalse([words for words in page.evaluate('said') if '못' in words or '않' in words])
+        expect(page.locator('#inbox-retry')).to_be_hidden()
 
-        fail_once('review-queue')
-        fail_once('review-deliveries')
+    def test_a_lost_connection_is_said_once_and_ends_without_a_click(self):
+        # BUG: the list, the delivery history and the AI check each reported the same lost connection.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Kept')
+        page, row, bar = self.page, self.page.locator('#inbox-cards .queue-row'), self.page.locator('#connection')
+        page.clock.install()
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+        expect(row).to_have_count(1)
+        expect(bar).to_be_hidden()
+        page.route('**/api/**', lambda route: route.abort())
+        page.locator('#ai-refresh').click()
+        expect(bar).to_have_text('허브가 답하지 않아요. 저절로 다시 연결해요.', timeout=20_000)
+        expect(row).to_have_count(1)
+        expect(page.locator('#ai-connection-message')).to_be_hidden()
+        page.get_by_role('tab', name='전달함').click()
+        page.clock.run_for(5_000)
+        expect(page.locator('#delivery-retry')).to_be_hidden()
+        expect(page.locator('#pending-count')).to_have_text('')
+        page.get_by_role('tab', name='검토 대기').click()
+        page.clock.run_for(5_000)
+        expect(row).to_have_count(1)
+        expect(page.locator('#inbox-retry')).to_be_hidden()
+        expect(page.locator('#inbox-count')).not_to_contain_text('못했어요')
+        # A hub that stays away is named as such, in the same place.
+        for _ in range(8):
+            page.clock.run_for(15_000)
+        expect(bar).to_contain_text('허브가 한동안 답하지 않아요.')
+        expect(page.get_by_text('허브가 답하지 않')).to_have_count(0)
+        self.queue_pictures('Meanwhile')
+        page.unroute('**/api/**')
+        page.clock.run_for(31_000)
+        expect(row).to_have_count(2)
+        expect(bar).to_be_hidden()
+
+    def test_the_library_opens_by_itself_when_the_first_request_got_no_answer(self):
+        from playwright.sync_api import expect
+
+        page = self.page
+        page.route('**/api/tree', lambda route: route.abort(), times=1)
+        page.route('**/api/organization', lambda route: route.abort(), times=1)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+        expect(page.locator('#asset-count')).to_contain_text('불러옴')
+        expect(page.locator('#pending')).to_be_enabled()
+        expect(page.locator('#collection-create')).to_be_enabled()
+        expect(page.locator('#organization-warning')).to_have_text('')
+
+    def test_the_library_starts_over_until_the_first_folder_is_there(self):
+        # BUG: a first folder that failed left an empty page, and reviews without a library, until a reload.
+        from playwright.sync_api import expect
+
+        page, folder = self.page, f'{ART}/Props'
+        fixture(self.root, f'{folder}/Opening/Renders/One.txt', b'note')
+        address = f'http://127.0.0.1:{self.server.server_port}/?' + urlencode({'folder': folder})
+        for fail in (lambda route: route.abort(), lambda route: route.fulfill(status=500, json={'error': 'raw service error'})):
+            asked = []
+            page.route('**/api/folder?*', lambda route: fail(route) if len(asked) < 2 and not asked.append(1) else route.continue_())
+            page.goto(address)
+            expect(page.locator('#pending')).to_be_disabled()
+            expect(page.locator('#pending')).to_be_enabled(timeout=20_000)
+            # The address still names the folder: nobody said that it is gone.
+            expect(page.locator('#breadcrumb [aria-current]')).to_have_text('Props')
+            self.assertGreater(page.locator('#grid .file-tile').count(), 0)
+            page.unroute('**/api/folder?*')
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/?' + urlencode({'folder': f'{ART}/Gone'}))
+        expect(page.locator('#pending')).to_be_enabled()
+        self.assertGreater(page.locator('#grid .file-tile').count(), 0)
+
+    def test_a_read_that_is_never_answered_ends_and_is_repeated(self):
+        # BUG: a connection that hung left the page waiting for ever.
+        from playwright.sync_api import expect
+
+        page, held = self.page, []
+        page.clock.install()
+        page.route('**/api/tree', lambda route: held.append(route), times=1)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/')
+        while not held:
+            page.wait_for_timeout(20)
+        page.clock.run_for(31_000)
+        page.clock.run_for(5_000)
+        expect(page.locator('#asset-count')).to_contain_text('불러옴')
+        expect(page.locator('#pending')).to_be_enabled()
+
+    def test_a_saved_review_is_said_to_be_saved_when_the_list_cannot_be_read(self):
+        # BUG: the refresh after a save failed, and the page called that a failed save.
+        from playwright.sync_api import expect
+
+        page, picture = self.page, f'{ALPHA}/Renders/Alpha.png'
+        fixture(self.root, picture, preview_png(12, 12, bytes((72, 132, 180, 255)) * 144))
+        self.open_preview(picture)
+        page.route('**/api/folder?*', lambda route: route.abort())
+        page.locator('#review-tab').click()
+        page.locator('#review-panel button[data-status=approved]').click()
+        page.get_by_role('button', name='리뷰 저장', exact=True).click()
+        expect(page.locator('#toast')).to_have_text('리뷰를 저장했습니다.')
+        expect(page.locator('#toast')).to_have_attribute('data-error', 'false')
+        self.assertEqual(self.get('/api/review?' + urlencode({'id': 'Props/Alpha'}))['status'], 'approved')
+
+    def test_a_review_list_that_keeps_failing_says_so_and_can_be_retried(self):
+        from playwright.sync_api import expect
+
+        def fail(endpoint):
+            self.page.route(f'**/api/{endpoint}', lambda route: route.fulfill(status=500, json={'error': 'raw service error'}))
+
+        fail('review-queue')
+        fail('review-deliveries')
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
         self.page.locator('#pending').click()
-        expect(self.page.locator('#inbox-count')).to_have_text('검토 대기 목록을 불러오지 못했어요.')
+        expect(self.page.locator('#inbox-count')).to_have_text('검토 대기 목록을 불러오지 못했어요.', timeout=15_000)
+        expect(self.page.locator('#connection')).to_be_hidden()
         expect(self.page.locator('#inbox-send')).to_be_disabled()
         expect(self.page.locator('#inbox-copy-prompt')).to_be_disabled()
         expect(self.page.get_by_text('raw service error')).to_have_count(0)
+        self.page.unroute('**/api/review-queue')
         self.page.locator('#inbox-retry').click()
         expect(self.page.locator('#review-empty')).to_have_text('검토하거나 전달할 항목이 없어요.')
         expect(self.page.locator('#inbox-count')).to_have_text('')
         expect(self.page.locator('#inbox-retry')).to_be_hidden()
         self.page.get_by_role('tab', name='전달함').click()
-        expect(self.page.locator('#pending-count')).to_have_text('전달함을 불러오지 못했어요.')
+        expect(self.page.locator('#pending-count')).to_have_text('전달함을 불러오지 못했어요.', timeout=15_000)
+        self.page.unroute('**/api/review-deliveries')
         self.page.locator('#delivery-retry').click()
         expect(self.page.locator('#review-empty')).to_have_text('아직 AI에 전달한 리뷰가 없어요.')
         expect(self.page.locator('#pending-count')).to_have_text('')
@@ -4761,9 +5409,7 @@ class PreviewBrowser(HTTPFixture):
             dict(asset_id='Props/Alpha', summary='실루엣 확인 부탁', file=alpha_img),
             dict(asset_id='Props/Beta', summary='색감 확인 부탁'),
         ]))
-        target = dict(id='21', label='Local AI', provider='tern', session='Work', tab='Review', program='codex',
-                      cwd=str(self.root), score=160, recommended=True, can_send=True)
-        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as send:
+        with ai_sessions(LOCAL_AI), sending() as send:
             self.page.goto(f'http://127.0.0.1:{self.server.server_port}/')
             expect(self.page.locator('#pending-badge')).to_have_text('2')
             # The button opens the requests without sending anything.
@@ -6093,6 +6739,71 @@ class MCPServer(unittest.TestCase):
         self.assertEqual(mcp_result(reply)['asset_count'], 2)
 
 
+LOCAL_AI = dict(id='21', provider='tern', label='Local AI', session='Work', tab='Review', program='codex', cwd='',
+                score=160, recommended=True, can_send=True, unknown=False)
+
+
+def ai_sessions(*targets):
+    """The hub finds these sessions, and the first one takes a delivery."""
+    return patch.multiple(AIBridge, targets=Mock(return_value=('answered', list(targets))),
+                          confirm=Mock(return_value=targets[0] if targets else None))
+
+
+def sending(error=None):
+    """Every session takes what it is sent, and then this happens."""
+    def send(target, prompt, commit):
+        with commit():
+            pass
+        if error:
+            raise error
+    return patch.object(AIBridge, 'send', side_effect=send)
+
+
+TERN_CLOSED = 'no Tern is running (no session daemon on tern.sock: Connection refused (os error 111)); start Tern'
+
+
+class FakeTern:
+    """Stands in for the `tern` program. Each command can be slow, fail, or let something else happen first.
+
+    'send' stands for both steps of a delivery, 'paste' and 'keys' for one of them.
+    """
+
+    def __init__(self, document, **shells):
+        self.document, self.shells = document, shells
+        self.delays, self.failing, self.first, self.calls = {}, set(), {}, []
+        # What happens in the last moment before a command starts, while its delivery is being stored.
+        self.starting = {}
+        # What a failing command says, and how many lookups ran at once.
+        self.complaint, self.running, self.most = '', 0, 0
+
+    def run(self, executable, action, *args, timeout, commit=nullcontext):
+        with commit():
+            if action == 'send':
+                self.starting.get(args[1], lambda: None)()
+            self.calls.append((action, *args))
+        self.running += 1
+        self.most = max(self.most, self.running)
+        try:
+            return self.answer(action, args, timeout)
+        finally:
+            self.running -= 1
+
+    def answer(self, action, args, timeout):
+        self.first.get(action, lambda: None)()
+        step = args[1] if action == 'send' else action
+        delay = self.delays.get((action, args[0]), self.delays.get(step, 0))
+        time.sleep(min(delay, timeout))
+        if delay > timeout:
+            raise subprocess.TimeoutExpired(action, timeout)
+        answer = (self.document if action == 'ls' else
+                  dict(pane=args[0], child=dict(pid=self.shells[f'shell{args[0]}'])) if action == 'process' else None)
+        return SimpleNamespace(returncode=int(not self.failing.isdisjoint((action, step))), stdout=json.dumps(answer),
+                               stderr=self.complaint)
+
+    def pasted(self):
+        return [call[3] for call in self.calls if call[0] == 'send' and call[2] == 'paste']
+
+
 def tern_fixture(project):
     return dict(sessions=[dict(name='Work', tabs=[dict(name='Review', blocks=[
         dict(id=21, program='codex', title='Asset AI', live=True, cwd=str(project / 'assets'), focused=True),
@@ -6115,12 +6826,10 @@ class AIBridgeTests(unittest.TestCase):
     def test_discovery_scores_live_blocks_and_avoids_recommending_other_projects(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve() / 'Project'
-            result = SimpleNamespace(returncode=0, stdout=json.dumps(tern_fixture(root)))
-            with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.subprocess.run', return_value=result) as run:
-                targets = discover_tern(root)
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[0], ['tern', 'ls', '--json'])
-                self.assertEqual(run.call_args.kwargs['timeout'], 3)
+            tern = FakeTern(tern_fixture(root))
+            with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run):
+                targets = tern_targets(look_up(5), root)
+                self.assertEqual(tern.calls, [('ls', '--json')])
         self.assertEqual([(t['id'], t['score']) for t in targets],
                          [('20', 160), ('21', 160), ('26', 150), ('22', 100), ('block-25', 60), ('23', 50)])
         self.assertEqual([target['id'] for target in targets if target['recommended']], ['26'])
@@ -6139,56 +6848,127 @@ class AIBridgeTests(unittest.TestCase):
             120: (1, 'pwsh'), 121: (120, 'wrapper'), 122: (121, 'omp'),
             220: (1, 'pwsh'), 221: (220, 'python'), 222: (1, 'codex'),
         }
-
-        def query(executable, action, *args):
-            data = document if action == 'ls' else dict(pane=args[0], child=dict(pid={'20': 120, '22': 220}[args[0]]))
-            return SimpleNamespace(returncode=0, stdout=json.dumps(data))
-
-        with patch('ai_bridge.tern_run', side_effect=query), patch('ai_bridge.time.monotonic', return_value=99999), \
+        tern = FakeTern(document, shell20=120, shell22=220)
+        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run), \
                 patch('ai_bridge.windows_processes', return_value=processes):
-            targets = discover_tern(root, executable='tern-fixture', requester_id='20')
-            by_id = {target['id']: target for target in targets}
-            self.assertTrue(next(target for target in discover_tern(root, executable='tern-fixture')
-                                 if target['id'] == '26')['recommended'])
+            lookup = look_up(5)
+            by_id = {target['id']: target for target in tern_targets(lookup, root, '20')}
+            self.assertTrue(next(target for target in tern_targets(lookup, root) if target['id'] == '26')['recommended'])
             self.assertTrue(by_id['20']['can_send'])
             self.assertEqual(by_id['20']['program'], 'omp')
             self.assertTrue(by_id['20']['recommended'])
             self.assertFalse(by_id['22']['can_send'])
             self.assertFalse(by_id['23']['recommended'])
-        processes.pop(122)
-        with patch('ai_bridge.tern_run', side_effect=query), patch('ai_bridge.windows_processes', return_value=processes):
-            self.assertFalse(discover_tern(executable='tern-fixture', only_block='20')[0]['can_send'])
+            processes.pop(122)
+            target, = tern_targets(look_up(5, only_block='20'))
+            self.assertEqual((target['can_send'], target['unknown']), (False, False))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process discovery')
+    def test_a_shell_tern_says_nothing_about_is_unknown_and_never_pasted_into(self):
+        # BUG: one slow answer turned a live AI session into a plain shell, which the page called disconnected.
+        root = Path.cwd()
+        tern = FakeTern(tern_fixture(root), shell20=120, shell22=220)
+        tern.delays['process', '22'] = 60
+        processes = {120: (1, 'pwsh'), 122: (120, 'omp'), 220: (1, 'pwsh'), 222: (220, 'claude')}
+        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run), \
+                patch('ai_bridge.windows_processes', return_value=processes), patch('ai_bridge.SEND_LIMIT', .5):
+            lookup = look_up(.5)
+            self.assertEqual(lookup.state, 'answered')
+            by_id = {target['id']: target for target in tern_targets(lookup, root, '22')}
+            self.assertEqual([(by_id[key]['can_send'], by_id[key]['unknown']) for key in ('20', '22')], [(True, False), (False, True)])
+            # The one that asked may still be there, so no other session is recommended in its place.
+            self.assertFalse(any(target['recommended'] for target in by_id.values()))
+            bridge = AIBridge(root)
+            for chosen in (dict(target_id='22'), dict(requester_id='22')):
+                with self.subTest(chosen), self.assertRaises(HubError) as error:
+                    bridge.confirm(**chosen)
+                self.assertEqual(error.exception.message['id'], 'tern_did_not_answer_not_sent')
+            self.assertEqual(bridge.confirm('20')['id'], '20')
+        self.assertEqual(tern.pasted(), [])
 
     def test_send_checks_live_target_pastes_and_submits_without_shell(self):
         prompt = '# 리뷰 1건\n메모: 재질 수정 & 파일 참조'
-        result = SimpleNamespace(returncode=0, stdout=json.dumps(tern_fixture(Path.cwd())))
-        with patch('ai_bridge.tern_executable', return_value='tern'), \
-                patch('ai_bridge.tern_run', return_value=result) as run, patch('ai_bridge.time.sleep') as wait:
-            self.assertEqual(send_to_tern('21', prompt)['label'], 'Asset AI')
-            self.assertEqual(run.call_args_list, [call('tern', 'ls', '--json'), call('tern', 'send', '21', 'paste', prompt),
-                                                  call('tern', 'send', '21', 'keys', 'Enter')])
-            wait.assert_called_once_with(.12)
-        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', return_value=result) as run:
+        tern = FakeTern(tern_fixture(Path.cwd()))
+        bridge = AIBridge(Path.cwd())
+        with patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run):
+            target = bridge.confirm('21')
+            self.assertEqual(target['label'], 'Asset AI')
+            bridge.send(target, prompt, nullcontext)
+            self.assertEqual(tern.calls, [('ls', '--json'), ('send', '21', 'paste', prompt), ('send', '21', 'keys', 'Enter')])
+            tern.calls.clear()
             for block in ('20', '22', '24', '@focused'):
                 with self.assertRaises(HubError) as error:
-                    send_to_tern(block, prompt)
-                self.assertEqual(error.exception.status, 409)
-            self.assertTrue(all(invocation.args == ('tern', 'ls', '--json') for invocation in run.call_args_list))
-        with patch('ai_bridge.tern_executable', return_value='tern'), \
-                patch('ai_bridge.tern_run', side_effect=[result, SimpleNamespace(returncode=1)]) as run:
-            with self.assertRaises(HubError):
-                send_to_tern('21', prompt)
-            self.assertEqual(run.call_count, 2)  # Never send Enter after a failed paste.
+                    bridge.confirm(block)
+                self.assertEqual((error.exception.status, error.exception.message['id']),
+                                 (409, 'the_selected_tern_ai_session_is_disconnected'))
+            tern.failing.add('send')
+            # Only a Tern that says so has certainly typed nothing. After any other failure the text may be there.
+            for complaint, refused in ((TERN_CLOSED, True), ('tern send: no block is called `21`', True),
+                                       ('tern send: the session daemon did not answer in time', False), ('', False)):
+                with self.subTest(complaint):
+                    tern.calls.clear()
+                    tern.complaint = complaint
+                    with self.assertRaises(HubError if refused else OutcomeUnknown):
+                        bridge.send(target, prompt, nullcontext)
+                    self.assertEqual(len(tern.calls), 1)  # Never send Enter after a failed paste.
 
-    def test_missing_timeout_and_invalid_json_discovery_fail_closed(self):
-        with patch('ai_bridge.shutil.which', return_value=None), patch('ai_bridge.subprocess.run') as run:
-            self.assertEqual(discover_tern(Path.cwd()), [])
-            run.assert_not_called()
-        with patch('ai_bridge.tern_executable', return_value='tern'):
-            with patch('ai_bridge.subprocess.run', side_effect=subprocess.TimeoutExpired('tern', 3)):
-                self.assertEqual(discover_tern(Path.cwd()), [])
-            with patch('ai_bridge.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='log noise')):
-                self.assertEqual(discover_tern(Path.cwd()), [])
+    def test_only_a_command_that_never_started_has_certainly_typed_nothing(self):
+        def breaks_before(*args, commit, **options):
+            raise OSError('cannot start')
+
+        def breaks_after(*args, commit, **options):
+            with commit():
+                pass
+            raise OSError('cannot end it')
+
+        for run, error in ((breaks_before, HubError), (breaks_after, OutcomeUnknown)):
+            with self.subTest(run.__name__), patch('ai_bridge.tern_executable', return_value='tern'), \
+                    patch('ai_bridge.tern_run', run), self.assertRaises(error):
+                AIBridge(Path.cwd()).send(LOCAL_AI, 'answer', nullcontext)
+
+    def test_a_command_at_its_limit_ends_with_everything_it_started(self):
+        # BUG: ending `tern` at its limit waited for the program it had started, and then left that program running.
+        child = ("import pathlib, sys, time\nbeat = pathlib.Path(sys.argv[1])\n"
+                 "for _ in range(600):\n    beat.write_text(str(time.time())); time.sleep(.05)")
+        script = ("import subprocess, sys, time\n"
+                  "subprocess.Popen([sys.executable, '-c', *sys.argv[1:]])\ntime.sleep(30)")
+        with TemporaryDirectory() as scratch, patch('tempfile.tempdir', scratch):
+            beat = Path(scratch) / 'beat'
+            started = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                tern_run(sys.executable, '-c', script, child, str(beat), timeout=4)
+            self.assertLess(time.monotonic() - started, 12)
+            self.assertTrue(beat.is_file(), 'the child never ran')
+            time.sleep(.5)
+            last = beat.read_text()
+            time.sleep(.5)
+            self.assertEqual(beat.read_text(), last)
+            self.assertEqual([item.name for item in Path(scratch).iterdir()], ['beat'])
+
+    def test_a_command_ends_when_the_hub_itself_is_gone(self):
+        # BUG: a hub killed in the middle of a delivery left `tern` running. It could still paste after the hub had come
+        # back and the user had sent the answer again.
+        child = ("import pathlib, sys, time\nbeat = pathlib.Path(sys.argv[1])\n"
+                 "for _ in range(600):\n    beat.write_text(str(time.time())); time.sleep(.05)")
+        hub = ("import sys\nfrom ai_bridge import tern_run\n"
+               "tern_run(sys.executable, '-c', sys.argv[1], sys.argv[2], timeout=30)")
+        with TemporaryDirectory() as scratch:
+            beat = Path(scratch) / 'beat'
+            with subprocess.Popen([sys.executable, '-c', hub, child, str(beat)], cwd=HERE) as process:
+                self.addCleanup(process.kill)
+                until = time.monotonic() + 20
+                while not (beat.is_file() and beat.read_text()) and time.monotonic() < until:
+                    time.sleep(.05)
+                self.assertTrue(beat.is_file(), 'the child never ran')
+                process.kill()
+            time.sleep(.5)
+            last = beat.read_text()
+            time.sleep(.5)
+            self.assertEqual(beat.read_text(), last)
+
+    def test_a_command_gives_back_its_output_and_what_it_complained_about(self):
+        result = tern_run(sys.executable, '-X', 'utf8', '-c', "import sys; print('세션'); print('no', file=sys.stderr); sys.exit(3)", timeout=20)
+        self.assertEqual((result.returncode, result.stdout.strip(), result.stderr.strip()), (3, '세션', 'no'))
 
     def test_custom_webhook_is_opt_in_and_does_not_follow_redirects(self):
         for url in ('file:///tmp/fixture', 'http://example.test', 'https://token@example.test/',
@@ -6196,18 +6976,754 @@ class AIBridgeTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 AIBridge(Path.cwd(), dict(webhook_url=url))
         bridge = AIBridge(Path.cwd(), dict(webhook_url='http://127.0.0.1:9876/reviews', label='Team hook'))
-        with patch('ai_bridge.discover_tern', return_value=[]), patch('ai_bridge.build_opener') as opener:
-            target, = bridge.targets()
+        with patch('ai_bridge.look_up', return_value=Lookup('unanswered')), patch('ai_bridge.build_opener') as opener:
+            state, (target,) = bridge.targets()
+            self.assertEqual(state, 'unanswered')
             self.assertFalse(target['recommended'])
             self.assertEqual(target['id'], 'webhook')
-            response = opener.return_value.open.return_value.__enter__.return_value
-            response.status = 204
-            self.assertEqual(bridge.send('webhook', '리뷰')['label'], 'Team hook')
-            handler, = opener.call_args.args
+            self.assertEqual(bridge.confirm('webhook')['label'], 'Team hook')
+            bridge.send(target, '리뷰', nullcontext)
+            handler = opener.call_args.args[0]
             self.assertIsNone(handler.redirect_request(None, None, 307, '', {}, 'https://example.test/'))
             request, = opener.return_value.open.call_args.args
             self.assertEqual(json.loads(request.data), {'text': '리뷰'})
             self.assertEqual(opener.return_value.open.call_args.kwargs['timeout'], 3)
+
+    def test_a_webhook_that_broke_off_may_have_taken_the_delivery(self):
+        # BUG: every webhook error counted as "not sent", so an answer it had taken before it broke off went out twice.
+        class Hook(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.server.got.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['text'])
+                if self.server.reply:
+                    self.send_response(self.server.reply)
+                    self.send_header('Location', '/elsewhere')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Hook) as hook:
+            thread = Thread(target=hook.serve_forever)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(hook.shutdown)
+            bridge = AIBridge(Path.cwd(), dict(webhook_url=f'http://127.0.0.1:{hook.server_port}/reviews'))
+            target = bridge.webhook_target()
+            # Only an answer of 4xx says that it was not taken. A redirect may come after the text was.
+            for reply, error in ((204, None), (302, OutcomeUnknown), (404, HubError), (502, OutcomeUnknown), (None, OutcomeUnknown)):
+                with self.subTest(reply):
+                    hook.got, hook.reply = [], reply
+                    with self.assertRaises(error) if error else nullcontext():
+                        bridge.send(target, 'answer', nullcontext)
+                    self.assertEqual(hook.got, ['answer'])
+            # BUG: an error of the connection while the request was being written counted as "not sent" too.
+            with patch('http.client.HTTPConnection.endheaders', side_effect=ConnectionResetError), self.assertRaises(OutcomeUnknown):
+                bridge.send(target, 'answer', nullcontext)
+            # An answer that has changed when the connection stands is not written at all.
+            hook.got = []
+            with self.assertRaises(AnswersChanged):
+                bridge.send(target, 'answer', Mock(side_effect=AnswersChanged))
+            self.assertEqual(hook.got, [])
+            hook.shutdown()
+        begun = Mock(side_effect=nullcontext)
+        with self.assertRaises(HubError):  # Nobody listens there any more.
+            bridge.send(target, 'answer', begun)
+        # BUG: a proxy Python cannot use fails before there is a connection, and that read as sent.
+        with patch('urllib.request.getproxies', return_value={'http': 'socks5://127.0.0.1:9'}), \
+                patch('urllib.request.proxy_bypass', return_value=False), self.assertRaises(HubError):
+            bridge.send(target, 'answer', begun)
+        begun.assert_not_called()
+
+
+class TernDelivery(HTTPFixture):
+    """The hub against a Tern that is slow, fails, or loses what it accepted."""
+    alpha, beta = 'Props/Alpha', 'Props/Beta'
+    late = patch('review_rounds.RECEIPT_LIMIT', timedelta(0))
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, f'{ALPHA}/Alpha.obj')
+        fixture(cls.root, f'{BETA}/Beta.obj')
+
+    def setUp(self):
+        (self.root / STORE).unlink(missing_ok=True)
+        self.get('/api/assets')
+        self.tern = FakeTern(tern_fixture(self.root))
+        for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', self.tern.run),
+                     patch('ai_bridge.windows_processes', return_value={})):
+            fake.start()
+            self.addCleanup(fake.stop)
+
+    def ask(self, *asset_ids):
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=asset_id, summary='확인') for asset_id in asset_ids]))
+
+    def save(self, asset_id, **fields):
+        return self.request('/api/review', 'POST', dict(asset_id=asset_id, status='changes', **fields))[0]
+
+    def edit(self, asset_id, **fields):
+        return self.save(asset_id, base_updated_at=self.get('/api/review', id=asset_id)['updated_at'], **fields)
+
+    def deliver(self, expected=200, **body):
+        chosen = {} if 'review_versions' in body else dict(status='actionable')
+        return self.request('/api/ai/send', 'POST', dict(target_id='21', **chosen) | body, expected=expected)[0]
+
+    def resend(self, row, expected=200, **body):
+        """What the page sends for this row of the delivery history."""
+        return self.deliver(expected, review_versions={row['asset_id']: row['guard']}, **body)
+
+    def overdue(self):
+        return self.get('/api/catalog/signature')['overdue']
+
+    def resend_all(self):
+        return self.deliver(review_versions=self.overdue())
+
+    def acknowledge(self, asset_id, state='received', delivery=None):
+        info = self.get('/api/review', id=asset_id)['round_state']
+        self.server.hub.acknowledge_review(asset_id, info['round'], info['answered_at'], state, '확인했어요', delivery)
+
+    def named_delivery(self, prompt=-1):
+        """The number an AI reads next to the first answer in what was pasted."""
+        return int(re.search(r'전달 번호: (\d+)', self.tern.pasted()[prompt])[1])
+
+    def delivery(self, asset_id):
+        return next(row for row in self.get('/api/review-deliveries')['reviews'] if row['asset_id'] == asset_id)
+
+    def mcp(self, name, **arguments):
+        config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
+        reply, = mcp_exchange([sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)],
+                              [mcp_call(1, name, **arguments)])
+        return mcp_result(reply)
+
+    def test_no_answer_missing_and_no_ai_are_told_apart(self):
+        # BUG: a Tern slower than the limit was reported as "no AI session".
+        status = self.get('/api/ai/status')
+        self.assertEqual((status['tern'], status['recommended_id']), ('answered', '26'))
+        self.tern.document = dict(sessions=[], detached=[])
+        status = self.get('/api/ai/status')
+        self.assertEqual((status['tern'], status['targets']), ('answered', []))
+        self.tern.delays['ls'] = 60
+        with patch('ai_bridge.CHECK_LIMIT', .2):
+            self.assertEqual(self.get('/api/ai/status')['tern'], 'unanswered')
+        self.tern.delays.clear()
+        self.tern.failing.add('ls')
+        self.assertEqual(self.get('/api/ai/status')['tern'], 'unanswered')
+        # Tern says that it is closed. A session daemon that does not greet in time gets the same words, and is only busy.
+        self.save(self.alpha)
+        said = 'tern ls: no Tern is running (no session daemon on tern.sock: {}); start Tern, or run this inside a Tern pane'
+        for reason, state, refusal in (('The system cannot find the file specified. (os error 2)', 'closed', (409, 'tern_is_closed_not_sent')),
+                                       ('Connection refused (os error 111)', 'closed', (409, 'tern_is_closed_not_sent')),
+                                       ('timed out', 'unanswered', (504, 'tern_did_not_answer_not_sent')),
+                                       ('Resource temporarily unavailable (os error 11)', 'unanswered', (504, 'tern_did_not_answer_not_sent'))):
+            with self.subTest(reason):
+                self.tern.complaint = said.format(reason)
+                self.assertEqual(self.get('/api/ai/status')['tern'], state)
+                self.assertEqual(self.deliver(refusal[0])['error']['id'], refusal[1])
+        self.assertEqual(self.get('/api/review', id=self.alpha)['round_state']['state'], 'unsent')
+        with patch('ai_bridge.tern_executable', return_value=None):
+            self.assertEqual(self.get('/api/ai/status')['tern'], 'missing')
+
+    def test_checks_that_overlap_share_one_lookup_and_a_stuck_tern_holds_none_of_them(self):
+        both, release = Barrier(2, timeout=3), Event()
+        self.addCleanup(release.set)
+        self.tern.first['ls'] = lambda: release.wait(20)
+        targets = AIBridge.targets
+
+        def together(bridge, requester_id=None):
+            both.wait()
+            return targets(bridge, requester_id)
+
+        started = time.monotonic()
+        with patch.object(AIBridge, 'targets', together), patch('ai_bridge.CHECK_LIMIT', .5), ThreadPoolExecutor(2) as pool:
+            answers = [pool.submit(self.get, '/api/ai/status') for _ in range(2)]
+            self.assertEqual([answer.result()['tern'] for answer in answers], ['unanswered'] * 2)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.tern.calls, [('ls', '--json')])
+
+    def test_a_delivery_and_a_check_never_ask_tern_at_once_and_the_delivery_asks_anew(self):
+        # BUG: a delivery during an automatic check ran a second `tern ls` against the same slow Tern.
+        self.save(self.alpha)
+        checking, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def check_takes_long():
+            checking.set()
+            release.wait(10)
+
+        def session_ends():
+            self.tern.document = dict(sessions=[], detached=[])
+
+        looks = iter((check_takes_long, session_ends))
+        self.tern.first['ls'] = lambda: next(looks)()
+        with ThreadPoolExecutor(2) as pool:
+            check = pool.submit(self.get, '/api/ai/status')
+            self.assertTrue(checking.wait(5))
+            # What the check under way will say about the session is already old for this delivery.
+            refused = pool.submit(self.deliver, 409)
+            time.sleep(.4)
+            self.assertEqual(self.tern.calls, [('ls', '--json')])
+            release.set()
+            self.assertEqual((check.result()['tern'], check.result()['recommended_id']), ('answered', '26'))
+            self.assertEqual(refused.result()['error']['id'], 'the_selected_tern_ai_session_is_disconnected')
+        self.assertEqual((self.tern.most, self.tern.calls), (1, [('ls', '--json')] * 2))
+
+    def test_a_delivery_outwaits_the_check_and_a_silent_tern_leaves_the_answer_unsent(self):
+        self.save(self.alpha)
+        self.tern.delays['ls'] = .6
+        with patch('ai_bridge.CHECK_LIMIT', .2), patch('ai_bridge.SEND_LIMIT', .2):
+            self.assertEqual(self.get('/api/ai/status')['tern'], 'unanswered')
+            for target in (dict(target_id='21'), {}):
+                with self.subTest(target):
+                    refused, _ = self.request('/api/ai/send', 'POST', target, expected=504)
+                    self.assertEqual(refused['error']['id'], 'tern_did_not_answer_not_sent')
+        self.assertEqual(self.tern.pasted(), [])
+        self.assertEqual(self.get('/api/review', id=self.alpha)['round_state']['state'], 'unsent')
+        with patch('ai_bridge.CHECK_LIMIT', .2):
+            self.assertEqual(self.deliver()['sent_count'], 1)
+        self.assertEqual(len(self.tern.pasted()), 1)
+
+    def test_an_answer_the_ai_never_confirms_is_shown_named_and_sent_again(self):
+        # BUG: Tern accepted a paste that a question on the terminal swallowed, and nothing ever told that it was lost.
+        self.ask(self.alpha, self.beta)
+        self.save(self.alpha, notes='first answer')
+        self.deliver()
+        row = self.delivery(self.alpha)
+        self.assertEqual((row['receipt']['state'], row['overdue'], row['target']['label'], row['target']['session']),
+                         ('sent', False, 'Asset AI', 'Work'))
+        self.assertEqual(self.overdue(), {})
+        with self.late:
+            counts = self.get('/api/catalog/signature')
+            self.assertEqual((counts['overdue'].keys(), counts['badge_count'], counts['unsent_count']), ({self.alpha}, 1, 0))
+            self.assertTrue(self.delivery(self.alpha)['overdue'])
+
+        self.save(self.beta, notes='second answer')
+        self.deliver()
+        info = self.get('/api/review', id=self.alpha)['round_state']
+        named = [line for line in self.tern.pasted()[-1].splitlines() if self.alpha in line]
+        self.assertEqual(len(named), 1)
+        self.assertIn(f'판 {info["round"]} · 답변 버전: {info["answered_at"]}', named[0])
+        self.acknowledge(self.beta, 'handled')
+        for name in ('get_hub_status', 'list_pending_reviews'):
+            answer, = self.mcp(name)['unconfirmed_answers']
+            self.assertEqual((answer['asset_id'], answer['round'], answer['answer_version']),
+                             (self.alpha, info['round'], info['answered_at']))
+        self.assertEqual([answer['asset_id'] for answer in
+                          self.mcp('request_asset_review', asset_id_or_path=self.beta)['unconfirmed_answers']], [self.alpha])
+
+        with self.late:
+            again = self.resend_all()
+            self.assertEqual((again['sent_count'], again['review_versions'].keys()), (1, {self.alpha}))
+            self.assertIn('first answer', self.tern.pasted()[-1])
+            seen = self.delivery(self.alpha)
+            self.acknowledge(self.alpha)
+            self.assertEqual(self.overdue(), {})
+            row = self.delivery(self.alpha)
+            self.assertEqual((row['receipt']['state'], row['receipt']['note']), ('acknowledged', '확인했어요'))
+            self.assertEqual(self.resend(seen)['mode'], 'changed')
+        self.assertEqual(self.mcp('get_hub_status')['unconfirmed_answers'], [])
+
+    def test_a_confirmation_that_comes_while_sending_again_wins(self):
+        self.ask(self.alpha)
+        self.save(self.alpha)
+        self.deliver()
+        with self.late:
+            self.tern.first['ls'] = lambda: self.acknowledge(self.alpha)
+            self.assertEqual(self.resend_all()['mode'], 'changed')
+            self.assertEqual(len(self.tern.pasted()), 1)
+        self.ask(self.beta)
+        self.save(self.beta)
+        self.tern.first.clear()
+        self.deliver()
+        self.tern.first['send'] = lambda: self.acknowledge(self.beta)
+        self.resend(self.delivery(self.beta))
+        self.assertEqual(self.delivery(self.beta)['receipt']['state'], 'acknowledged')
+
+    def test_a_confirmation_counts_for_the_delivery_it_names(self):
+        # BUG: an answer sent again to another session read as received there when it was the first one that confirmed.
+        def shown(asset_id=self.alpha):
+            row = self.delivery(asset_id)
+            return row['receipt']['state'], row['target']['label']
+
+        self.ask(self.alpha)
+        self.save(self.alpha)
+        self.deliver()
+        first = self.delivery(self.alpha)
+        self.resend(first, target_id='26')
+        self.assertEqual(shown(), ('sent', 'aider'))
+        one, two = self.named_delivery(0), self.named_delivery(1)
+        answer, = self.mcp('get_hub_status')['unconfirmed_answers']
+        self.assertEqual(answer['delivery'], two)
+        info = self.get('/api/review', id=self.alpha)['round_state']
+        for wrong in (99, None):  # Two sessions have it, so it has to say which one it is.
+            with self.assertRaises(HubError):
+                self.acknowledge(self.alpha, delivery=wrong)
+        self.mcp('acknowledge_review', asset_id_or_path=self.alpha, round=1, answer_version=info['answered_at'],
+                 state='received', note='읽고 있어요', delivery=one)
+        row = self.delivery(self.alpha)
+        self.assertEqual((shown(), row['sent_at']), (('acknowledged', 'Asset AI'), first['sent_at']))
+        # The other one, which has not said anything yet, is listed beside it.
+        self.assertEqual([(other['target']['label'], other['receipt']['state']) for other in row['others']], [('aider', 'sent')])
+        # That one reads it as well. The latest word is the one that shows.
+        self.acknowledge(self.alpha, delivery=two)
+        self.assertEqual(shown(), ('acknowledged', 'aider'))
+        self.acknowledge(self.alpha, 'handled', delivery=two)
+        self.assertEqual(shown(), ('handled', 'aider'))
+        with self.assertRaises(HubError):
+            self.acknowledge(self.alpha, delivery=two)
+
+        # The first one confirms while the second is on its way, which then fails for certain or without a word.
+        for asset_id, complaint in ((self.alpha, TERN_CLOSED), (self.beta, '')):
+            with self.subTest(complaint):
+                self.tern.calls.clear()
+                self.tern.failing.clear()
+                self.ask(asset_id)
+                self.save(asset_id)
+                self.deliver(asset_ids=[asset_id])
+                one = self.named_delivery(0)
+                self.tern.failing.add('send')
+                self.tern.complaint = complaint
+                self.tern.first['send'] = lambda: self.acknowledge(asset_id, delivery=one)
+                result = self.resend(self.delivery(asset_id), target_id='26', expected=409 if complaint else 200)
+                self.tern.first.clear()
+                self.assertEqual(result.get('mode'), None if complaint else 'unknown')
+                self.assertEqual(shown(asset_id), ('acknowledged', 'Asset AI'))
+                self.assertEqual([other['receipt']['state'] for other in self.delivery(asset_id)['others']],
+                                 [] if complaint else ['unknown'])
+
+    def test_a_confirmation_that_comes_after_a_new_request_stays_with_its_own_round(self):
+        # BUG: it was refused, so the history said for ever that the AI had not confirmed an answer it had.
+        self.ask(self.alpha)
+        old = self.save(self.alpha, notes='first')['round_state']
+        self.deliver()
+        self.ask(self.alpha)
+        self.server.hub.acknowledge_review(self.alpha, 1, old['answered_at'], 'received', '읽었어요', self.named_delivery())
+        self.assertEqual(self.delivery(self.alpha)['receipt']['state'], 'acknowledged')
+        self.assertEqual(self.get('/api/review', id=self.alpha)['round_state']['state'], 'waiting')
+        new = self.save(self.alpha, notes='second')['round_state']
+        self.deliver()
+        self.server.hub.acknowledge_review(self.alpha, 1, old['answered_at'], 'handled', '끝')
+        review = self.get('/api/review', id=self.alpha)
+        self.assertEqual((review['round_state']['state'], review['round_state']['answered_at']), ('sent', new['answered_at']))
+        closed, = (item for item in review['history'] if item.get('kind') == 'round')
+        self.assertEqual((closed['round_state']['state'], closed['round_state']['ai_note']), ('handled', '끝'))
+
+    def test_an_answer_confirmed_once_stays_in_doubt_where_it_was_sent_after_that(self):
+        # BUG: a confirmation of the first session covered a later delivery to another one that nobody knew about.
+        self.ask(self.alpha)
+        self.save(self.alpha)
+        self.deliver()
+        self.acknowledge(self.alpha)
+        self.tern.failing.add('keys')
+        self.assertEqual(self.resend(self.delivery(self.alpha), target_id='26')['mode'], 'unknown')
+        row = self.delivery(self.alpha)
+        self.assertEqual((row['receipt']['state'], row['target']['label'], row['overdue']), ('unknown', 'aider', True))
+        self.assertEqual([other['receipt']['state'] for other in row['others']], ['acknowledged'])
+        self.assertEqual(self.overdue().keys(), {self.alpha})
+        answer, = self.mcp('get_hub_status')['unconfirmed_answers']
+        self.assertEqual((answer['asset_id'], answer['delivery']), (self.alpha, 2))
+
+    def test_a_confirmation_without_a_number_belongs_to_the_answer_version_it_names(self):
+        # The hub stopped while the correction was going out, so that attempt never got an outcome.
+        class Stopped(BaseException):
+            pass
+
+        def stop():
+            raise Stopped
+
+        self.save(self.alpha, notes='first')
+        self.deliver()
+        self.edit(self.alpha, notes='second')
+        self.tern.starting['paste'] = stop
+        with self.assertRaises(Stopped):
+            self.server.hub.ai_send(dict(target_id='21', status='actionable'))
+        self.acknowledge(self.alpha, 'handled')
+        self.assertEqual(self.get('/api/review', id=self.alpha)['round_state']['state'], 'handled')
+        entries = [*read_json(self.root / STORE)[self.alpha]['previous_deliveries'], self.delivery(self.alpha)['receipt']]
+        self.assertEqual([entry.get('handled_note', entry.get('note')) for entry in entries], [None, '확인했어요'])
+
+    def test_sending_all_again_names_each_delivery(self):
+        # BUG: "Send all again" named nothing, so the same request once more pasted again what it had pasted already, and a
+        # late one took along answers that had only then become late.
+        self.ask(self.alpha, self.beta)
+        self.save(self.alpha)
+        self.deliver()
+        with self.late:
+            listed = self.overdue()
+            self.save(self.beta, notes='later')
+            self.deliver()
+            self.tern.failing.add('keys')
+            result = self.deliver(review_versions=listed)
+            self.assertEqual((result['mode'], result['review_versions'].keys()), ('unknown', {self.alpha}))
+            self.tern.failing.clear()
+            pasted = len(self.tern.pasted())
+            self.assertEqual(self.deliver(review_versions=listed)['mode'], 'changed')
+            self.assertEqual(len(self.tern.pasted()), pasted)
+            self.assertEqual(self.resend_all()['sent_count'], 2)
+            # One that changed keeps all of them back, so what goes out is always the whole of what was asked for.
+            mixed = self.overdue()
+            self.acknowledge(self.beta)
+            self.assertEqual(self.deliver(review_versions=mixed)['mode'], 'changed')
+            self.assertEqual(len(self.tern.pasted()), pasted + 1)
+        for wrong in ({}, [], {self.alpha: 1}):
+            self.deliver(400, review_versions=wrong)
+        for more in (dict(status='all'), dict(asset_ids=[self.alpha]), dict(unsent_only=True), dict(dry_run=True), dict(mark_sent=True)):
+            self.deliver(400, review_versions=listed, **more)
+
+    def test_a_confirmation_cannot_slip_between_the_last_look_and_the_paste(self):
+        # The text is written from what the hub read before. What was confirmed since is seen when the delivery is stored, and
+        # from then until the paste has begun a confirmation has to wait.
+        # BUG: the answer was read, then confirmed, then pasted a second time all the same. Later the same could still
+        # happen after the delivery was on record and before the paste began.
+        # An AI tool's own process has a hub of its own; only the lock file is shared.
+        other = create_server(self.root, port=0, config=FIXTURE_CONFIG)
+        self.addCleanup(other.server_close)
+
+        def confirm():
+            nonlocal confirming
+            confirming = pool.submit(other.hub.acknowledge_review, asset_id, 1, info['answered_at'], 'handled', '반영했어요')
+            time.sleep(.5)
+            stored.append(confirming.done())
+
+        def last_look(*args, **options):
+            prompts.append(build_prompt(*args, **options))
+            if len(prompts) == 2:
+                confirm()
+            return prompts[-1]
+
+        for asset_id, moment, stands in ((self.alpha, 'text', True), (self.beta, 'paste', False)):
+            prompts, stored, confirming = [], [], None
+            self.ask(asset_id)
+            self.save(asset_id)
+            self.deliver()
+            info = self.get('/api/review', id=asset_id)['round_state']
+            with self.subTest(moment), self.late, ThreadPoolExecutor(1) as pool:
+                pasted = len(self.tern.pasted())
+                if moment == 'paste':
+                    self.tern.starting['paste'] = confirm
+                    self.assertEqual(self.resend_all()['sent_count'], 1)
+                else:
+                    with patch('server.build_prompt', last_look):
+                        self.resend(self.delivery(asset_id))
+                        self.assertEqual(self.resend(self.delivery(asset_id))['mode'], 'changed')
+                    pasted += 1
+                confirming.result(15)
+                self.assertEqual((stored, len(self.tern.pasted()) - pasted), ([stands], int(not stands)))
+                self.assertEqual(self.delivery(asset_id)['receipt']['state'], 'handled')
+
+    def test_a_delivery_names_the_answer_it_was_asked_for(self):
+        # BUG: a delivery named only the asset, so an answer another window saved in between went out in its place.
+        self.ask(self.alpha)
+        mine = self.save(self.alpha, notes='mine')['round_state']['guard']
+        theirs = self.edit(self.alpha, notes='theirs')['round_state']['guard']
+        self.assertEqual(self.deliver(review_versions={self.alpha: mine})['mode'], 'changed')
+        self.assertEqual(self.tern.calls, [])  # Not even a look for a session.
+        self.assertEqual(self.deliver(review_versions={self.alpha: theirs})['sent_count'], 1)
+        self.assertIn('theirs', self.tern.pasted()[0])
+        # The same request once more, as after a lost response, sends nothing.
+        self.assertEqual(self.deliver(review_versions={self.alpha: theirs})['mode'], 'changed')
+        self.assertEqual(len(self.tern.pasted()), 1)
+
+    def test_a_mark_counts_only_for_the_delivery_the_user_was_looking_at(self):
+        # BUG: a mark that came late was stored over a newer attempt.
+        self.ask(self.alpha)
+        self.save(self.alpha)
+        self.tern.failing.add('keys')
+        self.deliver()
+        seen = self.delivery(self.alpha)
+        self.resend(seen, target_id='26')
+        mark = lambda row: self.request('/api/ai/send', 'POST', dict(mark_sent=True, review_versions={self.alpha: row['guard']}))[0]
+        self.assertEqual(mark(seen)['sent_count'], 0)
+        self.assertEqual(self.delivery(self.alpha)['receipt']['state'], 'unknown')
+        self.assertEqual(mark(self.delivery(self.alpha))['sent_count'], 1)
+        row = self.delivery(self.alpha)
+        self.assertEqual((row['receipt']['state'], row['receipt']['marked'], row['target']['label'], row['overdue']),
+                         ('sent', True, 'aider', False))
+
+    def test_an_answer_cleared_while_it_is_sent_keeps_what_became_of_the_delivery(self):
+        # BUG: the outcome was dropped with the answer. The page said "sent" although nobody knew, and the history said later
+        # that nobody knew although Tern had taken it.
+        def clear():
+            self.tern.first.clear()
+            self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.alpha], status='unreviewed'))
+
+        def clear_and_ask():
+            clear()
+            self.ask(self.alpha)
+
+        for change in (clear, clear_and_ask):
+            for failing, mode, state in ((None, 'tern', 'sent'), ('keys', 'unknown', 'unknown')):
+                with self.subTest(change=change.__name__, mode=mode):
+                    (self.root / STORE).unlink(missing_ok=True)
+                    info = self.save(self.alpha, notes='answer')['round_state']
+                    self.tern.failing = {failing} - {None}
+                    self.tern.first['send'] = change
+                    self.assertEqual(self.deliver()['mode'], mode)
+                    self.assertEqual(self.delivery(self.alpha)['receipt']['state'], state)
+                    # The AI has that answer all the same, and may say so.
+                    self.server.hub.acknowledge_review(self.alpha, info['round'], info['answered_at'], 'handled', '반영했어요', 1)
+                    self.assertEqual(self.delivery(self.alpha)['receipt']['state'], 'handled')
+        (self.root / STORE).unlink()
+        self.save(self.alpha, notes='answer')
+        self.tern.failing, self.tern.complaint, self.tern.first['send'] = {'send'}, TERN_CLOSED, clear
+        self.deliver(409)
+        self.assertEqual(self.get('/api/review-deliveries')['reviews'], [])
+
+    def test_a_hub_that_stops_before_the_paste_leaves_a_delivery_nobody_knows_about(self):
+        # BUG: the answer read as sent, "accepted by Tern", although the hub had stopped before it pasted anything.
+        class Stopped(BaseException):
+            pass
+
+        def stop():
+            raise Stopped
+
+        # No AI has ever asked here, so a late confirmation would never be reported.
+        self.save(self.alpha, notes='precious')
+        self.tern.starting['paste'] = stop
+        with self.assertRaises(Stopped):
+            self.server.hub.ai_send(dict(target_id='21', status='actionable'))
+        self.tern.starting.clear()
+        after = create_server(self.root, port=0, config=FIXTURE_CONFIG)
+        self.addCleanup(after.server_close)
+        state = lambda: round_state(after.hub.reviews()[self.alpha])['state']
+        self.assertEqual(state(), 'sending')
+        with patch('review_rounds.SENDING_LIMIT', timedelta(0)):
+            self.assertEqual(state(), 'unknown')
+            row, = self.get('/api/review-deliveries')['reviews']
+            self.assertEqual((row['receipt']['state'], row['overdue'], row['resend']), ('unknown', True, True))
+            self.assertEqual(self.overdue().keys(), {self.alpha})
+            # Never again by itself: only when the user says so.
+            self.assertEqual(self.deliver()['mode'], 'empty')
+            self.assertEqual(self.resend_all()['sent_count'], 1)
+        self.assertEqual([('precious' in prompt) for prompt in self.tern.pasted()], [True])
+        self.assertEqual(state(), 'sent')
+
+    def test_a_delivery_with_an_unknown_outcome_is_never_repeated_by_itself(self):
+        # BUG: a paste that Tern took before it went silent was rolled back to "not sent", and the next delivery sent it twice.
+        def check(asset_id, pasted):
+            result = self.deliver(asset_ids=[asset_id])
+            self.assertEqual((result['mode'], result['sent_count'], result['unsent_count']), ('unknown', 0, 0))
+            self.assertIn('id', result['problem'])
+            row = self.delivery(asset_id)
+            self.assertEqual((row['receipt']['state'], row['overdue'], row['target']['label']), ('unknown', True, 'Asset AI'))
+            self.assertEqual(self.deliver(asset_ids=[asset_id])['mode'], 'empty')
+            self.assertEqual(len(self.tern.pasted()), pasted)
+            return row
+
+        self.save(self.alpha)
+        self.tern.delays['paste'] = 60
+        with patch('ai_bridge.SEND_LIMIT', .2):
+            row = check(self.alpha, 1)
+        self.tern.delays.clear()
+        # The AI had it all the time.
+        self.acknowledge(self.alpha)
+        self.assertEqual(self.delivery(self.alpha)['receipt']['state'], 'acknowledged')
+        self.assertNotIn(self.alpha, overdue_answers(self.server.hub.reviews()))
+
+        self.save(self.beta)
+        self.tern.failing.add('keys')
+        row = check(self.beta, 2)
+        # The user finds it there and says so, or sends it again.
+        self.assertEqual(self.overdue().keys(), {self.beta})
+        self.assertEqual(self.resend(row)['mode'], 'unknown')
+        self.tern.failing.clear()
+        self.assertEqual(self.resend(row)['mode'], 'changed')
+        row = self.delivery(self.beta)
+        marked, _ = self.request('/api/ai/send', 'POST', dict(mark_sent=True, review_versions={self.beta: row['guard']}))
+        self.assertEqual((marked['sent_count'], marked['overdue']), (1, {}))
+        row = self.delivery(self.beta)
+        self.assertEqual((row['receipt']['state'], row['target']['label']), ('sent', 'Asset AI'))
+
+    def test_a_confirmation_counts_whatever_the_terminal_reported_and_whatever_the_user_wrote_since(self):
+        self.save(self.alpha)
+        # Enter reached the AI, which answered before Tern did.
+        self.tern.delays['keys'] = 60
+        self.tern.first['send'] = lambda: self.tern.calls[-1][2] == 'keys' and self.acknowledge(self.alpha)
+        with patch('ai_bridge.SEND_LIMIT', .2):
+            result = self.deliver()
+        self.assertEqual((result['mode'], result['sent_count']), ('tern', 1))
+        self.assertEqual(self.delivery(self.alpha)['receipt']['state'], 'acknowledged')
+        self.tern.delays.clear()
+        self.tern.first.clear()
+
+        # BUG: a confirmation of the delivered answer was refused once the user had begun a correction.
+        sent = self.save(self.beta, notes='delivered')['round_state']
+        self.deliver()
+        self.edit(self.beta, notes='corrected')
+        review = self.server.hub.acknowledge_review(self.beta, 1, sent['answered_at'], 'handled', '반영했어요')
+        self.assertEqual((review['round_state']['state'], self.delivery(self.beta)['receipt']['state']), ('corrected', 'handled'))
+        self.assertIn('corrected', self.deliver(dry_run=True)['prompt'])
+
+    def test_deliveries_stored_by_older_hubs_read_as_they_did(self):
+        # 1.3.1 kept no copy at first, 1.4.0 and 1.4.1 a copy without a target, an id or an outcome.
+        at = lambda minute: f'2026-01-02T03:{minute:02}:00.000000+00:00'
+        answer = dict(status='changes', notes='old', tags=[], starred=False, round=1, answered_at=at(1), updated_at=at(1), history=[])
+        copy = dict(status='changes', notes='old', answered_at=at(1), sent_at=at(2))
+        stored = {
+            'Props/Plain': (dict(answer, sent_at=at(2)), 'sent'),
+            'Props/Copied': (dict(answer, sent_at=at(2), sent_copy=copy), 'sent'),
+            'Props/Received': (dict(answer, sent_at=at(2), sent_copy=copy, acknowledged_at=at(3), acknowledged_note='읽음'), 'acknowledged'),
+            'Props/Handled': (dict(answer, sent_at=at(2), sent_copy=copy, handled_at=at(3), handled_note='끝'), 'handled'),
+            'Props/Edited': (dict(answer, sent_at=None, sent_copy=copy, answered_at=at(4), updated_at=at(4)), 'corrected'),
+            'Props/Unsent': (dict(answer, sent_at=None), 'unsent'),
+            'Props/Twice': (dict(answer, sent_at=at(6), answered_at=at(5), updated_at=at(5), sent_copy=dict(copy, answered_at=at(5), sent_at=at(6)),
+                                 previous_deliveries=[dict(copy, handled_at=at(3), handled_note='끝')]), 'sent'),
+        }
+        store = self.root / STORE
+        store.write_text(json.dumps({key: record for key, (record, _) in stored.items()}), encoding='utf-8')
+        before = store.read_bytes()
+        for asset_id, (_, state) in stored.items():
+            self.assertEqual((asset_id, self.get('/api/review', id=asset_id)['round_state']['state']), (asset_id, state))
+        self.assertEqual({row['asset_id']: row['receipt']['state'] for row in self.get('/api/review-deliveries')['reviews']},
+                         {'Props/Plain': 'sent', 'Props/Copied': 'sent', 'Props/Received': 'acknowledged',
+                          'Props/Handled': 'handled', 'Props/Edited': 'sent', 'Props/Twice': 'sent'})
+        self.assertEqual((self.overdue(), store.read_bytes()), ({}, before))
+        # What is stored from now on leaves the earlier deliveries what they were.
+        self.server.hub.acknowledge_review('Props/Twice', 1, at(5), 'handled', '다시 끝')
+        review = self.get('/api/review', id='Props/Twice')
+        self.assertEqual((review['round_state']['state'], review['handled_note']), ('handled', '다시 끝'))
+        self.assertEqual([entry['handled_note'] for entry in review['previous_deliveries']], ['끝'])
+
+    def test_an_answer_goes_only_to_the_session_confirmed_for_its_own_round(self):
+        # BUG: the session was looked up for the old round, and a round another AI had asked for meanwhile went there.
+        def request_from(pane, summary):
+            self.server.hub.request_reviews([dict(asset_id=self.alpha, summary=summary)], requester_id=pane)
+            self.save(self.alpha, notes=summary)
+
+        request_from('21', 'first')
+        self.tern.first['ls'] = lambda: request_from('26', 'second')
+        self.assertEqual(self.request('/api/ai/send', 'POST', dict(status='actionable'))[0]['mode'], 'changed')
+        self.assertEqual(self.tern.pasted(), [])
+        info = self.get('/api/review', id=self.alpha)['round_state']
+        self.assertEqual((info['round'], info['state']), (2, 'unsent'))
+        self.tern.first.clear()
+        self.request('/api/ai/send', 'POST', dict(status='actionable'))
+        self.assertEqual([call[1] for call in self.tern.calls if call[0] == 'send'], ['26', '26'])
+        # An edit in the meantime is a new version of the answer, and the user has not sent that one.
+        self.save(self.beta, notes='old words')
+        self.tern.first['ls'] = lambda: self.edit(self.beta, notes='new words')
+        self.assertEqual(self.deliver(asset_ids=[self.beta])['mode'], 'changed')
+        self.assertEqual(self.get('/api/review', id=self.beta)['round_state']['state'], 'unsent')
+
+    def test_a_delivery_is_on_record_before_the_paste_and_a_refused_one_changes_nothing_the_user_sees(self):
+        def record(asset_id=self.alpha):
+            return read_json(self.root / STORE)[asset_id]
+
+        def at_paste(change=lambda: None):
+            seen = []
+
+            def look():
+                self.tern.first.clear()
+                seen.append(round_state(record())['state'])
+                change()
+            self.tern.first['send'] = look
+            return seen
+
+        def seen_by_the_user():
+            """All but the guard, which every attempt changes."""
+            info = {key: value for key, value in round_state(record()).items() if key != 'guard'}
+            return info, [{key: value for key, value in row.items() if key != 'guard'}
+                          for row in self.get('/api/review-deliveries')['reviews']], self.get('/api/review-queue')['items'][0]['asset_id']
+
+        self.ask(self.alpha)
+        self.save(self.alpha, notes='answer')
+        before = seen_by_the_user()
+        self.tern.failing.add('send')
+        self.tern.complaint = TERN_CLOSED
+        seen = at_paste()
+        self.deliver(409)
+        self.assertEqual((seen, seen_by_the_user()), (['sending'], before))
+        self.assertTrue(record()['review_request']['active'])
+        self.tern.failing.clear()
+        self.deliver()
+        self.assertEqual(round_state(record())['state'], 'sent')
+
+        # Sending again fails: the first delivery is what counts, also when the answer is edited at that moment.
+        first, row = record(), self.delivery(self.alpha)
+        self.tern.failing.add('send')
+        self.resend(row, expected=409)
+        again = self.delivery(self.alpha)
+        self.assertEqual({**again, 'guard': None}, {**row, 'guard': None})
+        self.assertEqual((record()['sent_copy'], record()['sent_at']), (first['sent_copy'], first['sent_at']))
+        at_paste(lambda: self.edit(self.alpha, notes='corrected'))
+        self.resend(again, expected=409)
+        self.assertEqual((record()['sent_copy'], round_state(record())['state']), (first['sent_copy'], 'corrected'))
+        self.assertEqual(self.delivery(self.alpha)['others'], [])
+
+        # A new request closes the round at that moment.
+        at_paste(lambda: self.ask(self.alpha))
+        self.deliver(409)
+        closed = next(item for item in record()['history'] if item.get('kind') == 'round')
+        self.assertEqual((closed['sent_copy'], closed['sent_at']), (first['sent_copy'], None))
+
+        # The same moments of a delivery nobody knows about: what the user did meanwhile stands, and the delivery stays in
+        # doubt where it belongs.
+        self.tern.complaint = ''
+        self.save(self.beta)
+        at_paste(lambda: self.edit(self.beta, notes='corrected'))
+        self.assertEqual(self.deliver(asset_ids=[self.beta])['mode'], 'unknown')
+        self.assertEqual((self.get('/api/review', id=self.beta)['round_state']['state'], self.delivery(self.beta)['receipt']['state']),
+                         ('corrected', 'unknown'))
+        at_paste(lambda: self.ask(self.beta))
+        self.assertEqual(self.deliver(asset_ids=[self.beta])['mode'], 'unknown')
+        self.assertEqual((self.get('/api/review', id=self.beta)['round_state']['state'], self.delivery(self.beta)['receipt']['state']),
+                         ('waiting', 'unknown'))
+        self.assertEqual(self.overdue(), {})
+
+    def test_a_round_closed_by_a_new_request_is_not_a_confirmation(self):
+        # BUG: closing a round wrote the time at which an AI finishes one, so a lost answer read as completed.
+        self.ask(self.alpha, self.beta)
+        for asset_id in (self.alpha, self.beta):
+            self.save(asset_id)
+        self.deliver()
+        self.acknowledge(self.beta, 'handled')
+        self.ask(self.alpha, self.beta)
+
+        def check():
+            for asset_id, receipt_state, state in ((self.alpha, 'sent', 'closed'), (self.beta, 'handled', 'handled')):
+                with self.subTest(asset_id):
+                    self.assertEqual(self.delivery(asset_id)['receipt']['state'], receipt_state)
+                    old, = (item for item in self.get('/api/review', id=asset_id)['history'] if item.get('kind') == 'round')
+                    self.assertEqual((old['round_state']['state'], old['round_state']['deliverable']), (state, False))
+
+        check()
+        # The files of 1.3.1 and 1.4.1 hold that time in every closed round.
+        store = self.root / STORE
+        reviews = read_json(store)
+        for record in reviews.values():
+            for old in record['history']:
+                if old.get('kind') == 'round':
+                    old.setdefault('handled_at', old['archived_at'])
+                    old['sent_copy'].pop('target')
+        store.write_text(json.dumps(reviews), encoding='utf-8')
+        check()
+
+    def test_only_a_delivery_an_ai_can_confirm_and_of_the_current_round_is_late(self):
+        def late():
+            with self.late:
+                return len(self.overdue())
+
+        # No AI has asked for a review or confirmed one here: it may not be connected to the hub.
+        self.save(self.alpha)
+        self.deliver()
+        self.assertEqual(late(), 0)
+        self.ask(self.beta)
+        self.assertEqual(late(), 1)
+        self.ask(self.alpha)
+        self.assertEqual(late(), 0)
+        copied = self.save(self.alpha)
+        self.request('/api/ai/send', 'POST', dict(mark_sent=True, review_versions={self.alpha: copied['round_state']['guard']}))
+        self.assertEqual((late(), self.delivery(self.alpha)['target']), (0, {'provider': 'copy'}))
+        # A delivery stored before the hub kept its target.
+        self.save(self.beta)
+        self.deliver()
+        self.assertEqual(late(), 1)
+        store = self.root / STORE
+        reviews = read_json(store)
+        del reviews[self.beta]['sent_copy']['target']
+        store.write_text(json.dumps(reviews), encoding='utf-8')
+        self.assertEqual((late(), self.delivery(self.beta)['target'], self.delivery(self.beta)['receipt']['state']), (0, None, 'sent'))
 
 
 class TasteExport(HTTPFixture):
@@ -6391,8 +7907,7 @@ class AIIntegration(HTTPFixture):
         self.assertEqual([(r['asset_id'], r['inbox_state']) for r in self.get('/api/review-queue')['items']],
                          [(self.beta, 'waiting'), (self.alpha, 'reviewed')])
         self.assertEqual(self.get('/api/review-deliveries')['reviews'], [])
-        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
-        with patch.object(AIBridge, 'send', return_value=target) as send:
+        with ai_sessions(LOCAL_AI), sending() as send:
             self.deliver(status='actionable', asset_ids=[self.alpha], target_id='21')
             self.save(self.beta, 'approved', notes='second answer')
             self.deliver(status='actionable', asset_ids=[self.beta], target_id='21')
@@ -6402,7 +7917,7 @@ class AIIntegration(HTTPFixture):
             self.assertEqual([(r['request_summary'], r['request_files']) for r in rows],
                              [('확인 부탁', [dict(path=picture, caption='', description='')]), ('', [])])
             self.assertFalse(self.get('/api/review-queue')['items'])
-            resend = dict(status='all', resend_at=rows[1]['sent_at'], asset_ids=[self.alpha], target_id='21')
+            resend = dict(review_versions={self.alpha: rows[1]['guard']}, target_id='21')
             self.assertEqual(self.deliver(**resend)['sent_count'], 1)
             self.assertEqual(self.deliver(**resend)['sent_count'], 0)
             self.assertEqual(send.call_count, 3)
@@ -6428,11 +7943,10 @@ class AIIntegration(HTTPFixture):
         for client in ('omp', 'claude', 'cursor'):
             entry = json.loads(configs[client])['mcpServers']['game-asset-hub']
             self.assertEqual(entry['args'][1], str(HERE / 'mcp_server.py'))
-        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
-        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as dispatch:
+        with ai_sessions(LOCAL_AI), sending() as dispatch:
             status = self.get('/api/ai/status')
             self.assertEqual((status['targets'], status['recommended_id'], status['pending_count'], status['unsent_count']),
-                             ([target], '21', 2, 2))
+                             ([LOCAL_AI], '21', 2, 2))
             self.assertEqual(status['mcp_configs'], configs)
             preview = self.deliver(dry_run=True, asset_ids=[self.alpha])
             self.assertEqual((preview['mode'], preview['sent_count'], preview['queued_count']), ('dry_run', 0, 1))
@@ -6445,7 +7959,12 @@ class AIIntegration(HTTPFixture):
             self.assertNotIn(BETA, preview['prompt'])
             dispatch.assert_not_called()
             sent = self.deliver(asset_ids=[self.alpha])
-            dispatch.assert_called_once_with('21', preview['prompt'])
+            dispatch.assert_called_once_with(LOCAL_AI, ANY, ANY)
+            # What was shown, and the number of this delivery. Only the line about that number differs.
+            pasted, shown = (text.splitlines() for text in (dispatch.call_args.args[1].replace(' · 전달 번호: 1', ''), preview['prompt']))
+            self.assertEqual([line for line in pasted if line not in shown], ['전달 번호는 `delivery`로 함께 넘겨 주세요.'])
+            self.assertEqual(len(pasted), len(shown))
+            self.assertNotIn('전달 번호:', preview['prompt'])
         self.assertEqual((sent['mode'], sent['sent_count'], sent['target_label']), ('tern', 1, 'Local AI'))
         self.assertEqual(self.counts(), (2, 1))
         self.assertNotEqual(self.get('/api/review', id=self.alpha)['sent_at'], None)
@@ -6454,16 +7973,19 @@ class AIIntegration(HTTPFixture):
 
     def test_fallback_failed_send_copy_and_requeue_lifecycle(self):
         first = self.save(self.alpha)
-        with patch.object(AIBridge, 'targets', return_value=[]), patch.object(AIBridge, 'send') as dispatch:
+        with ai_sessions(), sending() as dispatch:
             self.assertIsNone(self.get('/api/ai/status')['recommended_id'])
             fallback = self.deliver()
             self.assertEqual((fallback['mode'], fallback['unsent_count']), ('no_target', 1))
             dispatch.assert_not_called()
-        with patch.object(AIBridge, 'send', side_effect=HubError(502, 'no delivery')):
+        with ai_sessions(LOCAL_AI), sending(HubError(502, 'no delivery')):
             self.request('/api/ai/send', 'POST', {'target_id': '21'}, expected=502)
         self.request('/api/ai/send', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
         self.request('/api/ai/send', 'POST', {'target_id': ['21']}, expected=400)
         self.assertEqual(self.counts(), (1, 1))
+        # Something was tried since that text was written, so it no longer names the answer as it is.
+        self.assertEqual(self.deliver(mark_sent=True, review_versions=fallback['review_versions'])['sent_count'], 0)
+        fallback = self.deliver(dry_run=True)
         copied = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
         self.assertEqual((copied['mode'], copied['sent_count'], copied['unsent_count']), ('mark_sent', 1, 0))
         updated, headers = self.request('/api/review', 'POST',
@@ -6471,7 +7993,7 @@ class AIIntegration(HTTPFixture):
         self.assertEqual((headers['X-Asset-Hub-Unsent-Count'], updated['sent_at']), ('1', None))
         ignored = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
         self.assertEqual((ignored['sent_count'], ignored['unsent_count']), (0, 1))
-        self.deliver(mark_sent=True, review_versions={self.alpha: updated['updated_at']})
+        self.deliver(mark_sent=True, review_versions={self.alpha: updated['round_state']['guard']})
         attachment = self.request('/api/save-markup?' + urlencode({'asset_id': self.alpha, 'kind': 'reference'}),
                                   'POST', png((9, 8, 7)), {'Content-Type': 'image/png'}, expected=201)[0]
         self.assertEqual((attachment['review']['status'], attachment['review']['sent_at'], attachment['unsent_count']), ('hold', None, 1))
@@ -6482,20 +8004,21 @@ class AIIntegration(HTTPFixture):
     def test_review_edited_during_delivery_stays_unsent(self):
         first = self.save(self.alpha, notes='old note')
 
-        def edit_while_sending(target_id, prompt):
-            self.assertEqual(target_id, '21')
+        def edit_while_sending(target, prompt, commit):
+            with commit():
+                pass
+            self.assertEqual(target, LOCAL_AI)
             self.assertIn('old note', prompt)
             self.save(self.alpha, notes='revised note', base_updated_at=first['updated_at'])
-            return dict(label='Local AI', provider='tern')
 
-        with patch.object(AIBridge, 'send', side_effect=edit_while_sending):
+        with ai_sessions(LOCAL_AI), patch.object(AIBridge, 'send', side_effect=edit_while_sending):
             result = self.deliver(target_id='21')
-        self.assertEqual((result['sent_count'], result['stamped_count'], result['unsent_count']), (1, 0, 1))
+        self.assertEqual((result['sent_count'], result['unsent_count']), (1, 1))
         self.assertEqual(self.get('/api/review', id=self.alpha)['notes'], 'revised note')
 
     def test_mcp_process_can_modify_the_same_catalog_and_review_store(self):
         first = self.save(self.alpha, notes='web note')
-        self.deliver(mark_sent=True, review_versions={self.alpha: first['updated_at']})
+        self.deliver(mark_sent=True, review_versions={self.alpha: first['round_state']['guard']})
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
         command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
         reply, = mcp_exchange(command, [mcp_call(1, 'update_review_status', asset_id_or_path=self.alpha,
@@ -6541,8 +8064,7 @@ class AIIntegration(HTTPFixture):
         self.assertEqual(headers.get('X-Asset-Hub-Badge-Count'), '2')
 
         # Sending reviewed inbox items must deliver ONLY Alpha, keeping Beta waiting in inbox.
-        target = dict(id='21', label='Local AI', provider='tern', recommended=True)
-        with patch.object(AIBridge, 'targets', return_value=[target]), patch.object(AIBridge, 'send', return_value=target) as dispatch:
+        with ai_sessions(LOCAL_AI), sending() as dispatch:
             sent = self.deliver(status='inbox_reviewed', unsent_only=True, target_id='21')
         self.assertEqual(sent['sent_count'], 1)
         self.assertEqual((sent['inbox_count'], sent['inbox_waiting_count'], sent['inbox_reviewed_count']), (1, 1, 0))
@@ -6686,7 +8208,7 @@ class AIIntegration(HTTPFixture):
 
         self.save(self.alpha, 'changes', reason='정정한 답변', base_updated_at=tagged['updated_at'])
         correction = state('corrected')
-        self.assertEqual(correction['sent_copy'], sent['sent_copy'])
+        self.assertEqual({**correction['sent_copy'], 'state': 'sent'}, sent['sent_copy'])
         second = correction['round_state']['answered_at']
         self.assertNotEqual(first, second)
         corrected_prompt = copy_and_mark()
@@ -6698,10 +8220,13 @@ class AIIntegration(HTTPFixture):
         mcp_result(call('request_asset_review', question='새 판 비교'))
         next_round = state('waiting', 2)
         old, = (entry for entry in next_round['history'] if entry.get('kind') == 'round')
-        self.assertEqual((old['round_state']['round'], old['round_state']['state']), (1, 'handled'))
+        self.assertEqual((old['round_state']['round'], old['round_state']['state']), (1, 'closed'))
         self.assertEqual(old['previous_deliveries'][0]['handled_note'], '모서리를 고쳤어요')
         self.assertEqual(mcp_result(call('get_asset_review'))['review']['history'][-1]['round_state'], old['round_state'])
-        self.assertTrue(call('acknowledge_review', round=1, answer_version=second, state='handled', note='오래된 판')['result']['isError'])
+        # What the AI says about that round is kept there and leaves the new one alone.
+        late = mcp_result(call('acknowledge_review', round=1, answer_version=second, state='handled', note='오래된 판'))
+        self.assertEqual((late['round_state']['round'], late['round_state']['state']), (1, 'handled'))
+        state('waiting', 2)
 
     def test_mcp_request_asset_review_queues_and_lists_inbox_scopes(self):
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)
@@ -6712,7 +8237,7 @@ class AIIntegration(HTTPFixture):
         ])], env=dict(os.environ, TERN_PANE='21'))
         payload = mcp_result(reply)
         self.assertEqual((payload['inbox_count'], payload['inbox_waiting_count'], payload['inbox_hash']), (2, 2, '#inbox'))
-        with patch.object(AIBridge, 'targets', return_value=[]) as targets:
+        with patch.object(AIBridge, 'targets', return_value=('answered', [])) as targets:
             self.get('/api/ai/status')
             targets.assert_called_once_with('21')
         self.save(self.beta, 'changes', notes='색감 더 밝게')

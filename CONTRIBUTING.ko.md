@@ -20,6 +20,7 @@ Python 3.11 이상과 공유 가능한 테스트 에셋 폴더를 사용하세�
 python -B -m unittest test_asset_hub test_phone test_notifications
 ```
 
+- 테스트는 창을 열지 않습니다. 테스트가 `ASSETHUB_NO_SCREEN=1`을 설정하며, 이 값이 있는 허브는 페이지, 폴더, 프로그램을 열지 않고 Tern도 쓰지 않습니다. 시험용 서버를 조용히 띄울 때도 이 값을 설정하세요.
 - 기본 테스트에는 브라우저나 Blender가 필요하지 않습니다. `PATH`에 Node.js가 있으면 브라우저 모듈 검사도 실행합니다.
 - 브라우저 테스트를 실행하려면 Python용 Playwright와 Microsoft Edge를 설치하고, 인터넷에 연결한 상태에서 `ASSETHUB_BROWSER_TESTS=1`을 설정한 뒤 같은 테스트 명령을 다시 실행하세요. PowerShell에서는 `$env:ASSETHUB_BROWSER_TESTS = '1'`을 실행하고, POSIX 셸에서는 테스트 명령 앞에 `ASSETHUB_BROWSER_TESTS=1`을 붙이세요.
 - 자동 `.blend` 썸네일 테스트는 Blender 대신 테스트 데이터를 사용합니다. 조작 가능한 `.blend` 미리보기를 수동으로 확인하려면 Blender를 설치하고 허브에서 공유 가능한 `.blend` 파일을 여세요. 허브가 Blender를 찾지 못하면 `BLENDER_EXE`에 실행 파일 경로를 지정하세요.

@@ -77,7 +77,7 @@ export class MessageError extends Error {
   constructor(value) { super(String(value)); this.localized = value; }
 }
 export function apiError(data, status) {
-  return Object.assign(new MessageError(message(data.error) || t('request_failed', {p1: String(status)})), {id: data.error?.id});
+  return Object.assign(new MessageError(message(data.error) || t('request_failed', {p1: String(status)})), {id: data.error?.id, status});
 }
 export function errorText(error) { return error.localized ?? t('operation_failed'); }
 

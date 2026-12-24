@@ -20,6 +20,7 @@ Keep the hub local-only: use the Python standard library and plain static HTML, 
 python -B -m unittest test_asset_hub test_phone test_notifications
 ```
 
+- The tests open no window. They set `ASSETHUB_NO_SCREEN=1`, and a hub that runs with it opens no page, folder or program and does not use Tern. Set it for a trial server too when nobody should be disturbed.
 - The default suite needs neither a browser nor Blender. With Node.js on `PATH`, it also runs the browser-module checks.
 - For browser tests, install Python Playwright and Microsoft Edge, then set `ASSETHUB_BROWSER_TESTS=1` and rerun the suite with internet access. In PowerShell, use `$env:ASSETHUB_BROWSER_TESTS = '1'`; in a POSIX shell, prefix the test command with `ASSETHUB_BROWSER_TESTS=1`.
 - The automated `.blend` thumbnail tests use fixtures, not Blender. To check interactive `.blend` previews manually, install Blender and open a shareable `.blend` in the hub. Set `BLENDER_EXE` to the executable if the hub cannot find it.

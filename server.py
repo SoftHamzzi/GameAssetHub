@@ -30,7 +30,7 @@ from threading import BoundedSemaphore, Lock, RLock, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
-from ai_bridge import AIBridge, ATTACHMENT_LABELS, STATUS_LABELS, build_prompt, choice_lines
+from ai_bridge import AIBridge, ATTACHMENT_LABELS, OutcomeUnknown, STATUS_LABELS, build_prompt, choice_lines
 from batch_tools import FileTools, Organization, checked_location, checked_path, open_record, version as file_version
 from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
@@ -38,13 +38,16 @@ from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES
 from hub_config import (Notifier, PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off,
                         phone_on, phone_state, project_identity)
 from hub_i18n import LOCALES, msg, said
-from hub_update import CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, supervise, update_issue, version, write_object
+from hub_update import (CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, show_on_screen, supervise, update_issue,
+                        version, write_object)
 from image_headers import PNG_COLORS, image_header
 from index_cache import IndexCache, MISS
 from language_packs import MAX_PLUGIN_ZIP, LanguagePacks, PluginStore
-from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, IMAGE_REF, answer_time, answered_after_request,
-                           answer_options, attachment_snapshots, decision, last_sent, note_label, public_review, public_sent,
-                           request_files, request_focus, review_result, round_state, sent_snapshot)
+from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, IMAGE_REF, SENDABLE, add_delivery, add_to_delivery, answer_time,
+                           answered_after_request, answer_options, attachment_snapshots, confirm_delivery, decision, deliveries,
+                           delivery_state, keep_deliveries, last_sent, next_delivery, note_label, other_attempts, overdue_answers,
+                           public_review, public_sent, receipt, request_files, request_focus, review_result, round_state,
+                           unconfirmed_answers)
 from thumbnails import (BLEND_THUMB_RENDERER, MAX_THUMB, ThumbnailCache, ThumbnailLocationError,
                         extract_blend_preview, glb_key, thumb_key)
 
@@ -69,7 +72,7 @@ OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg
 APP_PATH = '/assethub/'
 STATIC = {APP_PATH: 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
           '/theme-christmas.css': 'theme-christmas.css', '/christmas.js': 'christmas.js',
-          '/i18n.js': 'i18n.js',
+          '/i18n.js': 'i18n.js', '/connection.js': 'connection.js',
           '/viewer.js': 'viewer.js', '/viewer-controls.js': 'viewer-controls.js', '/model-assets.js': 'model-assets.js',
           '/fbx-animation.js': 'fbx-animation.js', '/uv-view.js': 'uv-view.js', '/uv-layout.js': 'uv-layout.js',
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
@@ -120,7 +123,7 @@ FROM_AFAR = {
              '/api/ai/send', '/api/save-markup', '/api/review-attachment', '/api/plugins/tags', '/api/collections', '/api/saved-filters',
              '/api/notifications/key', '/api/notifications/device', '/api/notifications/test'},
     'DELETE': {'/api/review-attachment', '/api/notifications/device'}}
-APP_ICONS = ('/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/apple-touch-icon.png')
+APP_ICONS = ('/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/apple-touch-icon.png', '/badge-96.png')
 SMALL_WIDTHS = {'320', '1440'}
 MAX_SMALL_PICTURES = 48 * 1024**2
 MAX_REQUESTS = 64
@@ -680,10 +683,9 @@ def start_review_round(previous, req):
     fields = review_fields(previous)
     history = previous.get('history', [])
     number = previous.get('round', 1)
-    if previous.get('review_request') or fields['status'] in ANSWERED_STATUSES or fields['notes'] or previous.get('choice') or previous.get('markups'):
+    if previous.get('review_request') or fields['status'] in ANSWERED_STATUSES or fields['notes'] or previous.get('choice') or previous.get('markups') or deliveries(previous):
         closed = {key: value for key, value in previous.items() if key != 'history'}
-        closed.update(kind='round', round=number, archived_at=req['requested_at'],
-                      handled_at=previous.get('handled_at') or req['requested_at'])
+        closed.update(kind='round', round=number, archived_at=req['requested_at'])
         history = [*history, closed]
         number += 1
     return dict(status='unreviewed', notes='', tags=fields['tags'], starred=fields['starred'],
@@ -698,8 +700,6 @@ def review_event(previous, fields, *, answer_request_on_save=True, editing_answe
     if not editing_answer:
         record['answered_at'] = answer_time(previous)
         return record
-    if previous.get('sent_at') and not previous.get('sent_copy'):
-        record['sent_copy'] = sent_snapshot(previous, previous['sent_at'])
     record['sent_at'] = None
     req = previous.get('review_request')
     if fields['status'] not in ANSWERED_STATUSES:
@@ -710,12 +710,16 @@ def review_event(previous, fields, *, answer_request_on_save=True, editing_answe
         record['answered_at'] = None
     if req and answer_request_on_save:
         record['review_request'] = {**req, 'reviewed_at': record['answered_at']}
+    if sent := deliveries(previous):
+        keep_deliveries(record, sent)
     return record
 
 
 def review_revision(reviews):
-    """Changes with review content, not with a rewrite of the same answers."""
-    return blake2b(json.dumps(reviews, sort_keys=True).encode('ascii'), digest_size=16).hexdigest()
+    """Changes with review content, and when time alone makes an answer one the user is told about. Not with a rewrite
+    of the same answers."""
+    return blake2b(json.dumps([reviews, overdue_answers(reviews)], sort_keys=True).encode('ascii'),
+                   digest_size=16).hexdigest()
 
 
 def review_counts(reviews):
@@ -729,7 +733,7 @@ def review_counts(reviews):
         is_unsent = is_pending and deliverable
         visible = not review.get('review_request', {}).get('dismissed_at')
         inbox_sendable += deliverable and visible
-        inbox_delivered += state in ('sent', 'acknowledged', 'handled') and visible
+        inbox_delivered += state in FOLDED and visible
         if is_pending:
             pending += 1
             unsent += is_unsent
@@ -741,9 +745,15 @@ def review_counts(reviews):
                 inbox_reviewed += 1
         if deliverable or active == 'waiting':
             badge += 1
+    # The page adds the overdue answers to the badge. They are neither waiting nor unsent, so each asset still counts once.
     return dict(pending_count=pending, unsent_count=unsent,
                 inbox_count=inbox, inbox_waiting_count=inbox_waiting, inbox_reviewed_count=inbox_reviewed,
-                inbox_sendable_count=inbox_sendable, inbox_delivered_count=inbox_delivered, badge_count=badge)
+                inbox_sendable_count=inbox_sendable, inbox_delivered_count=inbox_delivered,
+                badge_count=badge, overdue=overdue_answers(reviews))
+
+
+class AnswersChanged(Exception):
+    """An answer is no longer the one somebody was looking at. Nothing was sent."""
 
 
 class Hub:
@@ -1088,10 +1098,10 @@ class Hub:
     def open_settings_folder(folder, error_id):
         try:
             if os.name == 'nt':
-                os.startfile(folder, 'explore')
+                show_on_screen(os.startfile, folder, 'explore')
             else:
-                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(folder)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                show_on_screen(subprocess.Popen, ['open' if sys.platform == 'darwin' else 'xdg-open', str(folder)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as exc:
             raise HubError(400, msg(error_id)) from exc
         return {'opened': True}
@@ -1494,22 +1504,28 @@ class Hub:
 
     def delivered_reviews(self, reviews):
         catalog = self.catalog()
+        overdue = overdue_answers(reviews)
         rows = []
         for asset_id, record in reviews.items():
-            archived = (item for item in record.get('history', []) if item.get('kind') == 'round')
-            current = last_sent(record)
-            snapshot = max((item for item in (current, *(last_sent(old) for old in archived)) if item),
-                           key=lambda item: item['sent_at'], default=None)
-            if not snapshot:
+            rounds = (record, *(item for item in record.get('history', []) if item.get('kind') == 'round'))
+            source = max(filter(last_sent, rounds), key=lambda item: last_sent(item)['sent_at'], default=None)
+            if source is None:
                 continue
+            snapshot = last_sent(source)
             asset = catalog.assets.get(asset_id)
             info = round_state(record)
-            resend = bool(snapshot is current and info and info['state'] in FOLDED)
+            resend = bool(source is record and info and info['state'] in SENDABLE - DELIVERABLE)
             request = answer_request(snapshot)
             rows.append(dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id,
                              status=snapshot['status'], note=snapshot.get('notes', ''), choice=choice_for(snapshot),
                              request_summary=request.get('summary', ''), request_files=request_files(request),
-                             sent_at=snapshot['sent_at'], attachments=self.review_attachments(snapshot), resend=resend))
+                             sent_at=snapshot['sent_at'], attachments=self.review_attachments(snapshot),
+                             round=source.get('round', 1), answer_version=snapshot['answered_at'],
+                             resend=resend, guard=info['guard'] if resend else None,
+                             target=snapshot.get('target'), receipt=receipt(snapshot),
+                             others=[dict(target=entry.get('target'), sent_at=entry['sent_at'], receipt=receipt(entry))
+                                     for entry in other_attempts(source)],
+                             overdue=source is record and asset_id in overdue))
         return sorted(rows, key=lambda row: (row['sent_at'], row['asset_id']), reverse=True)
 
     def export_reviews(self, data):
@@ -1702,135 +1718,170 @@ class Hub:
             rows.append(row)
         return sorted(rows, key=lambda row: (not row['sent_at'], row['updated_at'] or ''), reverse=True)
 
-    def ai_targets(self, records):
-        requesters = {answer_request(record).get('requester_id') for record in records
-                      if (info := round_state(record)) and (info['deliverable'] or info['state'] == 'waiting')}
-        requester = next(iter(requesters)) if len(requesters) == 1 else None
-        return self.bridge.targets(requester)
+    @staticmethod
+    def requester(records):
+        """The one Tern session that asked for all of these reviews, if there is one."""
+        requesters = {answer_request(record).get('requester_id') for record in records}
+        return next(iter(requesters)) if len(requesters) == 1 else None
 
     def ai_status(self):
         reviews = self.reviews()
-        targets = self.ai_targets(reviews.values())
-        return dict(targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
+        state, targets = self.bridge.targets(self.requester(
+            record for record in reviews.values()
+            if (info := round_state(record)) and (info['deliverable'] or info['state'] == 'waiting')))
+        return dict(tern=state, targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
                     mcp_configs=self.mcp_configs, **review_counts(reviews))
 
-    def confirm_copied_reviews(self, versions):
-        if not self.dispatch_lock.acquire(blocking=False):
-            raise HubError(409, msg('delivery_to_ai_is_already_in_progress'))
-        try:
-            return self.mark_reviews_sent(versions)
-        finally:
-            self.dispatch_lock.release()
-
-    def mark_reviews_sent(self, versions, snapshots=None, *, resend=False):
+    def mark_delivered(self, guards):
+        """The user has delivered these answers by hand, or found one that nobody knew about."""
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
-            stamp = iso_time()
-            count = 0
-            changed = False
-            for asset_id, version in versions.items():
+            stamp, count = iso_time(), 0
+            for asset_id, guard in guards.items():
                 entry = reviews.get(asset_id)
-                source = snapshots.get(asset_id) if snapshots is not None else entry
-                lifecycle = round_state(source or {})
-                if not entry or not lifecycle or not (lifecycle['deliverable'] or resend):
+                info = round_state(entry) if entry else None
+                if not info or info['guard'] != guard:
                     continue
-                number = lifecycle['round']
-                same = number == entry.get('round', 1)
-                matched = same and entry.get('updated_at') == version and (
-                    resend or (round_state(entry) or {}).get('deliverable'))
-                if not matched and snapshots is None:
+                if info['deliverable']:
+                    add_delivery(entry, stamp, {'provider': 'copy'})
+                elif info['state'] == 'unknown':
+                    add_to_delivery(entry, last_sent(entry)['number'], marked_at=stamp)
+                else:
                     continue
-                target = entry if same else next((row for row in entry.get('history', [])
-                                                   if row.get('kind') == 'round' and row.get('round') == number), None)
-                if target is None:
-                    continue
-                if old := target.get('sent_copy'):
-                    delivery = {**old, **{key: target[key] for key in ('acknowledged_at', 'acknowledged_note',
-                                                                       'handled_at', 'handled_note') if key in target}}
-                    target['previous_deliveries'] = [*target.get('previous_deliveries', []), delivery]
-                target['sent_copy'] = sent_snapshot(source, stamp, lifecycle['answered_at'])
-                for field in ('acknowledged_at', 'acknowledged_note', 'handled_note'):
-                    target.pop(field, None)
-                if same:
-                    target.pop('handled_at', None)
-                changed = True
-                if matched:
-                    entry['sent_at'] = stamp
-                    if req := entry.get('review_request'):
-                        entry['review_request'] = {**req, 'active': False, 'sent_at': stamp}
-                    count += 1
-            if changed:
+                count += 1
+            if count:
                 self.write_reviews(reviews)
             return count, review_counts(reviews)
 
-    def acknowledge_review(self, asset_id, number, answer_version, state, note):
+    def settle(self, numbers, outcome):
+        """Store what became of these attempts, {asset_id: (round, number)}. Returns whether one is in doubt, and the counts."""
+        doubt = False
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            for asset_id, (number, attempt) in numbers.items():
+                # The user may have cleared the answer in the meantime, or a new request may have closed its round.
+                item = self.round_of(reviews[asset_id], number)
+                add_to_delivery(item, attempt, outcome=outcome)
+                doubt |= next(delivery_state(entry)[0] == 'unknown' for entry in deliveries(item) if entry['number'] == attempt)
+            self.write_reviews(reviews)
+            return doubt, review_counts(reviews)
+
+    @staticmethod
+    def round_of(record, number):
+        return next((item for item in (record, *(old for old in record.get('history', []) if old.get('kind') == 'round'))
+                     if item.get('round', 1) == number), None)
+
+    def deliver(self, draft, target):
+        """Send the text of `draft` as long as its answers are what they were: the reply with the outcome in `mode`."""
+        guards = draft['review_versions']
+        place = {key: target[key] for key in ('provider', 'id', 'label', 'session', 'tab')}
+        numbers, outcome, problem = {}, 'sent', None
+
+        @contextmanager
+        def commit():
+            # Confirmations and edits, also from the MCP process, take the same lock. It is held from the last look at the
+            # answers until the delivery is on its way, so none of them can come in between.
+            with ExitStack() as store:
+                try:
+                    store.enter_context(self.review_transaction(write=True))
+                    reviews = self.read_reviews()
+                    states = {asset_id: round_state(reviews.get(asset_id, {})) for asset_id in guards}
+                    if any(not info or info['guard'] != guards[asset_id] for asset_id, info in states.items()):
+                        raise AnswersChanged
+                    stamp = iso_time()
+                    begun = {asset_id: (info['round'], add_delivery(reviews[asset_id], stamp, place, outcome='started'))
+                             for asset_id, info in states.items()}
+                    self.write_reviews(reviews)
+                except OSError as exc:
+                    raise HubError(503, msg('could_not_read_or_write_the_program')) from exc
+                numbers.update(begun)
+                yield
+
+        try:
+            self.bridge.send(target, draft['prompt'], commit)
+        except AnswersChanged:
+            return self.nothing_sent('changed')
+        except OutcomeUnknown as exc:
+            outcome, problem = 'unknown', exc.message
+        except HubError:
+            if numbers:
+                self.settle(numbers, 'refused')
+            raise
+        doubt, counts = self.settle(numbers, outcome)
+        result = {**draft, **counts, 'target_label': target['label']}
+        # An AI that confirms while its terminal keeps silent has the answers.
+        return {**result, 'mode': 'unknown', 'problem': problem} if doubt else {
+            **result, 'mode': target['provider'], 'sent_count': result['queued_count']}
+
+    def acknowledge_review(self, asset_id, number, answer_version, state, note, delivery=None):
         if not note.strip() or len(note) > 500 or note.splitlines() != [note] or state not in ('received', 'handled'):
             raise HubError(400, msg('enter_the_progress_or_result_on_one'))
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
-            entry = reviews.get(asset_id, {})
-            info = round_state(entry)
-            if (not info or info['round'] != number or info['state'] not in ('sent', 'acknowledged', 'handled')
-                    or (last_sent(entry) or {}).get('answered_at') != answer_version):
-                raise HubError(409, msg('check_the_round_number_and_answer_version'))
-            if info['state'] == 'handled' and state == 'received':
-                raise HubError(409, msg('this_review_has_already_been_processed'))
-            moment = iso_time()
-            if state == 'received':
-                entry['acknowledged_at'], entry['acknowledged_note'] = moment, note
-            else:
-                entry['handled_at'], entry['handled_note'] = moment, note
+            # The user may have edited or cleared the answer since, or a new request may have closed its round.
+            item = self.round_of(reviews.get(asset_id, {}), number) or {}
+            if refused := confirm_delivery(item, answer_version, delivery, state, iso_time(), note):
+                raise HubError(409, msg({'unknown': 'check_the_round_number_and_answer_version', 'ambiguous': 'give_the_delivery_number',
+                                         'finished': 'this_review_has_already_been_processed'}[refused]))
             self.write_reviews(reviews)
-            return public_review(entry)
+            return public_review(item)
+
+    @staticmethod
+    def delivery_draft(rows, reviews, *, waiting, copied=False):
+        """The reply for these rows before anything is sent. The text names the attempt each answer goes out with, which
+        holds as long as its guard does. One that is copied gets no number before the user says that he delivered it."""
+        if not copied:
+            rows = [{**row, 'delivery': next_delivery(reviews[row['asset_id']])} for row in rows]
+        guards = {row['asset_id']: row['round_state']['guard'] for row in rows}
+        counts = review_counts(reviews)
+        prompt = build_prompt(rows, remaining_inbox=counts['inbox_waiting_count'] if waiting else 0,
+                              unconfirmed=[answer for answer in unconfirmed_answers(reviews) if answer['asset_id'] not in guards])
+        return dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
+                    review_versions=guards, **counts)
+
+    def nothing_sent(self, mode):
+        return dict(ok=True, sent_count=0, queued_count=0, target_label=None, prompt='', review_versions={}, mode=mode,
+                    **review_counts(self.reviews()))
 
     def ai_send(self, data):
-        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions', 'resend_at'}
-        resend = 'resend_at' in data
+        """`review_versions` holds the guard of each answer (see `round_state`): the page names what the user was looking at,
+        so a request that comes late, or twice, does nothing. Without it the hub picks the unsent answers itself."""
+        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
         unsent_only = data.get('unsent_only', status in ('pending', 'actionable'))
-        ids, expected = data.get('asset_ids'), data.get('review_versions')
+        ids, guards = data.get('asset_ids'), data.get('review_versions')
         if (data.keys() - args or not isinstance(status, str) or status not in (*STATUSES, 'pending', 'all', 'inbox_reviewed', 'actionable')
                 or any(type(flag) is not bool for flag in (dry_run, mark_sent, unsent_only))
-                or (resend and (mark_sent or dry_run or unsent_only or status != 'all'
-                                or not isinstance(ids, list) or len(ids) != 1
-                                or not isinstance(data['resend_at'], str) or not data['resend_at']))
                 or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
                 or ('asset_ids' in data and (not isinstance(ids, list) or not ids
                                             or any(not isinstance(item, str) for item in ids)))
-                or ('review_versions' in data and not mark_sent)
-                or (mark_sent and (dry_run or target_id is not None or not isinstance(expected, dict) or not expected
-                                   or any(value is not None and not isinstance(value, str) for value in expected.values())))):
+                or ('review_versions' in data and (data.keys() & {'status', 'asset_ids', 'unsent_only', 'dry_run'}
+                                                   or not isinstance(guards, dict) or not guards
+                                                   or any(not isinstance(guard, str) for guard in guards.values())))
+                or (mark_sent and (guards is None or target_id is not None))):
             raise HubError(400, msg('check_the_ai_delivery_request'))
         if mark_sent:
-            stamped, counts = self.confirm_copied_reviews(expected)
-            return dict(ok=True, sent_count=stamped, target_label=None, prompt='', mode='mark_sent', **counts)
+            marked, counts = self.mark_delivered(guards)
+            return dict(ok=True, sent_count=marked, target_label=None, prompt='', mode='mark_sent', **counts)
         if not self.dispatch_lock.acquire(blocking=False):
             raise HubError(409, msg('wait_for_the_current_ai_delivery_to'))
         try:
             reviews = self.reviews()
-            rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=set(ids) if ids else None,
-                                                    reviews=reviews, include_choice=True)
-                    if row['round_state'] and (row['round_state']['state'] in FOLDED
-                                               and row['round_state']['sent_at'] == data['resend_at']
-                                               if resend else row['round_state']['deliverable'])]
-            versions = {row['asset_id']: row['updated_at'] for row in rows}
-            counts_before = review_counts(reviews)
-            remaining_inbox = counts_before['inbox_waiting_count'] if status in ('inbox_reviewed', 'actionable') else 0
-            prompt = build_prompt(rows, remaining_inbox=remaining_inbox)
-            result = dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
-                          review_versions=versions, **counts_before)
+            if guards:
+                rows = [row for row in self.review_rows('all', asset_ids=guards, reviews=reviews, include_choice=True)
+                        if (info := row['round_state']) and info['guard'] == guards[row['asset_id']] and info['state'] in SENDABLE]
+                if len(rows) < len(guards):
+                    return self.nothing_sent('changed')
+            else:
+                rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=reviews, include_choice=True)
+                        if row['round_state'] and row['round_state']['deliverable']]
+            draft = self.delivery_draft(rows, reviews, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'), copied=dry_run)
             if dry_run or not rows:
-                return dict(result, mode='dry_run' if dry_run else 'empty')
-            if target_id is None:
-                targets = self.ai_targets(reviews[asset_id] for asset_id in versions)
-                target_id = next((target['id'] for target in targets if target['recommended']), None)
-            if target_id is None:
-                return dict(result, mode='no_target')
-            target = self.bridge.send(target_id, prompt)
-            stamped, counts = self.mark_reviews_sent(versions, reviews, resend=resend)
-            return {**result, **counts, 'sent_count': len(rows), 'stamped_count': stamped,
-                    'target_label': target['label'], 'mode': target['provider']}
+                return dict(draft, mode='dry_run' if dry_run else 'empty')
+            # These answers and no others go to the session that is confirmed for them.
+            target = self.bridge.confirm(target_id, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
+            return self.deliver(draft, target) if target else dict(draft, mode='no_target')
         finally:
             self.dispatch_lock.release()
 
@@ -1979,18 +2030,18 @@ class Hub:
             raise HubError(501, msg('opening_apps_is_supported_only_on_windows'))
         system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
         if action == 'folder' or action == 'explorer' and is_dir:
-            os.startfile(path if is_dir else self.paths.resolve(self.paths.rel(path.parent)))
+            show_on_screen(os.startfile, path if is_dir else self.paths.resolve(self.paths.rel(path.parent)))
             return {'opened': True}
         if action == 'open' and ext in passive:
-            os.startfile(path, 'open')
+            show_on_screen(os.startfile, path, 'open')
             return {'opened': True}
         if action == 'explorer':
             args = f'"{system / "explorer.exe"}" /select,"{path}"'
         else:
             exe = system / 'System32' / 'notepad.exe' if action == 'open' else blender_executable()
             args = [str(exe), str(path)]
-        subprocess.Popen(args, cwd=system, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        show_on_screen(subprocess.Popen, args, cwd=system, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {'opened': True}
 
     def image_info(self, ref, requested_version):
@@ -2280,7 +2331,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/review-attachment':
                     self.send_json(200, hub.change_attachment(query, delete=True))
                 elif path == '/api/notifications/device':
-                    self.send_json(200, hub.notifier.remove(query.get('id')))
+                    self.send_json(200, hub.notifier.remove(query.get('id'), query.get('turn'), query.get('own') == '1'))
                 else:
                     raise HubError(404, msg('address_not_found'))
             elif self.command == 'POST':

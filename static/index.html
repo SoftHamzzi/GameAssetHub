@@ -16,6 +16,7 @@
 </head>
 <body>
   <header class="chrome">
+    <p id="connection" role="status" hidden></p>
     <div class="chrome-main">
       <button type="button" id="touch-back" class="touch-only"></button><h1 id="touch-title" class="touch-only"></h1>
       <div class="popover library-switch"><button class="chrome-pill" popovertarget="library-menu" data-msg-aria-label="choose_library"><span class="brand-mark" aria-hidden="true">▦</span> <span id="hub-title">GameAssetHub</span> ▾</button><div id="library-menu" class="popup" popover></div></div>
@@ -212,6 +213,10 @@
         </div>
         <button id="pending-close" class="quiet"></button>
       </header>
+      <div id="overdue" hidden>
+        <p id="overdue-text" role="status"></p>
+        <button type="button" id="overdue-send" class="icon-label" disabled data-msg="send_all_again"></button>
+      </div>
       <section id="ai-panel-inbox" class="ai-tab-panel" role="tabpanel" aria-labelledby="ai-tab-inbox">
         <div class="ai-list-status">
           <p id="inbox-count" role="status"></p>

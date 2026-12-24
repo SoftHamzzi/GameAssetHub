@@ -59,6 +59,8 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .status-dot[data-status=hold] {background:var(--hold)}
 
 .chrome {flex:none;background:var(--panel)}
+#connection {margin:0;padding:6px 12px;color:var(--danger);font-weight:600;text-align:center;overflow-wrap:anywhere;border-bottom:1px solid var(--border);
+  background:color-mix(in srgb,var(--danger) 12%,var(--panel))}
 .chrome-main,.chrome-sub {display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--border);min-width:0}
 .chrome-main {height:44px}
 .chrome-sub {height:36px;background:var(--bg)}
@@ -256,6 +258,10 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 [data-mode=review] :is(.review-editor,.sent-answer)>.review-request>.request-pictures {display:none}
 .review-empty {grid-row:1/-1;place-self:center;color:var(--muted)}
 .review-list-head {display:flex;align-items:center;gap:5px;padding:5px 8px;border-bottom:1px solid var(--border)}
+#overdue:not([hidden]) {display:flex;align-items:center;gap:6px 10px;padding:7px 10px;border-bottom:1px solid var(--border);
+  background:color-mix(in srgb,var(--hold) 16%,var(--panel))}
+#overdue>p {flex:1;min-width:0;margin:0;font-size:12px;overflow-wrap:anywhere}
+#overdue>button {flex:none}
 .ai-tab-panel:not([hidden]) {flex:1;min-height:0;display:flex;flex-direction:column}
 .queue {flex:1;min-height:0;overflow:auto;padding:2px 6px 8px}
 .queue-row {display:flex;align-items:flex-start;border-radius:7px}
@@ -276,6 +282,9 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 [data-state=saved] .queue-state>span,[data-answer=saved] #review-save-status:not([data-error=true]) {font-weight:600;color:var(--ok)}
 [data-state=saved] .queue-state>span::before,[data-answer=saved] #review-save-status:not([data-error=true])::before {content:"\2713\00a0"}
 [data-state=saved][data-draft] .queue-state>span {display:none}
+.queue-receipt {font-weight:400}
+[data-receipt=acknowledged] .queue-receipt,[data-receipt=handled] .queue-receipt {color:var(--ok)}
+[data-overdue] .queue-receipt,.delivery-receipt[data-overdue] {font-weight:600;color:var(--hold)}
 .queue-draft,[data-answer=edited] #review-save-status:not([data-error=true]) {font-weight:600;color:var(--accent-text)}
 .queue-draft::before,[data-answer=edited] #review-save-status:not([data-error=true])::before {content:"\25cf\00a0"}
 .review-next {margin:8px 12px;border-color:var(--accent);text-align:left}
@@ -290,6 +299,10 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
   background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 7px}
 .sent-answer {display:grid;gap:9px;padding-block:10px 12px}
 .sent-answer-head {display:grid;gap:3px;overflow-wrap:anywhere}
+.delivery-receipts {display:grid;gap:3px}
+.delivery-receipt {margin:0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.delivery-receipt:is([data-receipt=acknowledged],[data-receipt=handled]) {color:var(--ok)}
+.delivery-receipt>span {display:block;color:var(--text)}
 .handoff-status {display:flex;align-items:center;gap:7px}
 .stage-home,.stage-viewport,.stage-frame {min-width:0;min-height:0}
 .stage-frame {height:100%;display:flex;flex-direction:column;background:var(--stage-bg);position:relative}
@@ -766,8 +779,9 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .ai-connection>label {display:flex;align-items:center;gap:5px}
 .ai-connection>select {justify-self:end;width:min(100%,390px);text-overflow:ellipsis}
 .ai-connection>p {grid-column:1/-1;color:var(--muted);font-size:11px}
+.ai-connection>p[data-kind=late] {color:var(--hold)}
 .ai-list-status {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px;padding:0 12px;color:var(--muted)}
-.ai-list-status [data-error=true],.ai-connection>p[data-error=true],.ai-action-result[data-error=true] {color:var(--danger)}
+.ai-list-status [data-error=true],.ai-connection>p[data-kind=error],.ai-action-result[data-error=true] {color:var(--danger)}
 .ai-action-result:empty {display:none}
 #pending-feedback:empty {display:none}
 .handoff-status {color:var(--muted);font-size:11px}
@@ -919,8 +933,8 @@ img[data-inspect-hidden]{visibility:hidden}
 .round-times {font-size:10px}
 .round-times time {white-space:nowrap}
 .round-badge p,.sent-round p {margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.round-badge[data-round-state=waiting],.round-badge[data-round-state=corrected] {--round-color:var(--hold)}
-.round-badge[data-round-state=sent],.round-badge[data-round-state=acknowledged] {--round-color:var(--accent-text)}
+.round-badge:is([data-round-state=waiting],[data-round-state=corrected],[data-round-state=unknown]) {--round-color:var(--hold)}
+.round-badge:is([data-round-state=sending],[data-round-state=sent],[data-round-state=acknowledged]) {--round-color:var(--accent-text)}
 .round-badge[data-round-state=handled] {--round-color:var(--ok)}
 .round-compact {display:inline-block;width:fit-content;max-width:100%;padding:1px 4px;border:1px solid var(--round-color,var(--border));border-radius:6px;font-size:10px;line-height:1.2}
 .tile-lines .round-compact {white-space:normal;overflow-wrap:anywhere}

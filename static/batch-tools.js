@@ -2,19 +2,24 @@ import {t as $t, text as $text, prop as $prop, option as $option, live as $live,
   message, apiError, errorText} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {setIconButton} from './actions-menu.js';
+import {setText, syncChildren} from './dom-sync.js';
 
 const $ = id => document.getElementById(id);
 const number = $numberFormat();
 const bytes = value => $live(() => `${number.format(value)} bytes`);
 const titles = {zip: $t('export_zip'), duplicates: $t('find_exact_duplicates'), contact: $t('print_contact_sheet')};
 
-export function makeBatchTools({el, button, pressed, api, jsonPost, notify, assets, scope,
-  selection, getFilter, applyFilter, onCollection, jump, showFolder, quickActions}) {
+export function makeBatchTools({el, button, pressed, api, reading, jsonPost, notify, assets, scope,
+  selection, getFilter, applyFilter, onCollection, onMembers, jump, showFolder, quickActions}) {
   const palette = $('quick-palette'), search = $('quick-search'), results = $('quick-results');
   const dialog = $('batch-tools-dialog'), content = $('batch-tools-content'), title = $('batch-tools-title');
   const target = $('collection-target');
-  let collections = [], presets = [], active = null, ready = false, writing = false, work;
+  let collections = [], presets = [], active = null, ready = false, writing = false, reads = 0, work;
   let indexedActions = [];
+  // Rows outlive repaints: a change touches only the collection it is about.
+  const collectionRows = new Map(), presetRows = new Map();
+  const blank = $option('', $t('choose_a_collection_to_manage'));
+  const all = button($t('clear_collection_filter'), () => selectCollection(null), 'quiet');
   const activeCollection = () => collections.find(row => row.id === active);
 
   function selectCollection(id) {
@@ -30,42 +35,69 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
     $('collection-remove').disabled = !ready || writing || !row || !ids.some(id => members.has(id));
     $('collection-rename').disabled = $('collection-delete').disabled = !ready || writing || !row;
   }
+  function collectionRow(id) {
+    const option = $option(id, ''), name = el('span'), count = el('small');
+    const control = button('', () => selectCollection(id), 'quiet');
+    control.append(name, count);
+    return {option, name, count, control};
+  }
+  // A saved filter is only ever made or deleted.
+  function presetRow({id, name, filter}) {
+    const item = el('div', 'preset-row');
+    const remove = setIconButton(button('', () => {
+      if (window.confirm(String($t('delete_saved_filter', {p1: name})))) change('saved-filters', {op: 'delete', id});
+    }, 'quiet'), 'trash', $t('delete_saved_filter_2', {p1: name}));
+    item.append(button(name, () => useFilter(filter), 'quiet'), remove);
+    return {item, remove};
+  }
+  // The nodes of these entries in their order; those of entries that are gone go too.
+  function rowsOf(nodes, entries, create) {
+    const ids = new Set(entries.map(row => row.id));
+    for (const id of nodes.keys()) if (!ids.has(id)) nodes.delete(id);
+    return entries.map(row => {
+      if (!nodes.has(row.id)) nodes.set(row.id, create(row));
+      return nodes.get(row.id);
+    });
+  }
   function paint() {
     const old = target.value;
-    target.replaceChildren($option('', $t('choose_a_collection_to_manage')), ...collections.map(row => $option(row.id, row.name)));
-    if (collections.some(row => row.id === old)) target.value = old;
-    else if (activeCollection()) target.value = active;
-    const all = button($t('clear_collection_filter'), () => selectCollection(null), 'quiet'); pressed(all, !active);
-    const rows = collections.map(row => {
-      const control = button('', () => selectCollection(row.id), 'quiet');
-      control.append(el('span', '', row.name), el('small', '', row.asset_ids.length)); pressed(control, row.id === active);
-      return control;
-    });
-    $('collection-list').replaceChildren(all, ...rows);
-    $('filter-presets').replaceChildren(...presets.map(row => {
-      const item = el('div', 'preset-row');
-      const remove = setIconButton(button('', () => {
-        if (window.confirm(String($t('delete_saved_filter', {p1: row.name})))) change('saved-filters', {op: 'delete', id: row.id});
-      }, 'quiet'), 'trash', $t('delete_saved_filter_2', {p1: row.name}));
-      remove.disabled = !ready || writing;
-      item.append(button(row.name, () => useFilter(row.filter), 'quiet'), remove);
-      return item;
-    }));
+    const rows = rowsOf(collectionRows, collections, row => collectionRow(row.id));
+    for (const [index, {option, name, count, control}] of rows.entries()) {
+      const row = collections[index];
+      setText(option, row.name); setText(name, row.name); setText(count, row.asset_ids.length);
+      pressed(control, row.id === active);
+    }
+    pressed(all, !active);
+    syncChildren(target, [blank, ...rows.map(row => row.option)]);
+    syncChildren($('collection-list'), [all, ...rows.map(row => row.control)]);
+    if (collectionRows.has(old)) target.value = old;
+    else if (active) target.value = active;
+    const saved = rowsOf(presetRows, presets, presetRow);
+    for (const {remove} of saved) remove.disabled = !ready || writing;
+    syncChildren($('filter-presets'), saved.map(row => row.item));
     $('collection-create').disabled = $('filter-save').disabled = !ready || writing;
     membership();
   }
   function accept(data) {
-    const previous = activeCollection();
+    const shown = active;
+    reads++; reading.settle();
     ({collections, filters: presets} = data);
-    if (active && !activeCollection()) active = null;
+    if (!activeCollection()) active = null;
     ready = !data.warning;
     $text($('organization-warning'), message(data.warning));
     paint();
-    if (previous || active) onCollection(activeCollection());
+    if (active) onMembers(activeCollection());
+    else if (shown) onCollection();
   }
   async function load() {
-    try { accept(await api('/api/organization')); }
-    catch (error) { $text($('organization-warning'), errorText(error)); }
+    const ticket = ++reads;
+    try {
+      const data = await api('/api/organization');
+      if (ticket === reads) accept(data);
+    } catch (error) {
+      if (ticket !== reads) return;
+      reading.missed(load).then(misses => { if (misses >= 3) $text($('organization-warning'), errorText(error)); });
+    }
   }
   async function change(kind, data) {
     if (!ready || writing) return;
@@ -75,8 +107,11 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
       accept(result);
       if (kind === 'collections' && data.op === 'create') target.value = result.collections.at(-1).id;
       notify($t('saved'));
-    } catch (error) { notify(errorText(error), true); }
-    finally { writing = false; paint(); }
+    } catch (error) {
+      notify(errorText(error), true);
+      // The hub refused: another tab may have changed what this one still lists.
+      if (error.status) await load();
+    } finally { writing = false; paint(); }
   }
   function name(prompt, initial = '') { return window.prompt(prompt, initial)?.trim(); }
   function useFilter(filter) {
@@ -260,5 +295,7 @@ export function makeBatchTools({el, button, pressed, api, jsonPost, notify, asse
     return handlers[kind](range);
   }
   paint(); load();
-  return {membership, useFilter, openPalette, run, clearCollection: () => selectCollection(null)};
+  // For a page that is about to list something else.
+  function leaveCollection() { active = null; paint(); }
+  return {membership, useFilter, openPalette, run, leaveCollection};
 }

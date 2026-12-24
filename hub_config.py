@@ -320,6 +320,7 @@ PUSH_TTL = 4 * 3600
 TOKEN_LIFE = 12 * 3600
 MAX_DEVICES = 20
 MAX_TESTS = 4
+MAX_TURNS = 100
 MAX_CALLS = 4  # pushes that ran over SEND_LIMIT and may still hold a connection, over all services
 SEND_LIMIT = 15
 
@@ -494,7 +495,9 @@ class Notifier:
     def kept(self):
         # `queue` holds the notices that are not settled yet, beside the time of the newest request they tell about.
         # Both are saved together, so a restart never loses a notice. At worst it is sent twice.
-        return {'devices': {}, 'expired': [], 'told': '', 'queue': {}, **read_object(self.folder / 'devices.json')}
+        # `turns` holds the number of the newest change each device made to its own registration. It stays after the
+        # device has left, so a late copy of an older request brings nothing back.
+        return {'devices': {}, 'turns': {}, 'expired': [], 'told': '', 'queue': {}, **read_object(self.folder / 'devices.json')}
 
     def keep(self):
         write_object(self.folder / 'devices.json', self.kept)
@@ -510,9 +513,10 @@ class Notifier:
 
     def status(self):
         with self.lock:
-            address = self.approval()[0]
-            return {'available': self.signer is not None, 'key': self.key, 'expired': self.kept['expired'],
-                    'devices': [{'id': device, 'name': entry['name'], 'added': entry['added'],
+            address, turns = self.approval()[0], self.kept['turns']
+            return {'available': self.signer is not None, 'key': self.key,
+                    'expired': {device: turns.get(device, 0) for device in self.kept['expired']},
+                    'devices': [{'id': device, 'turn': turns.get(device, 0), 'name': entry['name'], 'added': entry['added'],
                                  'paused': entry['address'] not in (None, address), 'problem': self.problems.get(device),
                                  'test': self.tests.get(device)}
                                 for device, entry in self.kept['devices'].items()]}
@@ -534,26 +538,40 @@ class Notifier:
             return {'key': self.key}
 
     def add(self, data, address):
-        """`address` is the private address the device came through, None for this PC."""
-        endpoint, name, replaces = data.get('endpoint'), data.get('name'), data.get('replaces')
+        """`address` is the private address the device came through, None for this PC.
+
+        A device picks its own `id` and counts its changes in `turn`. Only a higher number changes anything, so it does
+        not matter how often, how late or in which order its requests arrive. A new address takes the place of the
+        former one in the same entry, and a notice that still waits goes there.
+        """
+        endpoint, name, device = (data.get(key) for key in ('endpoint', 'name', 'id'))
+        turn = self.turn_of(device, data.get('turn'))
         if push_origin(endpoint) is None:
             raise HubError(400, msg('notify_service_unknown'))
         if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= 60:
             raise HubError(400, msg('check_the_json_format'))
-        device = sha256(endpoint.encode('ascii')).hexdigest()[:16]
         with self.lock:
-            devices = self.kept['devices']
+            devices, last = self.kept['devices'], self.kept['turns'].get(device, 0)
             if self.key is None:
                 raise HubError(409, msg('notify_key_unreadable'))
+            if turn == last and device in devices:
+                return self.status()
+            if turn <= last:
+                raise HubError(409, msg('notify_device_unknown'))
+            for other in [other for other, entry in devices.items() if other != device and entry['endpoint'] == endpoint]:
+                self.forget(other)
+            if device not in devices and len(devices) >= MAX_DEVICES:
+                self.count(device, turn)
+                self.keep()
+                raise HubError(409, msg('notify_too_many', p1=MAX_DEVICES))
             if not devices:
                 # Only what comes from now on is news.
                 self.kept['told'] = max(self.requests()[0], default='')
                 self.seen = None
-            if isinstance(replaces, str) and replaces != device:
-                self.forget(replaces)
-            if device not in devices and len(devices) >= MAX_DEVICES:
-                raise HubError(409, msg('notify_too_many', p1=MAX_DEVICES))
-            devices[device] = {'endpoint': endpoint, 'name': name.strip(), 'added': int(time.time()), 'address': address}
+            devices.setdefault(device, {'added': int(time.time())}).update(endpoint=endpoint, name=name.strip(), address=address)
+            self.count(device, turn)
+            if notice := self.kept['queue'].get(device):
+                notice.update(due=0, tries=0)
             self.kept['expired'] = [item for item in self.kept['expired'] if item != device]
             self.problems.pop(device, None)
             self.tests.pop(device, None)
@@ -561,14 +579,36 @@ class Notifier:
             self.changed.set()
             return self.status()
 
+    @staticmethod
+    def turn_of(device, turn):
+        """The number of a change, as JSON or an address carries it. A device of 1.4.1 has made none yet: 0."""
+        if isinstance(turn, str) and re.fullmatch(r'[0-9]{1,9}', turn):
+            turn = int(turn)
+        if type(turn) is not int or not 0 <= turn < 10**9 or not isinstance(device, str) or not re.fullmatch(r'[0-9a-f-]{16,36}', device):
+            raise HubError(400, msg('check_the_json_format'))
+        return turn
+
+    def count(self, device, turn):
+        turns, devices = self.kept['turns'], self.kept['devices']
+        turns.pop(device, None)
+        turns[device] = turn
+        for old in [item for item in turns if item not in devices][:max(0, len(turns) - MAX_TURNS)]:
+            del turns[old]
+
     def forget(self, device):
         for held in (self.kept['devices'], self.kept['queue'], self.problems, self.tests):
             held.pop(device, None)
 
-    def remove(self, device):
+    def remove(self, device, turn, own):
+        """`own`: the device turns itself off, which is a change of its own with the next number. Otherwise somebody
+        takes it off the list as they see it there, which does not touch what it did meanwhile."""
+        turn = self.turn_of(device, turn)
         with self.lock:
-            if device in self.kept['devices']:
+            last = self.kept['turns'].get(device, 0)
+            if turn > last if own else turn == last and device in self.kept['devices']:
                 self.forget(device)
+                if own:
+                    self.count(device, turn)
                 self.keep()
             return self.status()
 
@@ -614,7 +654,8 @@ class Notifier:
             entry = self.kept['devices'].get(device)
             if entry is None:
                 return None
-            origin = push_origin(entry['endpoint'])
+            endpoint = entry['endpoint']
+            origin = push_origin(endpoint)
             try:
                 if origin is None or self.key is None:
                     raise OSError
@@ -622,10 +663,14 @@ class Notifier:
             except OSError:
                 self.problems[device] = msg('notify_key_unreadable')
                 return None
-        status, after = self.call(origin, entry['endpoint'], authorization, ttl, topic)
+        status, after = self.call(origin, endpoint, authorization, ttl, topic)
         with self.lock:
-            if self.kept['devices'].get(device) is not entry:
-                return 0  # The device was removed or registered again meanwhile. This answer says nothing about it now.
+            entry = self.kept['devices'].get(device)
+            if entry is None:
+                return None
+            if entry['endpoint'] != endpoint:
+                # The device got another address meanwhile. Only a push that arrived says something about it now.
+                return None if 200 <= status < 300 else 0
             if status in (404, 410):
                 # The browser may not know yet that its registration ended. Its page asks here and registers again.
                 self.forget(device)

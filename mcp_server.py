@@ -12,7 +12,7 @@ from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, 
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
 from hub_i18n import korean
 from hub_update import version
-from review_rounds import public_review
+from review_rounds import public_review, unconfirmed_answers
 from server import (Hub, MAX_CAPTION, MAX_DESCRIPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
                     STATUSES, TASTE_LOG, choice_for, review_counts, review_fields, taste_folder)
 
@@ -70,8 +70,12 @@ REQUEST_FIELDS = {
                     'items': string(pattern=f'^{OPTION_KEY.pattern}$'),
                     'description': 'Recommended option keys, preselected and marked in the editor. A single key or null is also accepted.'},
 }
+UNCONFIRMED = ('unconfirmed_answers in the result lists answers the reviewer already sent whose text may never have reached an AI. '
+               'For each one that belongs to your work, read it with get_asset_review, call acknowledge_review with its round, '
+               'answer_version and delivery, then act on it.')
 TOOLS = [
-    tool('list_pending_reviews', 'List saved reviews, structured choices, local attachment paths, and delivery timestamps.', {
+    tool('list_pending_reviews', 'List saved reviews, structured choices, local attachment paths, and delivery timestamps. '
+         + UNCONFIRMED, {
         'status': string(enum=SCOPES, default='changes', description='pending includes changes and hold; inbox/inbox_reviewed inspect AI review requests; all includes every saved status.'),
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
@@ -87,12 +91,15 @@ TOOLS = [
         'answer_version': string(minLength=1, maxLength=64, description='Exact 답변 버전 in the prompt or round_state.answered_at.'),
         'state': string(enum=['received', 'handled']),
         'note': string(minLength=1, maxLength=500, description='One line in Korean: what you are doing, or what you did.'),
+        'delivery': {'type': ['integer', 'null'], 'minimum': 1, 'default': None,
+                     'description': 'The delivery number beside the answer in the prompt. It tells which delivery reached you when an answer '
+                                    'was sent more than once. A prompt copied by hand has none.'},
     }, ('asset_id_or_path', 'round', 'answer_version', 'state', 'note')),
     tool('request_asset_review', 'Queue a fresh round in the AI review inbox, closing the previous round for that asset. '
          'In summary, question, and option labels, use [[image:PROJECT/RELATIVE/FILE.png]] to link to a picture '
          'in this asset, another asset, or an earlier round. Use the exact catalog path with forward slashes. '
          'An unambiguous bare filename from files also links to its preview. '
-         'Do not ask for a reason, in any of these texts, unless get_hub_status returns taste_enabled true.', {
+         'Do not ask for a reason, in any of these texts, unless get_hub_status returns taste_enabled true. ' + UNCONFIRMED, {
         'asset_id_or_path': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 4096, 'default': None,
                              'description': 'Single asset ID or path to queue.'},
         **REQUEST_FIELDS,
@@ -107,7 +114,7 @@ TOOLS = [
         'limit': dict(type='integer', minimum=1, maximum=500, default=50),
     }),
     tool('get_hub_status', 'Show project/library roots, catalog and queue counts, and effective configuration. '
-         'config.taste_enabled false means reviewers are not asked for reasons: do not ask for them.'),
+         'config.taste_enabled false means reviewers are not asked for reasons: do not ask for them. ' + UNCONFIRMED),
 ]
 SCHEMAS = {entry['name']: entry['inputSchema'] for entry in TOOLS}
 
@@ -167,8 +174,10 @@ class Tools:
         return matches[0]
 
     def list_pending_reviews(self, status='changes', include_attachments=True, unsent_only=False):
-        return {'reviews': self.hub.review_rows(status, include_attachments, unsent_only,
-                                               catalog=self.catalog(), include_choice=True)}
+        catalog, reviews = self.catalog(), self.hub.reviews()
+        return dict(reviews=self.hub.review_rows(status, include_attachments, unsent_only,
+                                                 catalog=catalog, reviews=reviews, include_choice=True),
+                    unconfirmed_answers=unconfirmed_answers(reviews))
 
     def get_asset_review(self, asset_id_or_path):
         catalog = self.catalog()
@@ -186,9 +195,9 @@ class Tools:
             result['warning'] = korean(warning)
         return result
 
-    def acknowledge_review(self, asset_id_or_path, round, answer_version, state, note):
+    def acknowledge_review(self, asset_id_or_path, round, answer_version, state, note, delivery=None):
         asset_id = self.asset_id(self.catalog(), asset_id_or_path)
-        record = self.hub.acknowledge_review(asset_id, round, answer_version, state, note)
+        record = self.hub.acknowledge_review(asset_id, round, answer_version, state, note, delivery)
         return dict(asset_id=asset_id, round_state=record['round_state'])
 
     def request_asset_review(self, asset_id_or_path=None, summary='', items=None, **fields):
@@ -208,7 +217,7 @@ class Tools:
         pane = os.environ.get('TERN_PANE', '')
         result = self.hub.request_reviews(normalized, resolve_ref=self.relative_ref,
                                           requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
-        return {**result, 'inbox_hash': '#inbox'}
+        return {**result, 'unconfirmed_answers': unconfirmed_answers(self.hub.reviews()), 'inbox_hash': '#inbox'}
 
     def review(self, record):
         result = {**public_review(record), **review_fields(record), 'note': record.get('notes', ''),
@@ -265,10 +274,10 @@ class Tools:
 
     def get_hub_status(self):
         hub = self.hub
-        paths, catalog = hub.paths, self.catalog()
+        paths, catalog, reviews = hub.paths, self.catalog(), hub.reviews()
         taste = hub.taste_settings()
         return dict(root=str(paths.repo), roots={name: str(root) for name, root in paths.libraries.values()},
-                    asset_count=len(catalog.assets), counts=catalog.counts(), **review_counts(hub.reviews()),
+                    asset_count=len(catalog.assets), counts=catalog.counts(), **review_counts(reviews), unconfirmed_answers=unconfirmed_answers(reviews),
                     config={**hub.config(), 'config_path': str(hub.config_path) if hub.config_path else None,
                             'state_dir': str(paths.state_dir), 'review_store': str(hub.review_path(read=True)),
                             'taste_log': str(taste_folder(taste['folder'], paths.state_dir) / TASTE_LOG),

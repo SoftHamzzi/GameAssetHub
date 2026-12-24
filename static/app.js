@@ -21,6 +21,7 @@ import {makeMobile} from './mobile.js';
 import {makePhoneSetup} from './phone-setup.js';
 import {makeNotifications} from './notifications.js';
 import {touch, smaller, afar} from './touch.js';
+import {makeConnection} from './connection.js';
 
 const $ = id => document.getElementById(id);
 // The address can start this page in another look, for a page that shows the hub in a frame. It is never saved.
@@ -100,33 +101,59 @@ function showBuildNotice(restart) {
   if (!buildNotice.open) buildNotice.showModal();
 }
 
+// Tailscale answers for a hub that is not there.
+const noHub = response => [502, 503, 504].includes(response.status);
+
+// Resolves to whether the hub answered. Offline is not evidence of a version mismatch.
 function checkBuild() {
   return buildCheck ??= (async () => {
     const response = await fetch('/api/build', {cache: 'no-store', signal: AbortSignal.timeout(4000)});
-    if (response.status === 404) { showBuildNotice(true); return; }
-    if (!response.ok) return;
+    if (response.status === 404) { showBuildNotice(true); return true; }
+    if (!response.ok) return !noHub(response);
     const {started, current} = await response.json();
     if (started !== current) showBuildNotice(true);
     else if (pageBuild && pageBuild !== started) showBuildNotice(false);
     pageBuild ??= started;
-  })().catch(() => { /* Offline is not evidence of a version mismatch. */ }).finally(() => { buildCheck = null; });
+    return true;
+  })().catch(() => false).finally(() => { buildCheck = null; });
 }
+
+const connection = makeConnection({alive: checkBuild, show(state) {
+  $('connection').hidden = state === 'ok';
+  $text($('connection'), state === 'ok' ? '' : $t(state === 'lost' ? 'hub_unreachable' : 'hub_gone'));
+}});
 
 const initialBuild = checkBuild();
 window.addEventListener('focus', checkBuild);
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
 
-async function api(path, options, onResponse) {
+// `limit` is how long the whole answer may take, its body included. After that there was none.
+async function api(path, {limit, signal, ...options} = {}, onResponse) {
   await initialBuild;
   if (buildNotice.open) throw new DOMException('', 'AbortError');
-  const response = await fetch(path, options);
-  const started = response.headers.get('X-Asset-Hub-Build');
-  if (response.status === 404 || (pageBuild && started && started !== pageBuild)) await checkBuild();
-  if (buildNotice.open) throw new DOMException('', 'AbortError');
-  const data = await response.json();
-  if (!response.ok) throw apiError(data, response.status);
-  onResponse?.(response.headers);
-  return data;
+  limit ??= options.method ? 0 : 30_000;
+  const request = new AbortController(), stop = () => request.abort(signal.reason);
+  if (signal?.aborted) stop();
+  signal?.addEventListener('abort', stop);
+  const timer = limit && setTimeout(() => request.abort(new DOMException('', 'TimeoutError')), limit);
+  try {
+    const response = await fetch(path, {...options, signal: request.signal});
+    if (noHub(response)) connection.check();
+    else connection.heard();
+    const started = response.headers.get('X-Asset-Hub-Build');
+    if (response.status === 404 || (pageBuild && started && started !== pageBuild)) await checkBuild();
+    if (buildNotice.open) throw new DOMException('', 'AbortError');
+    const data = await response.json();
+    if (!response.ok) throw apiError(data, response.status);
+    onResponse?.(response.headers);
+    return data;
+  } catch (error) {
+    if (!error.localized && error.name !== 'AbortError') connection.check();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
 }
 const jsonPost = data => ({method: 'POST', headers: {'X-Asset-Hub': '1', 'Content-Type': 'application/json'}, body: JSON.stringify(data)});
 function notify(text, error = false) {
@@ -348,14 +375,21 @@ function setFilter(filter) {
   renderFilters();
 }
 function applyFilter(filter) {
-  collection = undefined; filters.members = null; setFilter(filter);
+  limitTo(); setFilter(filter);
   $('search-scope').value = filter.scope ?? (filter.folder ? 'recursive' : 'all');
   return browser.navigate(browser.legacyPath(filter.folder));
+}
+// Which collection the lists are limited to; none for undefined.
+function limitTo(row) { collection = row; filters.members = row ? new Set(row.asset_ids) : null; }
+// The caller lists something else right after.
+function leaveCollection() {
+  if (!collection) return;
+  limitTo(); batchTools.leaveCollection();
 }
 function clearFilters() {
   const current = browser.current();
   if (current?.recent) {
-    if (collection) batchTools.clearCollection();
+    leaveCollection();
     setFilter({...defaultFilter, sort: browser.sort()});
     browser.paint();
   } else {
@@ -366,7 +400,7 @@ async function jumpToAsset(id, path, reset = true) {
   const asset = assetById.get(id);
   if (!path && !asset?.folder) { notify($t('the_file_or_asset_isnt_in_the'), true); return; }
   if (reset && (narrowed() || $('search').value)) setFilter({...defaultFilter, sort: browser.sort()});
-  if (reset && collection && !filters.members.has(id)) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
+  if (reset && collection && !filters.members.has(id)) leaveCollection();
   if ($('search-scope').value === 'all') $('search-scope').value = 'current';
   if (!path && asset && !asset.writable) path = asset.thumbnail ?? (await api('/api/asset?' + new URLSearchParams({id}))).files[0].path;
   const place = path ? path.slice(0, Math.max(0, path.lastIndexOf('/'))) : asset.folder;
@@ -739,7 +773,7 @@ async function refreshSelection() {
 const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
   owner: id => assetById.get(id), matches: fileMatches, narrowed, onSelect: selectEntry, onChange: syncSelection,
   onParent(path) {
-    if (collection) { collection = undefined; filters.members = null; batchTools.clearCollection(); }
+    leaveCollection();
     setFilter({...defaultFilter, sort: browser.sort()});
     return browser.openFolder(path);
   },
@@ -770,20 +804,29 @@ plugins.onChange(repaint => {
 window.addEventListener('hub-languagechange', () => plugins.repaint());
 makePluginSettings({el, button, plugins});
 const batchTools = makeBatchTools({
-  el, button, pressed, api, jsonPost, notify, assets: () => assets, scope: deliveryScope,
+  el, button, pressed, api, reading: connection.reader(), jsonPost, notify, assets: () => assets, scope: deliveryScope,
   selection: selectedIds, getFilter: snapshotFilter, applyFilter, jump: jumpToAsset, showFolder: path => action('folder', path),
   onCollection(row) {
-    collection = row; filters.members = row ? new Set(row.asset_ids) : null;
-    if (row) { $('search-scope').value = 'all'; browser.navigate(''); } else browser.paint();
+    limitTo(row);
+    if (row) browser.showAll(); else browser.relist();
+  },
+  // The collection on show was read again. Its files are drawn anew only when they are others.
+  onMembers(row) {
+    const members = filters.members;
+    limitTo(row);
+    if (row.asset_ids.length !== members.size || row.asset_ids.some(id => !members.has(id))) browser.paint();
   },
   quickActions: () => actionRegistry.available(['view-toggle', 'lightbox', 'model-expand', 'draw', 'duplicates', 'zip', 'contact']),
 });
 
 let unsentReviews = 0;
-const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
+const aiDelivery = makeAIDelivery({api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
   beforeSend: () => reviewWrite, hasDraft: id => drafts.has(id),
   onDismissed(id) { drafts.delete(id); attachmentsAtSave.delete(id); },
-  onDelivered() { attachmentsAtSave.clear(); return refreshReviewStates(); },
+  onDelivered(arrived) {
+    if (arrived) attachmentsAtSave.clear();
+    return refreshReviewStates();
+  },
   onControls: () => reviewForm?.paint(),
   mayChoose: () => mobile.shows(),
   countsChanged(count) {
@@ -795,7 +838,7 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
 });
 const mobile = makeMobile({browser, delivery: aiDelivery, reviewing: () => Boolean(reviewing)});
 makePhoneSetup({el, button, api, jsonPost, copy});
-makeNotifications({el, button, api, jsonPost, preference, openInbox() {
+makeNotifications({el, button, api, jsonPost, preference, reading: connection.reader(), openInbox() {
   $('settings-menu').hidePopover();
   aiDelivery.open('inbox');
   mobile.inbox();
@@ -811,12 +854,15 @@ async function refreshReviewStates() {
       repaintInspector();
     }
   }
-  await browser.refresh({choose: false});
+  await browser.reread({choose: false});
 }
 
 function protectsInspector() {
   return activeModal() || drafts.has(selectedId) || reviewWrite;
 }
+const catalogRead = connection.reader();
+// The library is open once its catalog, its tree and the first folder are there.
+let opened = false;
 async function readCatalog(manual = false) {
   const ticket = ++catalogSeq;
   catalogReading = true;
@@ -832,7 +878,7 @@ async function readCatalog(manual = false) {
     assets = data.assets; assetById = new Map(assets.map(asset => [asset.id, asset]));
     for (const asset of assets) updateSearch(asset);
     if (taste === tasteRevision) setAsksReason(data.taste_enabled);
-    signature = data.signature; modelDetails.clear();
+    modelDetails.clear();
     $('disk-change').hidden = true;
     $prop(document, 'title', data.title || 'GameAssetHub');
     setText($('hub-title'), document.title);
@@ -843,21 +889,31 @@ async function readCatalog(manual = false) {
     const banner = $('catalog-banner'); setText(banner, joined(data.warnings.map(message), ' · ')); banner.hidden = !data.warnings.length;
     browser.setTree(tree);
     renderRail();
-    const location = browser.current();
-    if (!location) {
+    if (!opened) {
       for (const id of drafts.keys()) if (!assetById.has(id)) drafts.delete(id);
-      await browser.openInitial();
+      if (!browser.current()) await browser.openInitial();
+      if (ticket !== catalogSeq) return;
+      // Something else was chosen meanwhile and is not there yet.
+      if (!browser.current()) { catalogRead.missed(readCatalog); return; }
+      opened = true;
       aiDelivery.ready();
       applyDeepLink(startHash);
       mobile.arrive({file: start.get('file'), folder: start.has('folder') || start.has('view'), request: /^#inbox=./.test(startHash)});
     } else {
-      await browser.refresh({preserve: true, choose: !reviewing && !protectsInspector()});
+      await browser.reread({preserve: true, choose: !reviewing && !protectsInspector()});
+      if (ticket !== catalogSeq) return;
       await refreshSelection();
     }
+    catalogRead.settle();
+    // Only now: a pass that did not get everything is due again.
+    signature = data.signature;
   } catch (error) {
     if (ticket !== catalogSeq) return;
-    if (!assets.length) $('grid').replaceChildren(el('div', 'empty', $t('could_not_open_library', {p1: errorText(error)})));
-    notify(errorText(error), true);
+    // The hub's own words are shown at once. Without any the library reads itself again, and until it is open in any case.
+    const misses = !opened || !manual && !error.localized ? await catalogRead.missed(readCatalog) : 0;
+    if (ticket !== catalogSeq || !error.localized && (!opened || !manual) && misses < 3) return;
+    if (!opened) $('grid').replaceChildren(el('div', 'empty', $t('could_not_open_library', {p1: errorText(error)})));
+    if (opened || misses < 4) notify(errorText(error), true);
   } finally {
     if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
   }
@@ -954,7 +1010,8 @@ function mutateReviews(ids, fields, {path = '/api/reviews/batch', ...sender} = {
       if (detail && Object.hasOwn(reviews, detail.id)) {
         detail.review = reviews[detail.id]; inspector.updateReview(detail);
       }
-      await browser.refresh({choose: false}); renderRail();
+      // Saved is saved: a list that cannot be read now follows by itself.
+      await browser.reread({choose: false}).catch(() => {}); renderRail();
       notify(message(result.warning) || (updated ? $t('reviews_updated', {p1: updated}) : $t('nothing_to_change')), Boolean(result.warning));
       return true;
     } finally {
@@ -1031,7 +1088,9 @@ function reviewSection(data) {
   if (past) extras.append(past);
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
   box.dataset.pictureScope = extras.dataset.pictureScope = '';
-  const {locked, banner} = roundPresentation(info, info && roundEdits.get(data.id) === info.sent_at);
+  // An answer reopened in a tab of an older hub is noted by the time it was sent.
+  const reopened = info?.answered_at && [info.answered_at, info.sent_at].includes(roundEdits.get(data.id));
+  const {locked, banner} = roundPresentation(info, reopened);
   if (banner) box.append(roundBadge(el, banner));
   const form = el('div', 'round-form');
   const shown = locked ? data.review.sent_copy ?? data.review : data.review;
@@ -1045,11 +1104,11 @@ function reviewSection(data) {
   if (locked) {
     reply.append(...view.lockedLinks(request.options));
     reply.append(lockRound(el, form, button($t('edit_answer'), () => {
-      roundEdits.set(data.id, info.sent_at);
+      roundEdits.set(data.id, info.answered_at);
       inspector.updateReview(data);
       const panel = $('review-panel'), input = choiceInput(panel);
       (input?.checkVisibility({visibilityProperty: true}) ? input : panel.querySelector('.review-buttons button')).focus();
-    }, 'quiet round-edit')));
+    }, 'quiet round-edit'), info.state));
   } else {
     const delivered = sentRound({el, fileURL, pictures}, data.review.sent_copy);
     if (delivered) extras.append(delivered);
@@ -1177,7 +1236,7 @@ function reviewSection(data) {
       if (!changedInFlight) { drafts.delete(data.id); roundEdits.delete(data.id); paintStamp(); }
       applyReview(data.id, saved);
       if (!changedInFlight && data === detail) { inspector.updateReview(data); $('review-panel').dataset.fresh = ''; }
-      await browser.refresh({choose: false}); renderRail();
+      await browser.reread({choose: false}).catch(() => {}); renderRail();
       if (!andSend) notify(message(saved.warning) || $t('review_saved'), Boolean(saved.warning));
       return saved;
     });
@@ -1195,7 +1254,8 @@ function reviewSection(data) {
         return;
       }
       aiDelivery.submitReview({assetId: data.id, name: assetById.get(data.id).name, andSend,
-        save: dirty ? () => persist(andSend) : null, line: () => $('review-save-status') ?? undefined});
+        save: dirty ? () => persist(andSend) : null, stored: data.review.round_state,
+        line: () => $('review-save-status') ?? undefined});
     },
   });
   bind(submits.saveButton, 'save-review', {save: submits.save});

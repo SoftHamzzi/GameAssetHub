@@ -30,7 +30,7 @@ import hub_config
 from hub_config import PhoneError, phone_addresses, phone_state, project_identity
 from hub_i18n import LOCALES
 from server import APP_PATH, FROM_AFAR, create_server
-from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, effect_recording, fixture, png
+from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, effect_recording, fixture, headless_edge, png
 
 NAME = 'my-pc.example.ts.net'
 AFAR = {'Host': NAME, 'X-Forwarded-For': '100.64.1.2'}
@@ -467,7 +467,7 @@ class SlowLineTests(PhoneCase, HTTPFixture):
             free.bind(('127.0.0.1', 0))
             port = free.getsockname()[1]
         hub = subprocess.Popen([sys.executable, '-B', str(HERE / 'server.py'), '--port', str(port), '--repo-root', str(self.root),
-                                '--state-dir', str(self.root / 'started-state')], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                '--state-dir', str(self.root / 'started-state'), '--no-browser'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             address = f'http://127.0.0.1:{port}'
             for _ in range(100):
@@ -623,8 +623,6 @@ class TouchTests(PhoneCase, HTTPFixture):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        from playwright.sync_api import sync_playwright
-
         for index in range(1, 4):
             fixture(cls.root, f'{ALPHA}/Renders/Lantern_with_a_very_long_file_name_{index}.png', noise(1600 + index, 500))
         fixture(cls.root, f'{BETA}/Renders/Door.png', png((90, 60, 40), dimensions=(64, 64)))
@@ -633,11 +631,8 @@ class TouchTests(PhoneCase, HTTPFixture):
         cls.addClassCleanup(cls.relay.server_close)
         Thread(target=cls.relay.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
         cls.addClassCleanup(cls.relay.shutdown)
-        playwright = sync_playwright().start()
-        cls.addClassCleanup(playwright.stop)
-        cls.browser = playwright.chromium.launch(channel='msedge', args=[
+        headless_edge(cls, args=[
             f'--unsafely-treat-insecure-origin-as-secure=http://{NAME}', f'--host-resolver-rules=MAP {NAME} 127.0.0.1:{cls.relay.server_address[1]}'])
-        cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
         super().setUp()

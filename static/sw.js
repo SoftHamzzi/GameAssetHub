@@ -42,7 +42,10 @@ self.addEventListener('fetch', event => {
     response => [502, 504].includes(response.status) ? answer(true) : response, () => answer(false)));
 });
 
-/* A push is an empty wake-up call. What it is about, this device asks the hub itself, and shows a plain line when the
+/* Android shows only the outline of `badge`, in one colour. An installed app gets its notifications under its own name
+   and icon only when the worker is registered for the app's own addresses, /assethub/.
+
+   A push is an empty wake-up call. What it is about, this device asks the hub itself, and shows a plain line when the
    hub does not answer in time: browsers take the permission away from an app that stays silent. */
 async function news() {
   const response = await fetch('/api/notifications/waiting', {cache: 'no-store'});
@@ -55,7 +58,7 @@ self.addEventListener('push', event => event.waitUntil((async () => {
   const lang = languages.find(item => item in words) || 'en', say = words[lang];
   await self.registration.showNotification(say.push_title, {
     body: waiting ? say.push_waiting.replace('{p1}', waiting) : say.push_open,
-    icon: '/icon-192.png', lang, tag: 'reviews', renotify: true});
+    icon: '/icon-192.png', badge: '/badge-96.png', lang, tag: 'reviews', renotify: true});
 })()));
 self.addEventListener('notificationclick', event => {
   event.notification.close();

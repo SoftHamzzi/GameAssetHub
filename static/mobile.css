@@ -278,6 +278,8 @@ dialog,.popup,.asset-menu {overscroll-behavior:contain}
   :root {--bar:44px}
   body {grid-template-rows:auto minmax(0,1fr)}
   .chrome {display:flex}
+  .chrome:has(>#connection:not([hidden])) {flex-wrap:wrap}
+  #connection {flex:0 0 100%}
   .chrome-main {flex:1 1 44%;min-width:0;min-height:44px}
   .chrome-sub {flex:1 1 56%;min-width:0;flex-wrap:nowrap;padding-block:0;border-left:1px solid var(--border)}
   .chrome-sub>.search {flex:2 1 90px}
@@ -291,7 +293,7 @@ dialog,.popup,.asset-menu {overscroll-behavior:contain}
   /* The AI choice and its buttons share a row, so more of the list shows. */
   .review-list-foot {grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;padding-block:3px}
   .review-list-foot>:is(p,textarea) {grid-column:1/-1}
-  .ai-connection>p:not([data-error=true]) {display:none}
+  .ai-connection>p[data-kind=checking] {display:none}
   [data-typing] .workspace.workspace {grid-template:0 minmax(0,1fr) / 0 minmax(0,1fr)}
   [data-typing][data-detail] .chrome {display:none}
   [data-typing] .review-submit {position:static}

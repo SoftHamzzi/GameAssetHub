@@ -8,11 +8,15 @@ const agent = navigator.userAgent;
 const apple = /iPhone|iPad|Macintosh/.test(agent) && navigator.maxTouchPoints > 1;
 const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
-// The name the hub gives a registration, so the address itself never has to come back from it.
-async function idOf({endpoint}) {
+// A short mark of a registration's address, to notice when the browser changes it.
+async function addressOf({endpoint}) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)));
   return Array.from(digest.subarray(0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
 }
+
+// The hub's key a registration was made with, spelled as the hub spells it.
+const keyOf = ({options}) => options?.applicationServerKey &&
+  btoa(String.fromCharCode(...new Uint8Array(options.applicationServerKey))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 
 async function deviceName() {
   const {model} = await navigator.userAgentData?.getHighEntropyValues(['model']).catch(() => ({})) ?? {};
@@ -23,27 +27,46 @@ async function deviceName() {
   return [system, browser].filter(Boolean).join(' · ').slice(0, 60) || 'Browser';
 }
 
-export function makeNotifications({el, button, api, jsonPost, preference, openInbox}) {
+export function makeNotifications({el, button, api, jsonPost, preference, openInbox, reading}) {
   const toggle = $('notify-on'), help = $('notify-help'), test = $('notify-test'), feedback = $('notify-feedback');
   const devices = $('notify-devices'), menu = $('settings-menu');
-  let turn = Promise.resolve(), registered = null, here = null;
+  let queue = Promise.resolve(), registered = null, known = {available: true, key: null, expired: {}, devices: []};
 
   // The worker writes notifications without a page, so it is told the language chosen here.
   function register() {
     const lang = preference('asset-hub-language');
-    registered = navigator.serviceWorker?.register(`/sw.js${lang ? `?${new URLSearchParams({lang})}` : ''}`);
+    registered = navigator.serviceWorker?.register(`/sw.js${lang ? `?${new URLSearchParams({lang})}` : ''}`, {scope: '/assethub/'});
     registered?.catch(() => { /* The switch says so when it is used. */ });
   }
   register();
   window.addEventListener('hub-languagechange', register);
   navigator.serviceWorker?.addEventListener('message', ({data}) => { if (data?.open === 'inbox') openInbox(); });
 
-  const remembered = () => { try { return JSON.parse(preference(store)) || null; } catch { return null; } };
-  const remember = value => preference(store, JSON.stringify(value));
-  const remove = id => api(`/api/notifications/device?${new URLSearchParams({id})}`, {method: 'DELETE', headers: {'X-Asset-Hub': '1'}});
+  /* What this browser noted: {id, turn, key, address, on, pending}. It picks its own `id` once and gives each change to
+     its registration the next `turn`. The change is noted before the hub is asked, and `pending` until the hub has
+     answered, so the same request is repeated until then. The hub takes each number once and never an older one, so it
+     does not matter how often, how late or in which order the requests arrive.
+     1.4.1 noted {id, key}, and its id was the mark of the address. */
+  function noted() {
+    let found;
+    try { found = JSON.parse(preference(store)); } catch { /* Nothing readable is nothing. */ }
+    if (!found?.id) return null;
+    return found.turn === undefined ? {id: found.id, turn: 0, key: found.key, address: found.id, on: true, pending: false} : found;
+  }
+  const note = value => preference(store, JSON.stringify(value));
+  // Two windows open at once, as after an update, take turns.
+  const locked = task => navigator.locks ? navigator.locks.request(store, task) : task();
+  const ask = (path, options) => api(path, {...options, limit: 10_000});
+  const remove = query => ask(`/api/notifications/device?${new URLSearchParams(query)}`, {method: 'DELETE', headers: {'X-Asset-Hub': '1'}});
   async function manager() {
     await registered;
     return (await navigator.serviceWorker.ready).pushManager;
+  }
+  const subscription = async () => (await manager()).getSubscription();
+  // The registration for the whole address, as hubs before 1.4.2 made it. Its notifications carry the browser's icon.
+  async function former() {
+    const found = window.top === window && await navigator.serviceWorker?.getRegistration('/');
+    return found && new URL(found.scope).pathname === '/' ? found : null;
   }
   function tell(text) { $text(feedback, text); feedback.hidden = !text; }
 
@@ -55,92 +78,109 @@ export function makeNotifications({el, button, api, jsonPost, preference, openIn
     return Notification.permission === 'denied' ? $t('notify_blocked') : null;
   }
 
-  function paint(status) {
-    const why = obstacle() ?? (status.available ? null : $t('notify_no_openssl'));
+  function paint(status = known) {
+    known = status;
+    const why = obstacle() ?? (status.available ? null : $t('notify_no_openssl')), mine = noted(), here = mine?.on ? mine.id : null;
     toggle.checked = Boolean(here);
     toggle.disabled = Boolean(why) && !here;
-    test.disabled = !here;
-    $text(help, why ?? $t('notify_help'));
+    test.disabled = !here || mine.pending;
+    $text(help, why ?? $t(here && mine.pending ? 'notify_waiting' : 'notify_help'));
     $('notify-window').hidden = window.top === window;
     $text($('notify-count'), $t('notify_devices', {p1: status.devices.length}));
-    devices.replaceChildren(...status.devices.map(({id, name, paused, problem}) => {
+    devices.replaceChildren(...status.devices.map(({id, turn, name, paused, problem}) => {
       const row = el('li'), title = el('span', '', id === here ? $live(() => `${name} (${$t('notify_this_device')})`) : name);
       const state = paused ? $t('notify_paused') : problem && message(problem);
       if (state) title.append(el('small', '', state));
-      const drop = button($t('notify_drop'), () => run(async () => {
-        const next = await remove(id);
-        if (id === here) await leave();
-        paint(next);
-      }));
+      const drop = button($t('notify_drop'), () => run(() => locked(async () => {
+        paint(id === here ? await off() : await remove({id, turn}));
+      })));
       $attr(drop, 'aria-label', $t('notify_remove', {p1: name}));
       row.append(title, drop);
       return row;
     }));
   }
 
-  // One change at a time. What went wrong is said beside the switch, which returns to what is true.
+  // What went wrong is said beside the switch, which returns to what is true. A request without an answer is no failure:
+  // the switch keeps saying what was asked for, and the same is asked again until the hub answers.
+  function failed(error, quiet) {
+    paint();
+    if (!error.localized && (noted()?.on || noted()?.pending)) reading.missed(quietly);
+    if (!quiet && (error.localized || !noted()?.pending)) tell(errorText(error));
+  }
+  // One change at a time.
   function run(task) {
-    turn = turn.then(async () => {
+    queue = queue.then(async () => {
       tell('');
-      try { await task(); } catch (error) {
-        toggle.checked = Boolean(here);
-        tell(errorText(error));
-      }
+      try { await task(); if (!noted()?.pending) reading.settle(); } catch (error) { failed(error); }
     });
-    return turn;
+    return queue;
   }
 
-  async function join(replaces) {
-    const {key} = await api('/api/notifications/key', jsonPost({}));
-    const push = await manager();
-    await (await push.getSubscription())?.unsubscribe();
-    const made = await push.subscribe({userVisibleOnly: true, applicationServerKey: key})
-      .catch(() => { throw new MessageError($t('notify_not_registered')); });
+  // Asks the hub for exactly what is noted.
+  async function tellHub() {
+    const {id, turn, on: wanted} = noted();
+    let status;
     try {
-      const status = await api('/api/notifications/device', jsonPost({endpoint: made.endpoint, name: await deviceName(), replaces}));
-      here = await idOf(made);
-      remember({id: here, key});
-      return status;
-    } catch (error) { await made.unsubscribe(); throw error; }
+      status = wanted ? await ask('/api/notifications/device',
+        jsonPost({id, turn, endpoint: (await subscription()).endpoint, name: await deviceName()})) : await remove({id, turn, own: 1});
+    } catch (error) {
+      // The hub refused: this device is off, and says so to the hub as its next change.
+      if (wanted && error.status < 500) await off().catch(() => {});
+      throw error;
+    }
+    note({...noted(), pending: false});
+    return status;
   }
-  async function leave() {
-    here = null;
-    remember(null);
-    await (await (await manager()).getSubscription())?.unsubscribe();
+  async function on(fresh = false) {
+    const {key} = await ask('/api/notifications/key', jsonPost({}));
+    const push = await manager(), found = await push.getSubscription(), keep = found && !fresh && keyOf(found) === key;
+    if (found && !keep) await found.unsubscribe();
+    const made = keep ? found : await push.subscribe({userVisibleOnly: true, applicationServerKey: key})
+      .catch(() => { throw new MessageError($t('notify_not_registered')); });
+    const last = noted();
+    note({id: last?.id ?? crypto.randomUUID(), turn: (last?.turn ?? 0) + 1, key, address: await addressOf(made), on: true, pending: true});
+    return tellHub();
+  }
+  async function off() {
+    const last = noted();
+    if (!last?.on) return ask('/api/notifications');
+    note({...last, turn: last.turn + 1, on: false, pending: true});
+    await (await subscription())?.unsubscribe();
+    return tellHub();
   }
 
   /* Browsers change a registration by themselves, a hub can lose its key, and another device can remove this one from the
-     list. Only the last one means that it should stay off. */
-  async function settle() {
-    let status = await api('/api/notifications');
-    const mine = remembered();
-    here = null;
-    if (mine && window.top === window && navigator.serviceWorker && 'PushManager' in window) {
-      const made = await (await manager()).getSubscription(), id = made && await idOf(made);
-      if (Notification.permission !== 'granted') { status = await remove(mine.id); await leave(); }
-      else if (id !== mine.id || status.key !== mine.key || status.expired.includes(id)) status = await join(mine.id);
-      else if (status.devices.some(item => item.id === id)) here = id;
-      else await leave();
+     list. Only the last one means that it should stay off. A device with the former registration moves to the new one,
+     and the former one goes only after the hub has said that it has the new address. */
+  async function check() {
+    if (noted()?.pending && !noted().on) await tellHub();
+    let status = await ask('/api/notifications');
+    const last = noted();
+    if (last?.on && window.top === window && navigator.serviceWorker && 'PushManager' in window) {
+      const made = await subscription(), address = made && await addressOf(made);
+      if (Notification.permission !== 'granted') status = await off();
+      else if (status.key !== last.key || status.expired[last.id] === last.turn) status = await on(true);
+      else if (last.pending && address === last.address) status = await tellHub();
+      else if (!last.pending && !status.devices.some(({id}) => id === last.id)) status = await off();
+      else if (address !== last.address) status = await on();
     }
+    const old = await former();
+    await (await old?.pushManager?.getSubscription())?.unsubscribe();
+    await old?.unregister();
     paint(status);
   }
 
   toggle.onchange = () => {
-    const on = toggle.checked;
+    const wanted = toggle.checked;
     // The question comes at once, while the press still counts for the browser.
-    const answer = on ? Notification.requestPermission() : null;
+    const answer = wanted ? Notification.requestPermission() : null;
     run(async () => {
-      if (on) {
-        const permission = await answer;
-        if (permission === 'granted') paint(await join(remembered()?.id));
-        else {
-          paint(await api('/api/notifications'));
-          if (permission === 'default') tell($t('notify_closed'));
-        }
-      } else {
-        const status = await remove(here);
-        await leave();
-        paint(status);
+      const permission = await answer;
+      if (!wanted) await locked(async () => paint(await off()));
+      else if (permission === 'granted') await locked(async () => paint(await on()));
+      else {
+        paint(await ask('/api/notifications'));
+        if (permission === 'default') tell($t('notify_closed'));
       }
     });
   };
@@ -148,28 +188,34 @@ export function makeNotifications({el, button, api, jsonPost, preference, openIn
   test.onclick = () => run(async () => {
     test.disabled = true;
     try {
-      const made = await (await manager()).getSubscription();
-      let mine, status = await api('/api/notifications/test', jsonPost({endpoint: made?.endpoint}))
-        .catch(async error => { await settle(); throw error; });
+      let mine, status = await ask('/api/notifications/test', jsonPost({endpoint: (await subscription())?.endpoint}))
+        .catch(async error => { await locked(check); throw error; });
       tell($t('notify_test_sending'));
       for (const end = Date.now() + 90_000; Date.now() < end;) {
-        mine = status.devices.find(item => item.id === here);
+        mine = status.devices.find(item => item.id === noted()?.id);
         if (!mine?.test?.waiting) break;
         await new Promise(resolve => { setTimeout(resolve, 500); });
-        status = await api('/api/notifications');
+        status = await ask('/api/notifications');
       }
       if (!mine) {
-        await settle();
-        throw new MessageError($t(here ? 'notify_expired' : 'notify_device_unknown'));
+        await locked(check);
+        throw new MessageError($t(noted()?.on ? 'notify_expired' : 'notify_device_unknown'));
       }
       paint(status);
       if (!mine.test || mine.test.waiting) throw new MessageError($t('notify_test_busy'));
       tell(mine.test.problem ? message(mine.test.problem) : $t('notify_test_sent'));
-    } finally { test.disabled = !here; }
+    } finally { paint(); }
   });
-  menu.addEventListener('beforetoggle', event => { if (event.newState === 'open') run(settle); });
+  menu.addEventListener('beforetoggle', event => { if (event.newState === 'open') run(() => locked(check)); });
   // Without a word about a hub that is away: the page says that already.
-  const quietly = () => { if (remembered() && !document.hidden) turn = turn.then(settle).catch(() => {}); };
+  function quietly() {
+    if (document.hidden) return;
+    queue = queue.then(async () => {
+      if (!noted()?.on && !noted()?.pending && !await former()) return;
+      await locked(check);
+      reading.settle();
+    }).catch(error => failed(error, true));
+  }
   document.addEventListener('visibilitychange', quietly);
   quietly();
 }

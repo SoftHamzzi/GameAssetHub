@@ -300,15 +300,18 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
 function time(el, stamp, prefix) {
   const date = new Date(stamp);
   if (!stamp || !Number.isFinite(date.getTime())) return null;
-  const node = el('time', '', $live(() => `${prefix} ${compactTime.format(date)}`));
+  const node = el('time', '', $live(() => `${prefix} ${compactTime.format(date)}`.trim()));
   node.dateTime = stamp;
-  $prop(node, 'title', $live(() => `${prefix} ${dateFormat.format(date)}`));
+  $prop(node, 'title', $live(() => `${prefix} ${dateFormat.format(date)}`.trim()));
   return node;
 }
 
-const roundLabels = {waiting: 'new_request_awaiting_an_answer', unsent: 'answered_not_sent', sent: 'sent_ai_is_working',
-  acknowledged: 'received_by_ai', handled: 'completed', corrected: 'edited_resend_required'};
+const roundLabels = {waiting: 'new_request_awaiting_an_answer', unsent: 'answered_not_sent', sending: 'sending_now',
+  unknown: 'delivery_unknown', sent: 'sent_not_confirmed',
+  acknowledged: 'received_by_ai', handled: 'completed', closed: 'closed_by_a_new_request', corrected: 'edited_resend_required'};
 export const roundLabel = info => $t('round', {p1: info.round, p2: $t(roundLabels[info.state])});
+// Nobody has said yet, or ever, that such an answer arrived, so nothing on the page calls it sent.
+const inDoubt = state => state === 'sending' || state === 'unknown';
 
 export function roundBadge(el, info, {compact = false} = {}) {
   if (!info) return null;
@@ -319,7 +322,7 @@ export function roundBadge(el, info, {compact = false} = {}) {
   node.append(el(compact ? 'span' : 'strong', '', phrase));
   const details = [];
   if (info.requested_at) details.push(time(el, info.requested_at, $t('received')));
-  if (info.sent_at) details.push(time(el, info.sent_at, $t('sent')));
+  if (info.sent_at) details.push(time(el, info.sent_at, inDoubt(info.sent_state) ? '' : $t('sent')));
   if (info.at !== info.sent_at && info.at !== info.requested_at) details.push(time(el, info.at, $t('processed')));
   const stamps = details.filter(Boolean);
   if (stamps.length && !compact) {
@@ -340,13 +343,13 @@ export function roundPresentation(info, reopened) {
   };
 }
 
-export function lockRound(el, form, edit) {
+export function lockRound(el, form, edit, state) {
   const region = el('div', 'locked-review');
   region.setAttribute('role', 'group');
   $attr(region, 'aria-label', $t('sent_answer_read_only'));
   form.classList.add('round-locked');
   form.inert = true;
-  region.append(el('strong', 'round-stamp', $t('sent')), form, edit);
+  region.append(el('strong', 'round-stamp', $t(inDoubt(state) ? roundLabels[state] : 'sent')), form, edit);
   return region;
 }
 
@@ -354,7 +357,7 @@ export function sentRound({el, fileURL, pictures}, snapshot) {
   if (!snapshot) return null;
   const details = el('details', 'sent-round');
   const header = el('summary');
-  header.append(el('strong', 'round-stamp', $t('sent')), labelNode($t('sent_answer')));
+  header.append(el('strong', 'round-stamp', $t(inDoubt(snapshot.state) ? roundLabels[snapshot.state] : 'sent')), labelNode($t('sent_answer')));
   details.append(header);
   const choice = snapshot.choice ?? {}, request = snapshot.review_request ?? {};
   const verdict = decisionText(snapshot.status, request.options ?? [], choice.picked ?? []);

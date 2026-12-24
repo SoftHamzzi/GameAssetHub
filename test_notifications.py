@@ -18,6 +18,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -32,7 +33,7 @@ from hub_config import Notifier, OpensslSigner, push_origin
 from hub_i18n import LOCALES
 from mcp_server import Tools
 from server import APP_PATH, Hub
-from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, fixture
+from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, fixture, headless_edge
 from test_phone import AFAR, NAME, PHONE, SIDEWAYS, SIZES, TARGETS, PhoneCase
 
 NODE, OPENSSL = shutil.which('node'), shutil.which('openssl')
@@ -159,6 +160,11 @@ class ProviderAnswer(BaseHTTPRequestHandler):
     do_GET = do_POST
 
 
+def named(endpoint):
+    """An id for the device with this address. Up to 1.4.1 this was the id."""
+    return sha256(str(endpoint).encode()).hexdigest()[:16]
+
+
 def serving(case, server):
     Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
     case.addCleanup(server.server_close)
@@ -198,6 +204,9 @@ class NotifyCase(PhoneCase, HTTPFixture):
     def push_test(self, endpoint=CHROME + 'one', expected=200):
         return self.request('/api/notifications/test', 'POST', {'endpoint': endpoint}, expected=expected)[0]
 
+    def names(self):
+        return [item['name'] for item in self.get('/api/notifications')['devices']]
+
     def device(self, name='Phone'):
         return next(item for item in self.get('/api/notifications')['devices'] if item['name'] == name)
 
@@ -214,10 +223,20 @@ class NotifyCase(PhoneCase, HTTPFixture):
     def ask(self, *assets, **more):
         return self.request('/api/review-inbox', 'POST', {'items': [{'asset_id': asset, 'summary': 'Secret lantern', **more} for asset in assets or [self.alpha]]})[0]
 
-    def turn_on(self, endpoint=CHROME + 'one', name='Phone', expected=200, headers=None, **more):
+    def turn_on(self, endpoint=CHROME + 'one', name='Phone', expected=200, headers=None, id=None, turn=None):
+        """The next change of one device, or the change numbered `turn`."""
         self.request('/api/notifications/key', 'POST', {'on': True}, headers=headers and {'X-Asset-Hub': '1', **headers})
-        return self.request('/api/notifications/device', 'POST', {'endpoint': endpoint, 'name': name, **more},
+        id = id or named(endpoint)
+        turn = turn or self.hub.notifier.kept['turns'].get(id, 0) + 1
+        return self.request('/api/notifications/device', 'POST', {'id': id, 'turn': turn, 'endpoint': endpoint, 'name': name},
                             headers=headers and {'X-Asset-Hub': '1', **headers}, expected=expected)[0]
+
+    def ids(self):
+        return [item['id'] for item in self.get('/api/notifications')['devices']]
+
+    def drop(self, device):
+        """Taken off the list on another device."""
+        return self.hub.notifier.remove(device, self.hub.notifier.kept['turns'].get(device, 0), False)
 
     def woken(self):
         found = [address for address, _, _ in self.provider.asked]
@@ -273,8 +292,8 @@ class SendingTests(NotifyCase):
         self.ask(self.beta)
         self.look(3)
         self.assertEqual(self.woken(), [CHROME + 'one'])
-        device = self.get('/api/notifications')['devices'][0]['id']
-        self.assertEqual(self.request(f'/api/notifications/device?id={device}', 'DELETE', headers={'X-Asset-Hub': '1'})[0]['devices'], [])
+        device = self.get('/api/notifications')['devices'][0]
+        self.assertEqual(self.request(f'/api/notifications/device?id={device["id"]}&turn={device["turn"]}', 'DELETE', headers={'X-Asset-Hub': '1'})[0]['devices'], [])
         self.ask()
         self.look(4)
         self.start()
@@ -312,13 +331,13 @@ class SendingTests(NotifyCase):
                 self.assertEqual(self.woken(), [CHROME + 'old', APPLE + 'tablet'])
                 found = self.get('/api/notifications')
                 self.assertEqual([item['name'] for item in found['devices']], ['Tablet'])
-                self.assertEqual(found['expired'], [sha256((CHROME + 'old').encode()).hexdigest()[:16]])
+                self.assertEqual(list(found['expired']), [named(CHROME + 'old')])
                 self.ask()
                 self.look(2)
                 self.assertEqual(self.woken(), [APPLE + 'tablet'])
-                self.assertEqual(self.turn_on(CHROME + 'old', 'Old phone')['expired'], [])
-                for item in self.get('/api/notifications')['devices']:
-                    self.hub.notifier.remove(item['id'])
+                self.assertEqual(self.turn_on(CHROME + 'old', 'Old phone')['expired'], {})
+                for device in self.ids():
+                    self.drop(device)
 
     def test_a_busy_or_unreachable_service_is_asked_again_until_it_no_longer_matters(self):
         self.turn_on()
@@ -352,6 +371,150 @@ class SendingTests(NotifyCase):
         self.look(20)
         self.assertEqual(self.woken(), [])
 
+    def test_a_waiting_notice_moves_with_a_device_that_gets_another_address(self):
+        # BUG: the swap forgot the old registration together with the notice that still waited for it.
+        phone = named('phone')
+        for change in ('waiting', 'restarted', 'under way', 'arrives meanwhile'):
+            with self.subTest(change):
+                self.turn_on(CHROME + 'former', id=phone)
+                swap = {'id': phone, 'turn': self.hub.notifier.kept['turns'][phone] + 1, 'endpoint': CHROME + 'new', 'name': 'Phone'}
+
+                def meanwhile(_):
+                    self.hub.notifier.add(swap, None)
+                    return 503 if change == 'under way' else 201
+
+                self.provider.answers.append((503 if change in ('waiting', 'restarted') else meanwhile, {}))
+                self.ask()
+                self.look(1)
+                if change in ('waiting', 'restarted'):
+                    self.assertEqual(self.woken(), [CHROME + 'former'])
+                    self.hub.notifier.add(swap, None)
+                if change == 'restarted':
+                    self.start()
+                for now in (2, 3, HOUR):
+                    self.look(now)
+                # BUG: a push that arrived at the former address during the swap was made a second time to the new one.
+                self.assertEqual(self.woken().count(CHROME + 'new'), int(change != 'arrives meanwhile'))
+                self.assertEqual((self.names(), self.hub.notifier.kept['queue']), (['Phone'], {}))
+
+    def test_a_push_goes_where_it_was_started_for(self):
+        # BUG: a device that moved between the choice of an address and the push took the outcome of the former address.
+        phone, call = named('phone'), self.hub.notifier.call
+        self.turn_on(CHROME + 'former', id=phone)
+
+        def moves(*push):
+            answer = call(*push)
+            if push[1] == CHROME + 'former':
+                self.turn_on(CHROME + 'new', id=phone)
+            return answer
+
+        self.provider.answers.append((410, {}))
+        self.ask()
+        with patch.object(self.hub.notifier, 'call', moves):
+            for now in (1, 2):
+                self.look(now)
+        self.assertEqual(self.woken(), [CHROME + 'former', CHROME + 'new'])
+        found = self.get('/api/notifications')
+        self.assertEqual((self.names(), found['expired'], self.device()['problem']), (['Phone'], {}, None))
+
+    def test_the_same_change_twice_changes_nothing(self):
+        # BUG: a page that got no answer asked again, and a push that was under way then was made a second time.
+        self.turn_on()
+
+        def meanwhile(_):
+            self.turn_on(turn=1)
+            return 201
+
+        self.provider.answers.append((meanwhile, {}))
+        self.ask()
+        for now in (1, 2, HOUR):
+            self.look(now)
+        self.assertEqual((self.woken(), self.names()), ([CHROME + 'one'], ['Phone']))
+
+    def test_a_change_that_is_over_never_comes_back_with_a_late_request(self):
+        # BUG: a request that arrived late took the device as it was then: it turned notifications on again after they had
+        # been turned off, or put a dead address in the place of a newer one.
+        phone, other, remove = named('phone'), named('other'), self.hub.notifier.remove
+        self.turn_on(CHROME + 'other', 'Other', id=other)
+
+        def late(turn, name='late', expected=409):
+            return self.turn_on(CHROME + name, expected=expected, id=phone, turn=turn)
+
+        # Turned off before the request that turned it on came in.
+        remove(phone, '2', True)
+        self.start()
+        late(1)
+        late(2)
+        self.assertEqual(self.ids(), [other])
+        # It moved on.
+        late(3, 'a', 200)
+        late(4, 'b', 200)
+        late(3, 'a')
+        self.assertEqual(self.hub.notifier.kept['devices'][phone]['endpoint'], CHROME + 'b')
+        # A late request to turn it off, and somebody whose list is out of date.
+        remove(phone, 2, True)
+        remove(phone, 3, False)
+        self.assertEqual(self.ids(), [other, phone])
+        # Taken off the list, or given up by its service.
+        for status in (None, 410):
+            turn = self.hub.notifier.kept['turns'][phone]
+            if status:
+                self.provider.answers.extend([(201, {}), (status, {})])
+                self.ask()
+                self.look(1)
+            else:
+                self.drop(phone)
+            self.start()
+            late(turn)
+            self.assertEqual(self.ids(), [other])
+            late(turn + 1, expected=200)
+        # Another browser profile that was given the same address takes its place.
+        self.turn_on(CHROME + 'late', id=named('third'))
+        self.assertEqual(self.ids(), [other, named('third')])
+        for wrong in ({'id': 'x'}, {'id': None}, {'turn': 0.5}, {'turn': True}, {'turn': -1}, {'turn': '1x'}, {'turn': None}):
+            body = {'id': phone, 'turn': 99, 'endpoint': CHROME + 'x', 'name': 'Phone', **wrong}
+            self.request('/api/notifications/device', 'POST', body, expected=400)
+
+    def test_the_hub_forgets_the_oldest_numbers_and_never_those_of_a_listed_device(self):
+        self.turn_on()
+        with patch.object(hub_config, 'MAX_TURNS', 3):
+            for index in range(5):
+                self.hub.notifier.remove(named(index), 7, True)
+        self.assertEqual(self.hub.notifier.kept['turns'], {named(CHROME + 'one'): 1, named(3): 7, named(4): 7})
+
+    def test_a_full_list_refuses_a_new_device_and_still_lets_a_listed_one_register_anew(self):
+        with patch.object(hub_config, 'MAX_DEVICES', 1):
+            self.turn_on(CHROME + 'former', id=named('phone'))
+            self.assertEqual(self.turn_on(CHROME + 'other', expected=409)['error']['id'], 'notify_too_many')
+            self.assertEqual(self.ids(), [named('phone')])
+            self.turn_on(CHROME + 'new', 'New', id=named('phone'))
+            self.assertEqual(self.names(), ['New'])
+            # Refused is refused: room later does not let the same request in.
+            self.drop(named('phone'))
+            self.turn_on(CHROME + 'other', turn=1, expected=409)
+            self.assertEqual(self.names(), [])
+
+    def test_what_1_4_1_kept_goes_on(self):
+        """Its devices have no number and its queue waits; the next change of the device is number 1."""
+        old = named(CHROME + 'one')
+        self.turn_on()
+        self.provider.answers.append((503, {}))
+        self.ask()
+        self.look(1)
+        self.woken()
+        path = self.hub.notifier.folder / 'devices.json'
+        kept = json.loads(path.read_text(encoding='utf-8'))
+        del kept['turns']
+        path.write_text(json.dumps({**kept, 'expired': [named('gone')]}), encoding='utf-8')
+        self.start()
+        found = self.get('/api/notifications')
+        self.assertEqual((found['devices'][0]['id'], found['devices'][0]['turn'], found['expired']), (old, 0, {named('gone'): 0}))
+        self.turn_on(CHROME + 'new', id=old, turn=1)
+        self.look(2)
+        self.assertEqual((self.woken(), self.ids()), ([CHROME + 'new'], [old]))
+        self.drop(old)
+        self.assertEqual(self.ids(), [])
+
     def test_a_removal_while_a_push_is_under_way_harms_nobody(self):
         notifier, send = self.hub.notifier, self.hub.notifier.send
         for endpoint in (CHROME + 'one', EDGE + 'pc'):
@@ -359,25 +522,25 @@ class SendingTests(NotifyCase):
 
         def removed_first(device, *more):
             if notifier.kept['devices'].get(device, {}).get('name') == 'ne':
-                notifier.remove(device)
+                self.drop(device)
             return send(device, *more)
 
         self.ask()
         with patch.object(notifier, 'send', removed_first):
             self.look(1)
         self.assertEqual(self.woken(), [EDGE + 'pc'])
-        # Its service says that it ended, but the device has registered again in the meantime.
-        old = self.turn_on()['devices'][-1]['id']
+        # Its service says that it ended, but the device has another address by now.
+        self.turn_on()
 
         def again(_):
-            notifier.remove(old)
-            notifier.add({'endpoint': CHROME + 'one', 'name': 'Again'}, None)
+            self.drop(named(CHROME + 'one'))
+            self.turn_on(CHROME + 'again', 'Again', id=named(CHROME + 'one'))
             return 410
 
         self.provider.answers.extend([(201, {}), (again, {})])
         self.ask()
         self.look(2)
-        self.assertEqual([item['name'] for item in self.get('/api/notifications')['devices']], ['pc', 'Again'])
+        self.assertEqual(self.names(), ['pc', 'Again'])
 
     def test_the_sender_outlives_a_failure_and_says_it_once(self):
         failures = [KeyError('secret-address')] * 3 + [SystemExit]  # The last one ends the thread.
@@ -523,7 +686,7 @@ class AccessTests(NotifyCase):
         self.assertEqual(self.woken(), [])
 
     def test_only_the_hubs_page_on_an_approved_device_can_register(self):
-        body = {'endpoint': CHROME + 'x', 'name': 'Phone'}
+        body = {'id': named('x'), 'turn': 1, 'endpoint': CHROME + 'x', 'name': 'Phone'}
         own = {**AFAR, 'X-Asset-Hub': '1'}
         self.assertEqual(self.request('/api/notifications/device', 'POST', body, own, 403)[0]['error']['id'], 'phone_access_off')
         self.approve()
@@ -532,7 +695,7 @@ class AccessTests(NotifyCase):
         for headers in ({'X-Asset-Hub': ''}, {'X-Asset-Hub': '1', 'Origin': 'https://evil.example'}, {**own, 'X-Forwarded-For': '8.8.8.8'},
                         {**own, 'Host': 'other.example.ts.net'}, {**own, 'Origin': 'https://evil.example'}):
             with self.subTest(headers):
-                self.request('/api/notifications/device', 'POST', {**body, 'endpoint': CHROME + 'y'}, headers, 403)
+                self.request('/api/notifications/device', 'POST', {**body, 'id': named('y'), 'endpoint': CHROME + 'y'}, headers, 403)
                 self.request('/api/notifications/device?id=x', 'DELETE', headers=headers, expected=403)
         self.assertEqual(len(self.get('/api/notifications')['devices']), 1)
 
@@ -551,7 +714,7 @@ class AccessTests(NotifyCase):
         self.assertNotIn('private-token', said)
         self.assertNotIn('googleapis', said)
         self.assertNotIn('vapid', said)
-        self.assertEqual({key for key in answers[0]['devices'][0]}, {'id', 'name', 'added', 'paused', 'problem', 'test'})
+        self.assertEqual({key for key in answers[0]['devices'][0]}, {'id', 'turn', 'name', 'added', 'paused', 'problem', 'test'})
         # The folder keeps itself out of the project's own history.
         self.assertEqual((self.hub.notifier.folder / '.gitignore').read_text().strip(), '*')
 
@@ -588,12 +751,12 @@ class AccessTests(NotifyCase):
             self.assertEqual(self.get('/api/notifications/waiting'), {'waiting': 2})
 
     def test_a_changed_registration_takes_the_place_of_the_old_one(self):
-        old = self.turn_on()['devices'][0]['id']
-        self.assertEqual([item['name'] for item in self.turn_on(CHROME + 'two', 'New', replaces=old)['devices']], ['New'])
+        self.turn_on(id=named('phone'))
+        self.assertEqual([item['name'] for item in self.turn_on(CHROME + 'two', 'New', id=named('phone'))['devices']], ['New'])
         for index in range(hub_config.MAX_DEVICES - 1):
             self.turn_on(f'{CHROME}more-{index}')
         self.assertEqual(self.turn_on(CHROME + 'too-many', expected=409)['error']['id'], 'notify_too_many')
-        self.turn_on(CHROME + 'two', 'Same place again')
+        self.turn_on(CHROME + 'two', 'Same place again', id=named('phone'))
 
     def test_a_system_without_a_signer_says_so(self):
         self.hub.notifier.signer = None
@@ -655,7 +818,7 @@ class ProgramTests(PhoneCase, HTTPFixture):
                 except OSError:
                     time.sleep(0.1)
             post('/api/notifications/key', {'on': True})
-            post('/api/notifications/device', {'endpoint': CHROME + 'real', 'name': 'Phone'})
+            post('/api/notifications/device', {'id': named('real'), 'turn': 1, 'endpoint': CHROME + 'real', 'name': 'Phone'})
             messages = [{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
                          'params': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}},
                         {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
@@ -726,6 +889,10 @@ class WorkerTests(HTTPFixture):
                 seen = self.run_worker(search=f'?lang={lang}', languages=['fr'], answer=answer)
                 self.assertEqual([(shown[0], shown[1]['body']) for shown in seen['shown']], [(words['push_title'], words[body].replace('{p1}', '3'))])
                 self.assertEqual(seen['asked'], ['/api/notifications/waiting'])
+        # Android fills the outline of the badge with one colour, so the picture is white on nothing.
+        self.assertEqual((seen['shown'][0][1]['icon'], seen['shown'][0][1]['badge']), ('/icon-192.png', '/badge-96.png'))
+        badge = self.request('/badge-96.png')[0]
+        self.assertEqual((badge[:8], struct.unpack('>IIBB', badge[16:26])), (b'\x89PNG\r\n\x1a\n', (96, 96, 8, 4)))
         self.assertEqual(self.run_worker(languages=['de', 'ja-JP'])['shown'][0][0], self.words('ja')['push_title'])
         self.assertEqual(self.run_worker(search='?lang=pt', languages=['de'])['shown'][0][0], self.words('en')['push_title'])
 
@@ -741,15 +908,28 @@ class WorkerTests(HTTPFixture):
 
 # A browser under test has no push service, so the page gets one that keeps its registration in the tab.
 PUSH_SERVICE = '''(() => {
-  const made = () => { const value = localStorage.getItem('test-endpoint'); return value && {endpoint: value, unsubscribe: async () => { localStorage.removeItem('test-endpoint'); return true; }}; };
-  PushManager.prototype.getSubscription = async () => made();
-  PushManager.prototype.subscribe = async options => {
-    if (!options.userVisibleOnly || atob(options.applicationServerKey.replaceAll('-', '+').replaceAll('_', '/')).length !== 65) throw new Error('bad key');
+  // The registration of the whole address, as hubs before 1.4.2 made it, has a subscription of its own.
+  const place = registration => new URL(registration.scope).pathname === '/' ? 'former-endpoint' : 'test-endpoint';
+  const bytes = key => Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/')), item => item.charCodeAt(0));
+  const made = where => {
+    const value = localStorage.getItem(where), key = localStorage.getItem(where + '-key');
+    return value && {endpoint: value, options: {applicationServerKey: key && bytes(key).buffer},
+      unsubscribe: async () => { localStorage.removeItem(where); return true; }};
+  };
+  Object.defineProperty(ServiceWorkerRegistration.prototype, 'pushManager', {get() { const where = place(this); return {
+  getSubscription: async () => made(where),
+  subscribe: async options => {
+    if (!options.userVisibleOnly || bytes(options.applicationServerKey).length !== 65) throw new Error('bad key');
+    if (localStorage.getItem(where)) {
+      if (localStorage.getItem(where + '-key') !== options.applicationServerKey) throw new DOMException('another key', 'InvalidStateError');
+      return made(where);
+    }
+    localStorage.setItem(where + '-key', options.applicationServerKey);
     const count = Number(localStorage.getItem('test-count') || 0) + 1;
     localStorage.setItem('test-count', count);
-    localStorage.setItem('test-endpoint', 'https://fcm.googleapis.com/fcm/send/browser-' + count);
-    return made();
-  };
+    localStorage.setItem(where, 'https://fcm.googleapis.com/fcm/send/browser-' + count);
+    return made(where);
+  }}; }});
 })()'''
 
 
@@ -758,12 +938,7 @@ class PageTests(NotifyCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        from playwright.sync_api import sync_playwright
-
-        playwright = sync_playwright().start()
-        cls.addClassCleanup(playwright.stop)
-        cls.browser = playwright.chromium.launch(channel='msedge')
-        cls.addClassCleanup(cls.browser.close)
+        headless_edge(cls)
 
     def open(self, address=APP_PATH, size=None, allowed=True, script=PUSH_SERVICE, **device):
         site = f'http://127.0.0.1:{self.server.server_port}'
@@ -787,9 +962,6 @@ class PageTests(NotifyCase):
         while not check():
             self.assertLess(time.monotonic(), end)
             self.browser.contexts[-1].pages[0].wait_for_timeout(50)
-
-    def names(self):
-        return [item['name'] for item in self.get('/api/notifications')['devices']]
 
     def test_the_switch_the_test_and_the_list_work_on_every_screen(self):
         for size in (None, *SIZES):
@@ -826,7 +998,7 @@ class PageTests(NotifyCase):
         page = self.open(APP_PATH + '#notifications')
         page.locator('#notify-on').check()
         self.until(lambda: len(self.names()) == 1)
-        first = self.get('/api/notifications')['devices'][0]['id']
+        address = lambda: next(iter(self.hub.notifier.kept['devices'].values()), {}).get('endpoint')
 
         def back():
             page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
@@ -834,7 +1006,7 @@ class PageTests(NotifyCase):
         # The browser gave the registration another address.
         page.evaluate('localStorage.setItem("test-endpoint", "https://fcm.googleapis.com/fcm/send/moved")')
         back()
-        self.until(lambda: [item['id'] for item in self.get('/api/notifications')['devices']] not in ([], [first]))
+        self.until(lambda: address() == CHROME + 'moved')
         self.assertEqual(len(self.names()), 1)
         # The service said that it ended.
         self.provider.answers.append((410, {}))
@@ -855,13 +1027,184 @@ class PageTests(NotifyCase):
         page.reload()
         self.until(lambda: len(self.names()) == 1)
         # Somebody took it off the list: it stays off.
-        self.hub.notifier.remove(self.get('/api/notifications')['devices'][0]['id'])
+        self.drop(self.ids()[0])
         back()
         self.until(lambda: page.evaluate('localStorage.getItem("test-endpoint")') is None)
         page.reload()
         page.wait_for_selector('#pending:enabled', state='attached')
         page.wait_for_timeout(500)
         self.assertEqual((self.names(), self.problems), ([], []))
+
+    def test_a_device_of_an_older_hub_moves_to_the_apps_own_worker(self):
+        # BUG: the worker was registered for the whole address, so Android showed its notifications as the browser's.
+        scopes = "navigator.serviceWorker.getRegistrations().then(list => list.map(item => new URL(item.scope).pathname).sort())"
+        former = CHROME + 'former'
+        former_id, kept, ids = named(former), self.hub.notifier.kept, self.ids
+        key = self.request('/api/notifications/key', 'POST', {'on': True})[0]['key']
+
+        def older_hub(page, on=True):
+            """What 1.4.1 left behind in this browser, on a page of the hub that has no script."""
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/api/config')
+            page.evaluate("""async mine => {
+              localStorage.clear();
+              for (const item of await navigator.serviceWorker.getRegistrations()) await item.unregister();
+              const {installing} = await navigator.serviceWorker.register('/sw.js');
+              await new Promise(resolve => { installing.onstatechange = () => installing.state === 'activated' && resolve(); });
+              if (!mine) return;
+              localStorage.setItem('former-endpoint', mine.endpoint);
+              localStorage.setItem('asset-hub-notifications', JSON.stringify({id: mine.id, key: mine.key}));
+            }""", {'endpoint': former, 'id': former_id, 'key': key} if on else None)
+            self.assertEqual(page.evaluate(scopes), ['/'])
+
+        def app(page):
+            page.goto(f'http://127.0.0.1:{self.server.server_port}{APP_PATH}')
+            page.wait_for_selector('#pending:enabled', state='attached')
+
+        def moved(page):
+            self.until(lambda: page.evaluate(scopes) == ['/assethub/'])
+            self.assertIsNone(page.evaluate('localStorage.getItem("former-endpoint")'))
+            now = page.evaluate('localStorage.getItem("test-endpoint")')
+            self.assertEqual((ids(), self.names()), ([former_id], ['Windows · Edge']))
+            self.assertEqual(kept['devices'][former_id]['endpoint'], now)
+            # BUG: every try registered with the browser anew, and an earlier one could still arrive.
+            self.assertEqual(page.evaluate('localStorage.getItem("test-count")'), '1')
+            self.assertEqual(page.evaluate('JSON.parse(localStorage.getItem("asset-hub-notifications")).id'), ids()[0])
+            self.assertEqual(page.evaluate('navigator.serviceWorker.ready.then(ready => new URL(ready.scope).pathname)'), '/assethub/')
+            self.look(1)
+            self.woken()
+            self.ask()
+            self.look(time.time())
+            self.assertEqual(self.woken(), [now])
+            page.locator('#hub-settings').click()
+            page.locator('#notify-on:checked').wait_for(state='attached')
+
+        page = self.open()
+        context = page.context
+        # What gets lost on the way: the page or the connection, before or after the hub has made the change.
+        for lost, arrives in ((None, True), ('page', False), ('page', True), ('connection', False), ('connection', True)):
+            with self.subTest(lost=lost, arrives=arrives):
+                for device in ids():
+                    self.drop(device)
+                older_hub(page)
+                self.turn_on(former, 'Windows · Edge')
+                kept['turns'].clear()
+                if lost:
+                    stopped = []
+
+                    def stop(route):
+                        if arrives:
+                            route.fetch()
+                        stopped.append(route)
+                        if lost == 'connection':
+                            route.abort()
+
+                    page.route('**/api/notifications/device', stop)
+                    app(page)
+                    self.until(lambda: stopped)
+                    self.assertEqual((ids(), kept['devices'][former_id]['endpoint'] == former), ([former_id], not arrives))
+                    self.assertEqual(page.evaluate(scopes), ['/', '/assethub/'])
+                    # BUG: the browser gave the new one up when the answer got lost, so what the hub sent went nowhere.
+                    page.wait_for_timeout(300)
+                    self.look(1)
+                    self.woken()
+                    self.ask()
+                    self.look(time.time())
+                    self.assertEqual(self.woken(), [page.evaluate(f'localStorage.getItem("{"test" if arrives else "former"}-endpoint")')])
+                    page.close()
+                    page = context.new_page()
+                    page.on('pageerror', lambda error: self.problems.append(error.stack))
+                app(page)
+                moved(page)
+                if lost:
+                    # The first request comes through after all.
+                    before = dict(kept['devices'][former_id])
+                    self.turn_on(**stopped[0].request.post_data_json)
+                    self.assertEqual((ids(), kept['devices'][former_id]), ([former_id], before))
+        with self.subTest('removed on another device, so it stays off'):
+            for device in ids():
+                self.drop(device)
+            older_hub(page)
+            app(page)
+            self.until(lambda: page.evaluate(scopes) == ['/assethub/'])
+            self.assertEqual((ids(), page.evaluate('localStorage.getItem("former-endpoint")')), ([], None))
+        with self.subTest('never turned on'):
+            older_hub(page, on=False)
+            app(page)
+            self.until(lambda: page.evaluate(scopes) == ['/assethub/'])
+            self.assertEqual((ids(), page.evaluate('localStorage.getItem("test-endpoint")')), ([], None))
+        self.assertEqual(self.problems, [])
+
+    def test_a_lost_answer_while_turning_on_is_settled_by_itself(self):
+        # BUG: the switch went off when the answer got lost, while the hub had this device on its list.
+        for arrives in (True, False):
+            with self.subTest(arrives=arrives):
+                page = self.open(APP_PATH + '#notifications')
+                away, sent = [True], []
+
+                def lose(route):
+                    sent.append(route.request.post_data_json)
+                    if arrives and away:
+                        route.fetch()
+                    route.abort() if away else route.continue_()
+
+                page.route('**/api/notifications/device', lose)
+                page.locator('#notify-on').click()
+                page.locator('#notify-help').get_by_text('has not answered yet').wait_for()
+                self.assertTrue(page.locator('#notify-on').is_checked())
+                self.assertTrue(page.locator('#notify-test').is_disabled())
+                self.assertTrue(page.locator('#notify-feedback').is_hidden())
+                away.clear()
+                page.locator('#notify-test:enabled').wait_for()
+                self.assertEqual({(body['id'], body['turn']) for body in sent}, {(self.ids()[0], 1)})
+                self.assertEqual(self.problems, [])
+                self.drop(self.ids()[0])
+                page.context.close()
+
+    def test_turning_off_also_ends_a_request_that_is_still_on_its_way(self):
+        # BUG: the switch went off, and the request it had given up turned notifications on again when it came in.
+        page = self.open(APP_PATH + '#notifications')
+        away, sent = [True], []
+
+        def lose(route):
+            sent.append(route.request)
+            route.abort() if away else route.continue_()
+
+        for address in ('**/api/notifications/device', '**/api/notifications/device?*'):
+            page.route(address, lose)
+        page.locator('#notify-on').click()
+        page.locator('#notify-help').get_by_text('has not answered yet').wait_for()
+        # Off at once, also while the hub does not answer.
+        page.locator('#notify-on').click()
+        page.locator('#notify-on:not(:checked)').wait_for()
+        self.until(lambda: page.evaluate('localStorage.getItem("test-endpoint")') is None)
+        self.until(lambda: sent[-1].method == 'DELETE')
+        away.clear()
+        self.until(lambda: not page.evaluate('JSON.parse(localStorage.getItem("asset-hub-notifications")).pending'))
+        self.turn_on(expected=409, **sent[0].post_data_json)
+        self.assertEqual(self.names(), [])
+        # Turning it on again is a change of its own.
+        page.locator('#notify-on').check()
+        self.until(lambda: self.names())
+        self.assertEqual(self.device(self.names()[0])['turn'], 3)
+
+    def test_a_refused_device_keeps_nothing_and_a_failed_move_counts_as_on(self):
+        with patch.object(hub_config, 'MAX_DEVICES', 0):
+            page = self.open(APP_PATH + '#notifications')
+            page.locator('#notify-on').click()
+            page.locator('#notify-feedback').get_by_text('devices can have').wait_for()
+            self.assertFalse(page.locator('#notify-on').is_checked())
+            self.until(lambda: page.evaluate('localStorage.getItem("test-endpoint")') is None)
+        page.locator('#notify-on').check()
+        self.until(lambda: self.names())
+        page.locator('#notify-test:enabled').wait_for()
+        page.evaluate('localStorage.setItem("test-endpoint", "https://fcm.googleapis.com/fcm/send/moved")')
+        page.route('**/api/notifications/device', lambda route: route.abort(), times=1)
+        page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
+        page.locator('#notify-test:disabled').wait_for()
+        self.assertTrue(page.locator('#notify-on').is_checked())
+        # Without anything the user does.
+        self.until(lambda: next(iter(self.hub.notifier.kept['devices'].values()))['endpoint'] == CHROME + 'moved')
+        page.locator('#notify-test:enabled').wait_for()
 
     def test_what_stands_in_the_way_is_explained(self):
         denied = PUSH_SERVICE + ';Object.defineProperty(Notification, "permission", {get: () => "denied"})'
@@ -888,19 +1231,24 @@ class PageTests(NotifyCase):
         tools.on('ServiceWorker.workerRegistrationUpdated', lambda event: versions.extend(event['registrations']))
         tools.send('ServiceWorker.enable')
         self.until(lambda: versions)
+        worker = page.context.service_workers[0]
+        # The worker's notifications stay in the worker: a real one would appear on the PC that runs the tests.
+        worker.evaluate('''() => {
+          let shown = [];
+          registration.showNotification = async title => { shown = [{title, close() { shown = []; }}]; };
+          registration.getNotifications = async () => shown;
+        }''')
         site = f'http://127.0.0.1:{self.server.server_port}'
         tools.send('ServiceWorker.deliverPushMessage', {'origin': site, 'registrationId': versions[0]['registrationId'], 'data': ''})
-        shown = 'navigator.serviceWorker.ready.then(ready => ready.getNotifications()).then(list => list.map(item => item.title))'
-        self.until(lambda: page.evaluate(shown) == ['Review requests'])
+        shown = 'registration.getNotifications().then(list => list.map(item => item.title))'
+        self.until(lambda: worker.evaluate(shown) == ['Review requests'])
         # On the files, then with a request open: both times the tap ends at the list.
         page.locator('#touch-nav [data-screen=files]').click()
         tap = '''async () => {
           WindowClient.prototype.focus = async function() { return this; };
           const [notification] = await registration.getNotifications();
-          const event = new NotificationEvent('notificationclick', {notification});
-          dispatchEvent(event);
+          dispatchEvent(Object.assign(new ExtendableEvent('notificationclick'), {notification}));
         }'''
-        worker = page.context.service_workers[0]
         worker.evaluate(tap)
         page.locator('#inbox-cards .queue-open').wait_for()
         self.assertEqual(page.evaluate('document.documentElement.dataset.screen'), 'review')

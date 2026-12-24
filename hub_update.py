@@ -782,9 +782,24 @@ def finish_worker(process):
         process.wait()
 
 
+def off_screen():
+    """Whether this hub belongs to a test run, which sets ASSETHUB_NO_SCREEN for itself and all it starts.
+
+    Such a hub opens nothing on the screen of the PC and never reaches the Tern that runs there.
+    """
+    return bool(os.environ.get('ASSETHUB_NO_SCREEN'))
+
+
+def show_on_screen(opener, *args, **options):
+    """The one way the hub opens a page, a folder or a program on the PC."""
+    if off_screen():
+        raise OSError('ASSETHUB_NO_SCREEN is set, so nothing opens on the screen')
+    return opener(*args, **options)
+
+
 def supervise(args, state_dir, protected, open_browser):
     """Stable launcher process; the serving worker can be replaced after it exits."""
-    from contextlib import ExitStack
+    from contextlib import ExitStack, suppress
     import webbrowser
     state = UpdateState(state_dir)
     with install_lease(state.home) as replacing, tempfile.TemporaryDirectory(prefix='assethub-worker-') as directory, ExitStack() as retained:
@@ -838,7 +853,8 @@ def supervise(args, state_dir, protected, open_browser):
             if process is None:
                 boot(active)
             if port is not None and open_browser:
-                webbrowser.open(f'http://127.0.0.1:{port}')
+                with suppress(OSError):
+                    show_on_screen(webbrowser.open, f'http://127.0.0.1:{port}')
             while wait_worker(process) == UPDATE_EXIT:
                 process.stdin.close()
                 process = None
