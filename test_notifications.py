@@ -21,7 +21,7 @@ import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -439,6 +439,21 @@ class SendingTests(NotifyCase):
         self.assertLess(time.monotonic() - start, 4)
         tests = [item['test'] for item in self.get('/api/notifications')['devices']][:hub_config.MAX_TESTS]
         self.assertEqual({(test['waiting'], test['problem']['id']) for test in tests}, {(False, 'notify_offline')})
+
+    def test_services_that_never_answer_hold_only_a_few_connections(self):
+        notifier, release = self.hub.notifier, Event()
+        self.addCleanup(release.set)
+        with patch.object(hub_config, 'SEND_LIMIT', .01), patch.object(hub_config, 'wake', side_effect=lambda *_: (release.wait(30), (201, 0))[1]) as wake:
+            for index in range(hub_config.MAX_CALLS * 3):
+                self.assertEqual(notifier.call(f'https://{index}.example'), (0, 0))
+            self.assertEqual(wake.call_count, hub_config.MAX_CALLS)
+            held = list(notifier.calls.values())
+            release.set()
+            for call in held:
+                call.join(5)
+        with patch.object(hub_config, 'wake', return_value=(201, 0)):
+            self.assertEqual(notifier.call('https://late.example'), (201, 0))
+        self.assertEqual(list(notifier.calls), ['https://late.example'])
 
     def test_a_refusal_or_a_redirect_is_neither_repeated_nor_followed(self):
         self.turn_on()

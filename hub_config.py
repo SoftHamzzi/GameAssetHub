@@ -320,6 +320,7 @@ PUSH_TTL = 4 * 3600
 TOKEN_LIFE = 12 * 3600
 MAX_DEVICES = 20
 MAX_TESTS = 4
+MAX_CALLS = 4  # pushes that ran over SEND_LIMIT and may still hold a connection, over all services
 SEND_LIMIT = 15
 
 
@@ -598,7 +599,8 @@ class Notifier:
 
     def call(self, origin, *push):
         """`wake`, with one limit for all of it: looking up a name, or an answer that comes in drops, has none of its own."""
-        if (last := self.calls.get(origin)) and last.is_alive():
+        self.calls = {place: call for place, call in self.calls.items() if call.is_alive()}
+        if origin in self.calls or len(self.calls) >= MAX_CALLS:
             return 0, 0
         answers = []
         self.calls[origin] = call = threading.Thread(target=lambda: answers.append(wake(*push)), daemon=True)
