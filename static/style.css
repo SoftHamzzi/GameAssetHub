@@ -247,11 +247,11 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 .review-strip>button {max-width:100%;padding:0 4px;min-height:22px;border-color:transparent}
 .review-strip>button strong {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .review-strip .request-pictures {display:flex;gap:6px;margin-top:5px;overflow-x:auto;scrollbar-width:thin}
-.review-strip .request-picture {grid-template-columns:auto minmax(0,1fr);gap:0 8px;flex:0 1 230px;min-width:140px;padding:5px;align-content:center;border:1px solid var(--border);border-radius:7px;background:var(--bg)}
+.review-strip .request-picture {grid-template-columns:auto minmax(0,1fr);gap:0 8px;flex:none;min-width:140px;max-width:min(360px,100%);padding:5px;align-content:center;border:1px solid var(--border);border-radius:7px;background:var(--bg)}
 .review-strip .request-picture[aria-pressed=true] {border-color:var(--accent);background:var(--accent-soft)}
 .review-strip .picture-thumb {grid-row:1/3;width:46px;height:46px}
 .review-strip .request-picture b {align-self:end}
-.review-strip .request-picture>span:last-child {align-self:start;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;font-size:11px;line-height:1.35}
+.review-strip .request-picture>span:last-child {align-self:start;font-size:11px;line-height:1.35}
 /* The strip under the stage already lists the files of the request on show. */
 [data-mode=review] :is(.review-editor,.sent-answer)>.review-request>.request-pictures {display:none}
 .review-empty {grid-row:1/-1;place-self:center;color:var(--muted)}
@@ -707,6 +707,16 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .request-picture b {white-space:nowrap;color:var(--accent-text)}
 .request-picture span {white-space:normal;overflow-wrap:anywhere}
 .request-picture[aria-pressed=true],.request-picture:hover {background:var(--accent-soft);color:var(--accent-text)}
+
+/* What the request says about the file on show: beside the picture, never over it, and it scrolls before it takes the
+   picture's room. */
+.picture-note {flex:none;overflow:auto;overscroll-behavior:contain;padding:5px 10px;border-top:1px solid var(--border);background:var(--panel);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.picture-note b {margin-right:8px;color:var(--accent-text);white-space:nowrap}
+.picture-note p {display:inline;white-space:pre-line}
+.stage-frame>.picture-note,.studio>.picture-note {max-height:min(34%,11em)}
+.compare-choices>.picture-note {grid-row:2;align-self:start;max-height:6.5em;padding:0;border:0;background:none}
+.compare-choices>.note-a {grid-column:1}
+.compare-choices>.note-b {grid-column:3}
 .review-picture-link {color:var(--accent-text);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
 .picture-chip {display:inline-block;white-space:nowrap;padding:0 5px;border-radius:4px;background:var(--accent-soft);font-size:.9em;line-height:1.5}
 

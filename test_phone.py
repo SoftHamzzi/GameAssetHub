@@ -649,7 +649,9 @@ class TouchTests(PhoneCase, HTTPFixture):
         self.lantern, self.door = assets[ALPHA], assets[BETA]
         hub.request_reviews([
             {'asset_id': self.lantern, 'summary': 'Two shapes for the lantern.', 'question': 'Which one?',
-             'files': [{'path': f'{ALPHA}/Renders/Lantern_with_a_very_long_file_name_{index}.png', 'caption': f'Shape {index}'} for index in (1, 2)],
+             'files': [{'path': f'{ALPHA}/Renders/Lantern_with_a_very_long_file_name_{index}.png', 'caption': caption,
+                        'description': f'The whole story of shape {index}.'}
+                       for index, caption in ((1, 'Shape 1'), (2, 'Shape 2 가나다라 마바사 아자차카 타'))],
              'options': [{'key': 'a', 'label': 'The light one'}, {'key': 'b', 'label': 'The heavy one'}]},
             {'asset_id': self.door, 'summary': 'A door.', 'files': [{'path': f'{BETA}/Renders/Door.png', 'caption': 'Door'}]}])
 
@@ -716,10 +718,18 @@ class TouchTests(PhoneCase, HTTPFixture):
         picture = page.locator('#stage-surface img')
         self.until(page, "document.querySelector('#stage-surface img')?.naturalWidth > 0")
         self.assertIn('width=1440', picture.get_attribute('src'))
+        note = page.locator('#stage-picture-note')
+        self.until(page, "document.querySelector('#stage-picture-note p').textContent === 'The whole story of shape 1.'")
         box = page.locator('#stage-viewport').bounding_box()
         x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
         self.swipe(page, ((x + 100, y), (x - 100, y)))
         self.until(page, "document.querySelector('.request-picture[aria-pressed=true]').textContent.includes('Shape 2')")
+        self.assertEqual(note.inner_text().split(), 'Image 2 / 2 The whole story of shape 2.'.split())
+        self.assertEqual(page.locator('.review-strip .request-picture>span:last-child').evaluate_all('''nodes => nodes.filter(node =>
+          node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight).map(node => node.textContent)'''), [])
+        self.until(page, '''(() => { const card = document.querySelector('.request-picture[aria-pressed=true]'), row = card.parentElement;
+          return card.getBoundingClientRect().left >= row.getBoundingClientRect().left - 1
+            && card.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1; })()''')
         self.until(page, "document.querySelector('#stage-surface img')?.naturalWidth > 0")
         before = picture.bounding_box()['width']
         self.swipe(page, ((x - 30, y), (x - 110, y)), ((x + 30, y), (x + 110, y)))
@@ -862,7 +872,7 @@ class TouchTests(PhoneCase, HTTPFixture):
         self.addCleanup(shutil.rmtree, self.root / folder)
         self.server.hub.catalog(fresh=True)
         self.server.hub.request_reviews([{'asset_id': self.lantern, 'summary': 'Sounds.', 'files': [
-            {'path': f'{folder}/{name}', 'caption': name} for name in ('SM_Lamp_With_A_Long_Name.obj', 'Door.png')]}])
+            {'path': f'{folder}/{name}', 'caption': name[:24]} for name in ('SM_Lamp_With_A_Long_Name.obj', 'Door.png')]}])
         # The narrow one is what a larger system font leaves of a phone.
         for width, height, language in ((280, 700, 'ko'), (360, 780, 'ko'), (390, 844, 'ja'), (412, 891, 'en&theme=christmas'), (820, 1180, 'ko')):
             for view in ('grid', 'list'):
@@ -983,11 +993,6 @@ class TouchTests(PhoneCase, HTTPFixture):
         read('.image-compare-name')
         compare.tap()
         read('#compare .long-choice>span')
-        self.server.hub.request_reviews([{'asset_id': self.door, 'summary': 'A door.', 'files': [
-            {'path': f'{BETA}/Renders/Door.png', 'caption': 'The door, seen from the street on a winter evening'}]}])
-        page.goto(f'http://{NAME}{APP_PATH}')
-        page.locator('.queue-open', has_text='A door.').tap()
-        read('.review-strip .request-picture>span:last-child')
         self.assertEqual(self.problems, [])
 
     def test_what_belongs_to_the_pc_is_not_offered_on_a_phone(self):

@@ -2,6 +2,7 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option,
 import {hubIcon, setIconButton} from './actions-menu.js';
 import {binSize, openSound, readSound, sampleRate, SoundPlayer} from './audio-player.js';
 import {buttonsFor, syncPlayButton} from './review-media.js';
+import {paintPictureNotes} from './review-round.js';
 import {fingers, newChoice, newName, showEnd} from './touch.js';
 
 const $ = id => document.getElementById(id);
@@ -356,6 +357,7 @@ export function makeSoundCompare({fileURL, notify, el, button}) {
   function label(index) {
     const {file} = tracks[index], {name} = lanes[index];
     newName(name, file.name); $prop(name, 'title', file.path); showEnd(newChoice(selects[index]));
+    paintPictureNotes($(`sound-note-${index}`), file.path);
   }
   function load(index) {
     const file = choices.get(selects[index].value);

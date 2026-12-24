@@ -243,6 +243,7 @@
     <main class="center" id="catalog">
       <div id="stage-home" class="stage-home"><section id="stage-frame" class="stage-frame" data-msg-aria-label="live_preview">
         <div id="stage-viewport" class="stage-viewport"><div id="stage-surface" class="preview"><p class="preview-message" data-msg="select_a_folder_or_file"></p></div><div id="stage-overlay" class="stage-overlay"></div></div>
+        <div id="stage-picture-note" class="picture-note" hidden><b></b><p></p></div>
         <div id="stage-tools" class="stage-tools"></div><p id="stage-warning" class="viewer-warning banner" role="status" hidden></p>
       </section></div>
       <section id="review-strip" class="review-strip" data-msg-aria-label="review_files"></section>
@@ -351,6 +352,7 @@
       <div class="studio-sheet" id="studio-sheet" hidden><img id="studio-base" alt="" draggable="false"><canvas id="studio-paint" data-msg-aria-label="markup_layer_at_original_pixel_size"></canvas></div>
       <p id="studio-message" class="studio-message" role="status"></p><span id="studio-cursor" class="studio-cursor" hidden></span>
     </div>
+    <div id="studio-picture-note" class="picture-note" hidden><b></b><p></p></div>
     <footer class="studio-foot">
       <div class="studio-feedback"><span id="studio-guide" data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="studio-pixel"></span><span id="studio-inspection-feedback"></span><span id="studio-status" role="status"></span></div>
       <div class="actions" id="studio-compare"></div>
@@ -363,14 +365,14 @@
   </dialog>
   <dialog id="compare" class="compare" aria-labelledby="compare-title">
     <div class="compare-head"><div><span class="eyebrow" data-msg="image_review"></span><h2 id="compare-title" data-msg="compare_images"></h2></div><div class="segmented" id="compare-mode"><button data-mode="side" aria-pressed="true" data-msg="side_by_side"></button><button data-mode="overlay" aria-pressed="false" data-msg="slider"></button></div><div class="compare-zoom"><button id="zoom-reset" data-msg-aria-label="fit_to_view_2">Fit</button><button id="zoom-actual">100%</button><span id="compare-scale"></span><div class="segmented joined-controls" role="group" data-msg-aria-label="adjust_comparison_zoom"><button id="zoom-out" data-msg-aria-label="zoom_out">−</button><button id="zoom-in" data-msg-aria-label="zoom_in">+</button></div></div><button id="compare-close" class="quiet square" data-msg-aria-label="close_comparison">×</button></div>
-    <div class="compare-choices"><label><b>A</b><span class="long-choice"><span><select id="image-a" data-msg-aria-label="image_a"></select></span></span></label><button id="compare-swap" class="square" data-msg-aria-label="swap_a_and_b" data-msg-title="swap_a_and_b">⇄</button><label><b>B</b><span class="long-choice"><span><select id="image-b" data-msg-aria-label="image_b"></select></span></span></label></div>
+    <div class="compare-choices"><label><b>A</b><span class="long-choice"><span><select id="image-a" data-msg-aria-label="image_a"></select></span></span></label><button id="compare-swap" class="square" data-msg-aria-label="swap_a_and_b" data-msg-title="swap_a_and_b">⇄</button><label><b>B</b><span class="long-choice"><span><select id="image-b" data-msg-aria-label="image_b"></select></span></span></label><div id="compare-note-0" class="picture-note note-a" hidden><b></b><p></p></div><div id="compare-note-1" class="picture-note note-b" hidden><b></b><p></p></div></div>
     <div class="actions image-options" id="compare-inspect"><small>A · <span id="compare-info-0"></span></small><small>B · <span id="compare-info-1"></span></small></div>
     <div class="compare-view" id="compare-view" data-mode="side" tabindex="0"><div class="compare-pane" id="pane-a"><img data-msg-alt="comparison_image_a" draggable="false"><span class="pane-label" data-msg="a_reference"></span></div><div class="compare-pane" id="pane-b"><img data-msg-alt="comparison_image_b" draggable="false"><span class="pane-label" data-msg="b_compare"></span></div><span class="compare-line" aria-hidden="true"></span></div>
     <footer class="compare-foot"><span data-msg="scroll_to_zoom_drag_to_pan_esc"></span><span id="compare-pixel"></span><label id="overlay-control" hidden><span data-msg="split_position"></span> <input id="overlay-range" type="range" min="0" max="100" value="50" data-msg-aria-label="a_b_split_position"></label></footer>
   </dialog>
   <dialog id="sound-compare" class="compare sound-compare" aria-labelledby="sound-compare-title">
     <div class="compare-head"><div><span class="eyebrow" data-msg="sound_review"></span><h2 id="sound-compare-title" data-msg="compare_sounds"></h2></div><button id="sound-compare-close" class="quiet square" data-msg-aria-label="close_comparison">×</button></div>
-    <div class="compare-choices"><label><b>A</b><span class="long-choice"><span><select id="sound-a" data-msg-aria-label="sound_a"></select></span></span></label><button id="sound-swap" class="square" data-msg-aria-label="swap_a_and_b">⇄</button><label><b>B</b><span class="long-choice"><span><select id="sound-b" data-msg-aria-label="sound_b"></select></span></span></label></div>
+    <div class="compare-choices"><label><b>A</b><span class="long-choice"><span><select id="sound-a" data-msg-aria-label="sound_a"></select></span></span></label><button id="sound-swap" class="square" data-msg-aria-label="swap_a_and_b">⇄</button><label><b>B</b><span class="long-choice"><span><select id="sound-b" data-msg-aria-label="sound_b"></select></span></span></label><div id="sound-note-0" class="picture-note note-a" hidden><b></b><p></p></div><div id="sound-note-1" class="picture-note note-b" hidden><b></b><p></p></div></div>
     <div class="sound-lanes" id="sound-lanes"><div class="sound-heads" id="sound-heads"></div></div>
     <div class="stage-tools" id="sound-transport"></div>
     <footer class="compare-foot"><span data-msg="sound_compare_hint"></span></footer>

@@ -3,6 +3,7 @@ import {showVideo} from './review-media.js';
 import {showText} from './media-text.js';
 import {imageInspection} from './image-inspect.js';
 import {canBeSheet, mountFlipbook} from './flipbook.js';
+import {paintPictureNotes} from './review-round.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
 import {touch, smaller, fingers, newName, afar} from './touch.js';
 
@@ -195,6 +196,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   async function show(file, folder, local, detail) {
     const control = file?.kind === 'audio' && tools.contains(document.activeElement) ? document.activeElement : null;
     stop(file?.kind === 'audio'); current = file;
+    paintPictureNotes($('stage-picture-note'), file?.path);
     const id = ticket, valid = () => id === ticket, start = next?.path === file?.path ? next : null;
     if (!file) { describe(folder ? $t('files_3', {p1: catalogLabel(folder.name), p2: folder.file_count}) : $t('select_a_folder_or_file')); return; }
     frame.dataset.kind = file.kind;
@@ -303,7 +305,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
     setView(place) { if (place?.value && place.path === current?.path) lens()?.(place.value); },
     // `show` plays this file once it is open. Returns the way to take that back.
     playNext(path, words) { const mine = next = {path, words}; return () => { if (next === mine) next = null; }; },
-    // Plays the open file from its beginning; `words` may name the model's clip.
+    // Plays the open file from its beginning; one of the `words` may name the model's clip.
     play(words) {
       if (current?.kind === 'audio') audio.select(current, true);
       else if (video) video.play();

@@ -576,7 +576,7 @@ export async function createViewer(fileURL) {
     playing = next; clip.paused = !next; lastFrame = 0;
     controls.playing(next); onplaying(next); paint();
   }
-  // The clip these words name: the longest name that fits, with or without its armature's prefix.
+  // The clip one text names: the longest name that fits, with or without its armature's prefix.
   function clipNamed(words) {
     const text = words.toLocaleLowerCase();
     let found = -1, length = 0;
@@ -665,11 +665,11 @@ export async function createViewer(fileURL) {
       return {position: camera.position.toArray(), target: orbit.target.toArray()};
     },
     toggleClip: () => playback(!playing), hasClip: () => Boolean(clip),
-    // Plays from the start: the clip `words` name, else the one that is chosen.
-    play(words = '') {
+    // Plays from the start: the clip that the first of the `words` to name one names, else the one that is chosen.
+    play(words = []) {
       if (!clip) return;
-      const index = clipNamed(words);
-      if (index >= 0) controls.pickClip(index);
+      const index = words.map(clipNamed).find(found => found >= 0);
+      if (index !== undefined) controls.pickClip(index);
       seek(0); playback(true);
     },
     pause() { if (playing) playback(false); },

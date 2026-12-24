@@ -1,6 +1,7 @@
 import {t as $t, text as $text, prop as $prop, MessageError as $MessageError, errorText} from './i18n.js';
 import {downloadAdjusted, imageInspection, imageTools} from './image-inspect.js';
 import {imageCrop} from './image-crop.js';
+import {paintPictureNotes} from './review-round.js';
 import {setIconButton} from './actions-menu.js';
 import {fingers, newName} from './touch.js';
 
@@ -205,6 +206,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
     resetLayer(); status(); message($t('loading_image'));
     const file = current();
     newName($('title'), file.name); $text($('resolution'), '');
+    paintPictureNotes($('picture-note'), file.path);
     $text($('count'), `${index + 1} / ${files.length}`);
     if (file.blob) objectURL = URL.createObjectURL(file.blob);
     $prop(base, 'alt', file.name); base.src = objectURL ?? fileURL(file.path, file.version);

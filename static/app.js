@@ -11,7 +11,7 @@ import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
-import {isPlaying, lockRound, markPlaying, optionRecommendation, requestCaption, requestPictures, requestRow, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
+import {isPlaying, lockRound, markPlaying, optionRecommendation, paintPictureNotes, requestPictures, requestRow, requestWords, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
 import {answerOptions, reviewResult, settleResult} from './review-result.js';
 import {makeUpdates} from './updates.js';
 import {makePlugins} from './plugins.js';
@@ -377,20 +377,28 @@ let pictureRead, requestRead, reviewOrigin;
 const currentPicture = () => selectedFile?.path;
 function paintReviewPictures() {
   for (const control of document.querySelectorAll('[data-review-picture]')) {
-    pressed(control, control.dataset.reviewPicture === currentPicture());
+    const chosen = control.dataset.reviewPicture === currentPicture(), was = control.getAttribute('aria-pressed') === 'true';
+    pressed(control, chosen);
+    // A card that becomes the chosen one while partly out of its sideways-scrolling row is centred, where a phone's row
+    // also snaps. Only the row moves.
+    if (chosen && !was && control.matches('#review-strip .request-picture')) {
+      const card = control.getBoundingClientRect(), row = control.parentElement;
+      const {left, right} = row.getBoundingClientRect();
+      if (card.left < left || card.right > right) row.scrollLeft += (card.left + card.right - left - right) / 2;
+    }
   }
 }
 
 // In a review, opening a file also plays it, and opening the one that plays stops it.
-async function openPlaying(path, caption, open) {
+async function openPlaying(path, words, open) {
   if (isPlaying(path)) { stage.pause(); return; }
-  const forget = stage.playNext(path, caption);
+  const forget = stage.playNext(path, words);
   try { return await open(); }
   finally { forget(); }
 }
-async function openReviewPicture(id, fallback, path, caption) {
+async function openReviewPicture(id, fallback, path, words) {
   pictureRead?.abort();
-  return openPlaying(path, caption, () => openPicture(id, fallback, path, caption));
+  return openPlaying(path, words, () => openPicture(id, fallback, path, words));
 }
 const readPicture = (path, options) => api('/api/review-picture?' + new URLSearchParams({path}), options);
 // Puts another file on the stage; the asset under review stays the same.
@@ -400,7 +408,7 @@ function showPicture(file) {
   currentRead = stage.show(file, null, browser.current(), Promise.resolve(file.asset_id === detail?.id ? detail : null));
   return currentRead;
 }
-async function openPicture(id, fallback, path, caption) {
+async function openPicture(id, fallback, path, words) {
   const {signal} = pictureRead = new AbortController();
   try {
     const file = await readPicture(path, {signal});
@@ -415,7 +423,7 @@ async function openPicture(id, fallback, path, caption) {
     if (!reviewing && (selectedId !== id || file.asset_id !== id)) {
       await jumpToAsset(file.asset_id, path);
     } else if (currentPicture() !== path) await showPicture(file);
-    else stage.play(caption);
+    else stage.play(words);
     return file;
   } catch (error) {
     if (!signal.aborted) notify(errorText(error), true);
@@ -513,8 +521,11 @@ const reviewMode = {
 
 function inspectorPictures(data) {
   return files => requestPictures({el, button, fileURL, current: currentPicture,
-    open: (path, caption) => openReviewPicture(data.id, files?.[0]?.path, path, caption)}, files);
+    open: (path, words) => openReviewPicture(data.id, files?.[0]?.path, path, words)}, files);
 }
+// A request painted or taken away changes what the previews may say about their files.
+const noteWatcher = new MutationObserver(() => paintPictureNotes());
+for (const id of ['review-strip', 'inspector-review']) noteWatcher.observe($(id), {childList: true, subtree: true});
 
 function updateDelivery() {
   for (const [kind, id] of Object.entries(delivery)) $(id).disabled = !deliveryAvailable(kind);
@@ -735,8 +746,8 @@ const browser = makeBrowser({el, button, pressed, api, notify, fileURL,
   onTravel: () => mobile.travelled(),
   onOpen(file, open) {
     mobile.openFile();
-    const caption = requestCaption(file.path);
-    return caption === undefined ? open() : openPlaying(file.path, caption, open);
+    const words = requestWords(file.path);
+    return words ? openPlaying(file.path, words, open) : open();
   },
   onAudition(file) { stage.video()?.pause(); audio.audition(file); },
   watch: actionRegistry.watch, modelContext, preference, statuses});

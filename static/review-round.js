@@ -1,4 +1,4 @@
-import {t as $t, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
+import {t as $t, text as $text, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
 import {hubIcon} from './actions-menu.js';
 import {answerOptions, decisionText, noteText} from './review-result.js';
 
@@ -182,15 +182,41 @@ export function requestRow(number, target, current) {
     ?? lists.find(({rows}) => rows.some(row => row.dataset.reviewPicture === current)) ?? lists[0];
   return list?.rows[number - 1];
 }
+// A card's texts, the summary first: a model's clip is named in one of them.
+const cardWords = ({caption, description}) => [caption, description];
 // What a request on screen says about this file, or nothing when none lists it.
-export function requestCaption(path) {
-  return requestLists().flatMap(({rows}) => rows).find(row => row.dataset.reviewPicture === path)?.dataset.caption;
+export function requestWords(path) {
+  const row = requestLists().flatMap(({rows}) => rows).find(row => row.dataset.reviewPicture === path);
+  return row && cardWords(row.dataset);
+}
+
+/* What a preview says about its file while the request being answered lists it: the number among the request's files and
+   the full explanation. That request is the strip of the review mode, otherwise the one in the answer form. Each such
+   place is a `.picture-note`. With a `node`, `path` is the file it shows from now on; without one, all are painted again
+   because the request changed. */
+export function paintPictureNotes(node, path) {
+  if (node) node.dataset.notePath = path ?? '';
+  const rows = [...document.querySelectorAll(document.getElementById('workspace').dataset.mode === 'review'
+    ? '#review-strip [data-review-picture]' : '#review-panel>.review-request [data-review-picture]')];
+  for (const note of node ? [node] : document.querySelectorAll('.picture-note')) {
+    const at = rows.findIndex(row => row.dataset.reviewPicture === note.dataset.notePath);
+    note.hidden = at < 0;
+    if (at < 0) continue;
+    const [place, words] = note.children, file = note.dataset.notePath, total = rows.length;
+    const {description} = rows[at].dataset, key = `${at}/${total} ${file}`;
+    // Painting what is already there would scroll a long explanation back to its start.
+    if (note.dataset.noteKey === key && words.textContent === description) continue;
+    note.dataset.noteKey = key;
+    $text(place, $live(() => `${requestFileLabel(file, at + 1)} / ${total}`));
+    words.textContent = description;
+    note.scrollTop = 0;
+  }
 }
 
 export function requestPictures({el, button, open, current, fileURL}, files = []) {
   const references = pictureReferences(files);
   const byPath = new Map(files.map(({path}, index) => [path, requestFileLabel(path, index + 1)]));
-  const captions = new Map(files.map(({path, caption}) => [path, caption]));
+  const words = new Map(files.map(file => [file.path, cardWords(file)]));
   function text(tag, className, value, linkedOnly = false) {
     const parts = [...references(value)];
     if (linkedOnly && !parts.some(part => part.path)) return null;
@@ -213,7 +239,7 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
       link.href = location.pathname + '?' + new URLSearchParams({folder: part.path.split('/').slice(0, -1).join('/'), file: part.path});
       link.onclick = event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault(); open(part.path, captions.get(part.path));
+        event.preventDefault(); open(part.path, words.get(part.path));
       };
       linkPicture(link, part.path);
       parent.append(link);
@@ -224,9 +250,9 @@ export function requestPictures({el, button, open, current, fileURL}, files = []
     if (!files.length) return null;
     const node = el('div', 'request-pictures');
     node.setAttribute('role', 'group'); $attr(node, 'aria-label', $t('review_files'));
-    for (const {path, caption} of files) {
-      const control = button('', () => open(path, caption), 'request-picture');
-      control.dataset.reviewPicture = path; control.dataset.caption = caption ?? '';
+    for (const {path, caption, description} of files) {
+      const control = button('', () => open(path, words.get(path)), 'request-picture');
+      Object.assign(control.dataset, {reviewPicture: path, caption, description});
       control.setAttribute('aria-pressed', String(current() === path));
       $prop(control, 'title', path);
       control.append(fileThumb({el, fileURL}, path), el('b', '', byPath.get(path)), el('span', '', caption || basename(path)));

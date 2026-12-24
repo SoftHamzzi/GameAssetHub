@@ -13,7 +13,7 @@ from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
 from hub_i18n import korean
 from hub_update import version
 from review_rounds import public_review
-from server import (Hub, MAX_CAPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
+from server import (Hub, MAX_CAPTION, MAX_DESCRIPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
                     STATUSES, TASTE_LOG, choice_for, review_counts, review_fields, taste_folder)
 
 VERSIONS = ('2025-03-26', '2024-11-05')
@@ -42,12 +42,17 @@ ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-r
 REQUEST_FIELDS = {
     'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
     'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
-             'description': 'Single-file form of files, with no caption. Use only one of file and files.'},
+             'description': 'Single-file form of files, with no caption or description. Use only one of file and files.'},
     'files': dict(type='array', maxItems=MAX_REQUEST_FILES,
-                  description='Ordered files within this asset (project-relative paths); the first is the preferred preview.',
-                  items=dict(type='object', required=['path', 'caption'], additionalProperties=False,
-                             properties=dict(path=string(minLength=1, maxLength=4096),
-                                             caption=string(maxLength=MAX_CAPTION, description='One-line caption.')))),
+                  description='Ordered files within this asset (project-relative paths); the first is the preferred preview. '
+                              'Each has a short caption for its card and a description for its preview.',
+                  items=dict(type='object', required=['path', 'caption'], additionalProperties=False, properties=dict(
+                      path=string(minLength=1, maxLength=4096),
+                      caption=string(maxLength=MAX_CAPTION, description=f'Summary for the card: one line of up to {MAX_CAPTION} '
+                                                                        'characters. Put everything else in description.'),
+                      description=string(default='', maxLength=MAX_DESCRIPTION, description=(
+                          f'Full explanation, up to {MAX_DESCRIPTION} characters, shown in the preview with the number '
+                          'of the file.'))))),
     'question': string(maxLength=2000, description='Optional question for the reviewer. Ask what to choose or what to '
                                                    'change. Ask why only when get_hub_status returns taste_enabled true: '
                                                    'otherwise the form has no place for a reason.'),

@@ -60,7 +60,8 @@ CHOICE_FIELDS = ('picked', 'other', 'reason', 'option_notes', 'other_checked', '
 REQUEST_CHOICE_FIELDS = ('question', 'options', 'recommended')
 REQUEST_FILE_FIELDS = ('file', 'files')
 MAX_REQUEST_FILES = 32
-MAX_CAPTION = 240
+MAX_CAPTION = 24
+MAX_DESCRIPTION = 600
 OPTION_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
@@ -423,18 +424,21 @@ def validate_request_files(entry, asset, resolve_ref):
         files = [{'path': file, 'caption': ''}]
     if files is None:
         return []
+    # `caption` is the line on the file's card, `description` what the preview says about it.
     if not isinstance(files, list) or len(files) > MAX_REQUEST_FILES:
         raise HubError(400, msg('specify_no_more_than_review_files', p1=MAX_REQUEST_FILES))
     registered = {os.path.normcase(f['path']): f['path'] for f in asset.files}
     frames, seen = [], set()
     for item in files:
-        if not isinstance(item, dict) or item.keys() != {'path', 'caption'}:
-            raise HubError(400, msg('enter_a_path_and_description_for_each'))
-        path, caption = item['path'], item['caption']
+        if not isinstance(item, dict) or not {'path', 'caption'} <= item.keys() <= {'path', 'caption', 'description'}:
+            raise HubError(400, msg('enter_a_path_and_caption_for_each'))
+        path, caption, description = item['path'], item['caption'], item.get('description', '')
         if not isinstance(path, str) or not path.strip() or len(path) > 4096:
             raise HubError(400, msg('check_the_review_file_path'))
         if not isinstance(caption, str) or len(caption) > MAX_CAPTION or caption and caption.splitlines() != [caption]:
-            raise HubError(400, msg('use_one_line_of_up_to_characters', p1=MAX_CAPTION))
+            raise HubError(400, msg('keep_the_caption_to_one_short_line', p1=MAX_CAPTION))
+        if not isinstance(description, str) or len(description) > MAX_DESCRIPTION:
+            raise HubError(400, msg('use_up_to_characters_for_the_description', p1=MAX_DESCRIPTION))
         if resolve_ref:
             key = resolve_ref(path)
         else:
@@ -445,7 +449,7 @@ def validate_request_files(entry, asset, resolve_ref):
         if canonical in seen:
             raise HubError(400, msg('review_file_listed_twice', p1=path))
         seen.add(canonical)
-        frames.append(dict(path=canonical, caption=caption.strip()))
+        frames.append(dict(path=canonical, caption=caption.strip(), description=description.strip()))
     return frames
 
 

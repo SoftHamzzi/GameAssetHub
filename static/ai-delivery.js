@@ -324,7 +324,7 @@ export function makeAIDelivery({
     card.append(head);
     const choice = row.choice, files = row.request_files;
     const view = requestPictures({el, button, fileURL, current: currentPicture,
-      open: (path, caption) => openReviewPicture(row.asset_id, files[0]?.path, path, caption)}, files);
+      open: (path, words) => openReviewPicture(row.asset_id, files[0]?.path, path, words)}, files);
     const request = view.request({summary: row.request_summary, question: choice?.question});
     if (request) card.append(request);
     if (choice) {

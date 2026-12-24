@@ -1,6 +1,7 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
   MessageError as $MessageError, errorText, number, numberFormat} from './i18n.js';
 import {imageInspection, imageTools} from './image-inspect.js';
+import {paintPictureNotes} from './review-round.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
 import {setIconButton} from './actions-menu.js';
 import {fingers, newChoice, newName, showEnd} from './touch.js';
@@ -157,6 +158,7 @@ export function makeCompare(fileURL, notify, el, button, sounds) {
       inspectors[i].clear(); sheets[i].hidden = true; showEnd(newChoice(select));
       const file = choices.get(select.value);
       images[i].src = fileURL(file.path, file.version);
+      paintPictureNotes($(`compare-note-${i}`), file.path);
     };
     images[i].onload = () => {
       if (!dialog.open) return;

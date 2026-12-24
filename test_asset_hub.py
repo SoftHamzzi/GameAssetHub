@@ -3654,10 +3654,11 @@ class PreviewBrowser(HTTPFixture):
         fixture(self.root, still, png((80, 128, 240)))
         fixture(self.root, spark, effect_recording(loop=True))
         self.get('/api/assets')
-        captions = ('낮은 소리', '높은 소리', 'Walk 동작', '', '')
+        captions = ('낮은 소리', '높은 소리', '움직임', '', '')
+        descriptions = ('', '', '걷는 Walk 동작이에요.', '', '')
         self.request('/api/review-inbox', 'POST', dict(items=[dict(
             asset_id='Props/Alpha', summary='One.wav 와 비교', question='어느 쪽?',
-            files=[dict(path=path, caption=caption) for path, caption in zip(paths, captions)],
+            files=[dict(path=path, caption=caption, description=text) for path, caption, text in zip(paths, captions, descriptions)],
             options=[dict(key='A', label='Two.wav'), dict(key='B', label='다시')])]))
         page = self.page
         self.open_preview(still)
@@ -3689,7 +3690,7 @@ class PreviewBrowser(HTTPFixture):
         playing(two)
         self.assertLess(seconds(), 1.2)
 
-        # A model plays the clip its caption names, an effect its recording, and a picture silences both.
+        # A model plays the clip its caption or description names, an effect its recording, and a picture silences both.
         row(move).click()
         playing(move)
         expect(stops).to_have_count(1)
@@ -3725,14 +3726,90 @@ class PreviewBrowser(HTTPFixture):
         expect(strip.locator('[data-playing]')).to_have_count(0)
         row(one, strip).click()
         playing(one, strip)
+        number = page.locator('#stage-picture-note b')
+        expect(number).to_have_text('소리 1 / 5')
         page.keyboard.press('2')
         playing(two, strip)
+        expect(number).to_have_text('소리 2 / 5')
         # The arrow keys on the sound step through the request, not through the folder behind it.
         page.locator('#stage-surface .wave-scroll').focus()
         page.keyboard.press('ArrowUp')
         playing(one, strip)
         row(one, strip).click()
         expect(strip.locator('[data-playing]')).to_have_count(0)
+        self.assertEqual(self.errors, [])
+
+    def test_previews_say_which_picture_they_show_and_cards_keep_their_words(self):
+        from playwright.sync_api import expect
+
+        paths = [f'{ALPHA}/Renders/{name}.png' for name in ('Front', 'Side', 'Back')]
+        outside = f'{BETA}/Renders/Other.png'
+        for index, path in enumerate([*paths, outside]):
+            fixture(self.root, path, png((80 * index, 128, 240), dimensions=(32, 32)))
+        self.get('/api/assets')
+        captions = ('가나다라마바사아자차카타파하거너더러머버서어저', '옆면', '뒷면')
+        descriptions = ('정면이에요.', '아주 긴 설명이에요. ' * 40, '')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id='Props/Alpha', summary=f'[[image:{paths[2]}]] 와 [[image:{outside}]]', question='어느 쪽?',
+            files=[dict(path=path, caption=caption, description=text)
+                   for path, caption, text in zip(paths, captions, descriptions)])]))
+        page = self.page
+        note, studio = page.locator('#stage-picture-note'), page.locator('#studio-picture-note')
+        says = lambda where, number, text: (expect(where.locator('b')).to_have_text(f'그림 {number} / 3'),
+                                            expect(where.locator('p')).to_have_text(text.strip()))
+        clipped = '''nodes => nodes.filter(node => node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth
+          || getComputedStyle(node).textOverflow === 'ellipsis').map(node => node.textContent)'''
+
+        # The request in the answer form of the library.
+        self.open_preview(paths[0])
+        page.locator('#review-tab').click()
+        form = page.locator('#review-panel')
+        says(note, 1, descriptions[0])
+        form.locator('.request-picture').nth(1).click()
+        says(note, 2, descriptions[1])
+        form.locator('.review-prose').get_by_role('link', name='그림 3').click()
+        says(note, 3, descriptions[2])
+        form.locator('.review-prose').get_by_role('link', name='Other.png').click()
+        expect(page.locator('#stage-surface img')).to_have_attribute('alt', 'Other.png')
+        expect(note).to_be_hidden()
+
+        # The strip of the review mode, where a long explanation scrolls in its own place.
+        page.locator('#pending').click()
+        strip = page.locator('#review-strip')
+        says(note, 1, descriptions[0])
+        answer = page.locator('#inspector').bounding_box()
+        strip.locator('.request-picture').nth(1).click()
+        says(note, 2, descriptions[1])
+        for width in (1600, 1280):
+            page.set_viewport_size({'width': width, 'height': 900})
+            self.assertEqual(strip.locator('.request-picture>span:last-child').evaluate_all(clipped), [])
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        picture, words = page.locator('#stage-viewport').bounding_box(), note.bounding_box()
+        self.assertLessEqual(picture['y'] + picture['height'], words['y'] + 1)
+        self.assertGreater(note.evaluate('node => node.scrollHeight'), note.evaluate('node => node.clientHeight'))
+        self.assertEqual(page.locator('#inspector').bounding_box(), answer)
+
+        # The image studio steps through the pictures with its own arrows.
+        page.locator('#stage-overlay [data-action=large]').click()
+        says(studio, 2, descriptions[1])
+        page.keyboard.press('ArrowRight')
+        expect(studio.locator('b')).not_to_have_text('그림 2 / 3')
+        page.keyboard.press('ArrowLeft')
+        says(studio, 2, descriptions[1])
+        page.locator('#studio-close').click()
+
+        # A comparison says it for both of its pictures.
+        compare = page.locator('#stage-tools .image-compare-control>button').first
+        compare.click()
+        strip.locator('.request-picture').nth(2).click()
+        compare.click()
+        first, second = page.locator('#compare-note-0'), page.locator('#compare-note-1')
+        says(first, 2, descriptions[1])
+        says(second, 3, descriptions[2])
+        page.locator('#compare-swap').click()
+        says(first, 3, descriptions[2])
+        page.locator('#image-a').select_option(paths[0])
+        says(first, 1, descriptions[0])
         self.assertEqual(self.errors, [])
 
     def test_picture_links_and_inbox_keep_unsaved_form_text(self):
@@ -6323,7 +6400,7 @@ class AIIntegration(HTTPFixture):
             self.assertEqual([r['asset_id'] for r in rows], [self.beta, self.alpha])
             # The delivered tab links picture references, so each row carries what was asked.
             self.assertEqual([(r['request_summary'], r['request_files']) for r in rows],
-                             [('확인 부탁', [dict(path=picture, caption='')]), ('', [])])
+                             [('확인 부탁', [dict(path=picture, caption='', description='')]), ('', [])])
             self.assertFalse(self.get('/api/review-queue')['items'])
             resend = dict(status='all', resend_at=rows[1]['sent_at'], asset_ids=[self.alpha], target_id='21')
             self.assertEqual(self.deliver(**resend)['sent_count'], 1)
@@ -6657,11 +6734,13 @@ class AIIntegration(HTTPFixture):
         single, multiple, detail = mcp_exchange(command, [
             mcp_call(1, 'request_asset_review', asset_id_or_path=self.alpha, file=paths[0]),
             mcp_call(2, 'request_asset_review', items=[dict(asset_id_or_path=self.alpha, files=[
-                dict(path=path, caption=f'검토 각도 {index}') for index, path in enumerate(reversed(paths), 1)])]),
+                dict(path=path, caption=f'검토 각도 {index}', **({'description': '첫 줄\n둘째 줄'} if index == 1 else {}))
+                for index, path in enumerate(reversed(paths), 1)])]),
             mcp_call(3, 'get_asset_review', asset_id_or_path=self.alpha),
         ])
-        old_files = [dict(path=paths[0], caption='')]
-        new_files = [dict(path=path, caption=f'검토 각도 {index}') for index, path in enumerate(reversed(paths), 1)]
+        old_files = [dict(path=paths[0], caption='', description='')]
+        new_files = [dict(path=path, caption=f'검토 각도 {index}', description='첫 줄\n둘째 줄' if index == 1 else '')
+                     for index, path in enumerate(reversed(paths), 1)]
         self.assertEqual(mcp_result(single)['queued'][0]['files'], old_files)
         self.assertEqual(mcp_result(multiple)['queued'][0]['files'], new_files)
         review = mcp_result(detail)['review']
@@ -6679,11 +6758,37 @@ class AIIntegration(HTTPFixture):
             (400, dict(files=[dict(path=f'{BETA}/Renders/Beta.png', caption='확인')])),
             (400, dict(files=[dict(path=image, caption='확인\n각도')])),
             (400, dict(file=image, files=[dict(path=image, caption='확인')])),
+            (400, dict(files=[dict(path=image, description='확인')])),
+            (400, dict(files=[dict(path=image, caption='확인', note='확인')])),
+            (400, dict(files=[dict(path=image, caption='확인', description='가' * 601)])),
         ]
         for status, fields in invalid:
             with self.subTest(fields=fields):
                 self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, **fields)]), expected=status)
+        refused, _ = self.request('/api/review-inbox', 'POST', dict(items=[dict(
+            asset_id=self.alpha, files=[dict(path=image, caption='가' * 25)])]), expected=400)
+        self.assertEqual(refused['error']['id'], 'keep_the_caption_to_one_short_line')
         self.assertEqual(self.get('/api/review-inbox', scope='waiting')['items'], [])
+        longest = dict(path=image, caption='가' * 24, description='나' * 600)
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, files=[longest])]))
+        inbox, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual(inbox['request_files'], [longest])
+
+    def test_a_round_stored_with_one_long_caption_reads_it_as_the_description_too(self):
+        image = f'{ALPHA}/Renders/Front.png'
+        fixture(self.root, image, png((20, 40, 60)))
+        self.get('/api/assets')
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, file=image)]))
+        store = self.root / STORE
+        reviews = read_json(store)
+        long = '예전에는 카드와 미리보기가 같이 쓰던 긴 설명 한 줄이 그대로 저장돼 있어요.'
+        for record in reviews.values():
+            record['review_request']['files'] = [dict(path=image, caption=long)]
+        store.write_text(json.dumps(reviews, ensure_ascii=False), encoding='utf-8')
+        before = store.read_bytes()
+        inbox, = self.get('/api/review-inbox', scope='waiting')['items']
+        self.assertEqual(inbox['request_files'], [dict(path=image, caption=long, description=long)])
+        self.assertEqual(store.read_bytes(), before)
 
     def test_structured_review_round_trip_and_single_append(self):
         config = fixture(self.root, 'hub_config.json', FIXTURE_CONFIG)

@@ -344,7 +344,7 @@ Do not ask for a reason unless `get_hub_status` returns `config.taste_enabled` a
 
 `request_asset_review` accepts optional `question`, `options` (2–8 `{key, label}` entries with unique short keys such as `A`, `B`, `C`; `other` is reserved), and `recommended` (an array of option keys; a single key is also accepted, and `null` means none). Choosing an option means it is approved. Give an option `"result": "changes"` when choosing it means "none of these, redo it"; the key `none` means that by itself. Supply them on the single-asset call or separately in each `items` entry.
 
-Use `files` to add up to 32 ordered `{path, caption}` entries from the reviewed asset. Use the exact project-relative path and a one-line caption (up to 240 characters, or `""`). Opening the request shows the first listed file. `file` still works as the single-entry form without a caption; don't send both. Each round keeps its own list.
+Use `files` to add up to 32 ordered `{path, caption, description}` entries from the reviewed asset. Use the exact project-relative path. `caption` is the summary on the file's card: one line of up to 24 characters, or `""`. `description` is the full explanation, up to 600 characters, shown with the file's number (**Image 3 / 8**) wherever the file is previewed while the request is open; it may be left out. A longer caption is refused: put the rest in `description`. Opening the request shows the first listed file. `file` still works as the single-entry form without these texts; don't send both. Each round keeps its own list. Rounds stored before 1.4.1 had one long caption, which the preview shows as the description.
 
 In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/FILE.png]]` for a preview link to an existing catalog file, even in another asset or an earlier round. Use `/` between folders. A bare filename links when it uniquely matches one of the request's `files` entries. Links point to the file at that path, not a frozen copy of its pixels. These links are separate from the reviewer's `#1` attachment references.
 
@@ -352,8 +352,10 @@ In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/
 {
   "asset_id_or_path": "Props/Lantern",
   "files": [
-    {"path": "Assets/Props/Lantern/LanternFront.png", "caption": "Front with amber glass"},
-    {"path": "Assets/Props/Lantern/LanternSide.png", "caption": "Side with handle bracket"}
+    {"path": "Assets/Props/Lantern/LanternFront.png", "caption": "Front, amber glass",
+     "description": "The front of the lantern. The amber glass is new; the frame is the same as last round."},
+    {"path": "Assets/Props/Lantern/LanternSide.png", "caption": "Side, handle bracket",
+     "description": "Seen from the side, to judge whether the handle bracket is thick enough."}
   ],
   "summary": "Review LanternFront.png next to [[image:Assets/Props/Crate/CrateSide.png]].",
   "question": "Does the handle read from the side?",

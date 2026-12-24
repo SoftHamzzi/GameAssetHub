@@ -331,7 +331,7 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 `request_asset_review`는 `question`(질문), `options`(서로 다른 짧은 키 `A`, `B`, `C` 등을 담은 `{key, label}` 2~8개, `other`는 기타용), `recommended`(추천하는 키 배열, 키 하나도 허용, `null`은 추천 없음)를 선택적으로 받습니다. 선택지를 고르면 승인이라는 뜻입니다. 고르는 것이 '모두 아니니 다시'라는 뜻이면 그 선택지에 `"result": "changes"`를 넣습니다. 키가 `none`이면 넣지 않아도 그렇게 처리합니다. 에셋 하나를 요청할 때나 `items` 안의 각 항목에 넣을 수 있습니다.
 
-`files`에는 검토할 에셋의 파일을 `{path, caption}`으로 최대 32개까지 순서대로 넣습니다. 프로젝트 기준 상대 경로를 정확히 쓰고, 설명은 한 줄(240자 이내, 없으면 `""`)로 적습니다. 요청을 열면 목록의 첫 파일이 보입니다. `file`은 설명 없는 한 개짜리 형식으로 계속 쓸 수 있지만 둘을 함께 보내지는 마세요. 목록은 판마다 따로 남습니다.
+`files`에는 검토할 에셋의 파일을 `{path, caption, description}`으로 최대 32개까지 순서대로 넣습니다. 프로젝트 기준 상대 경로를 정확히 쓰세요. `caption`은 파일 카드에 붙는 요약으로 한 줄, 24자 이내(없으면 `""`)입니다. `description`은 상세 설명(600자 이내, 생략 가능)이며, 요청이 열려 있는 동안 그 파일을 미리 보면 몇 번째인지(**그림 3 / 8**)와 함께 뜹니다. 요약이 24자를 넘으면 거절하니 나머지는 `description`에 넣으세요. 요청을 열면 목록의 첫 파일이 보입니다. `file`은 이 글 없이 한 개만 넣는 형식으로 계속 쓸 수 있지만 둘을 함께 보내지는 마세요. 목록은 판마다 따로 남습니다. 1.4.1 전에 저장한 판은 긴 설명 하나만 있어서, 미리보기에서 그 글을 상세 설명으로 보여 줍니다.
 
 `summary`, `question`, 선택지 `label`에 `[[image:PROJECT/RELATIVE/FILE.png]]`를 쓰면 카탈로그에 있는 파일의 미리보기 링크가 됩니다. 다른 에셋이나 이전 판의 파일도 가리킬 수 있습니다. 폴더는 `/`로 구분하세요. 파일 이름만 적어도 요청의 `files` 항목 하나와 겹치지 않게 맞으면 링크가 됩니다. 링크는 그 경로의 파일을 가리킬 뿐, 그때의 그림을 따로 보관하지 않습니다. 검수자가 쓰는 `#1` 첨부 번호와는 별개입니다.
 
@@ -339,8 +339,10 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 {
   "asset_id_or_path": "Props/Lantern",
   "files": [
-    {"path": "Assets/Props/Lantern/LanternFront.png", "caption": "호박색 유리가 보이는 정면"},
-    {"path": "Assets/Props/Lantern/LanternSide.png", "caption": "손잡이 받침이 보이는 옆면"}
+    {"path": "Assets/Props/Lantern/LanternFront.png", "caption": "정면, 호박색 유리",
+     "description": "랜턴 정면이에요. 호박색 유리는 새로 넣었고 틀은 지난 판과 같아요."},
+    {"path": "Assets/Props/Lantern/LanternSide.png", "caption": "옆면, 손잡이 받침",
+     "description": "옆에서 본 모습이에요. 손잡이 받침 두께가 충분한지 봐 주세요."}
   ],
   "summary": "LanternFront.png를 [[image:Assets/Props/Crate/CrateSide.png]]와 같이 봐 주세요.",
   "question": "옆에서 봤을 때 손잡이가 잘 보이나요?",

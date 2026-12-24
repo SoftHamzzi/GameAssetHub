@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.1] - 2026-12-24
+
+- **The text on a review picture card is never cut off.** A request now gives each file a short `caption` for its card (one line, up to 24 characters) and a full `description` (up to 600 characters). Cards grow to fit and no longer end in an ellipsis, and the card of the picture you switch to scrolls wholly into view.
+- **The preview says which picture it is.** While a request is open, the preview of one of its files shows the number, such as **Image 3 / 8**, and the description. It follows every change of picture, also in the enlarged view, the image studio and a comparison, never covers the picture, and scrolls when the text is long.
+- For AI clients: `request_asset_review` refuses a caption longer than 24 characters; put the rest in `description`. Reviews stored before this show their long caption as the description.
+
 ## [1.4.0] - 2026-12-24
 
 - **Notifications for review requests.** Turn on **Settings → App and phone → Notify this device of review requests** on a phone, tablet or computer, and it tells you when an AI asks for a review, even while the hub's page is closed. Tapping it opens **Reviews**. Each device has its own switch, off at first, with a test button and a list where any device can be removed. [How to turn it on](README.md#review-notifications).

@@ -55,14 +55,13 @@ input[type=range] {height:44px}
   :root {--soften:more linear both;--cut:clip}
 }
 #touch-title,.breadcrumb,.tile-lines strong,.tile-lines strong>span:first-child,.tile-parent,.tree-name,.organization-list button,.queue-text strong,.review-strip>button strong,
-.crumb-pill,.review-strip .request-picture>span:last-child,.image-compare-name,.sound-facts strong,.sound-facts span,.sound-head strong,.uv-slot>span,.studio-identity h2,.long-choice>span {
+.crumb-pill,.image-compare-name,.sound-facts strong,.sound-facts span,.sound-head strong,.uv-slot>span,.studio-identity h2,.long-choice>span {
   --soft:linear-gradient(to right,#0000,#000 var(--more-before),#000 calc(100% - var(--room,0px) - var(--more-after)),#0000 calc(100% - var(--room,0px)));
   overflow:auto hidden;overscroll-behavior-x:contain;touch-action:pan-x pan-y;scrollbar-width:none;white-space:nowrap;text-overflow:var(--cut);
   mask-image:var(--soft);animation:var(--soften);animation-timeline:scroll(self inline)
 }
 /* These lie in a row that slides too: at the end of the name the next drag moves the row. */
-.image-compare-name,.review-strip .request-picture>span:last-child {overscroll-behavior-x:auto}
-.review-strip .request-picture>span:last-child {display:block}
+.image-compare-name {overscroll-behavior-x:auto}
 /* A list of long names shows the chosen one the same way. Its arrow stays in place while the name moves behind it.
    Browsers make a list as wide as its longest name, so an unseen copy of the chosen one (newChoice) sets the width. */
 .long-choice.long-choice {position:relative;display:flex;min-width:0;border:1px solid var(--border);border-radius:6px;background:var(--panel-elevated)}
@@ -166,6 +165,7 @@ input.batch-checkbox {top:0;left:0;width:44px;height:44px;appearance:none;border
 .ai-deliver-actions>button {flex:1 1 auto;justify-content:center;min-height:48px}
 .review-strip .request-pictures {scroll-snap-type:x proximity;overscroll-behavior-x:contain}
 .review-strip .request-picture {scroll-snap-align:center}
+.picture-note {font-size:13px}
 .review-choice-options label {align-items:center;gap:11px;min-height:44px;padding-block:4px;font-size:15px}
 .review-note-link {align-items:center;padding-left:33px}
 .review-buttons {gap:8px}

@@ -117,10 +117,11 @@ def decision(status, choice):
 
 
 def request_files(request):
-    """Read old single-file rounds without rewriting the review store."""
+    """Read old rounds without rewriting the review store: a round may name a single file, and one stored before cards and
+    preview had their own texts has one long caption, which is its description too."""
     if 'files' in request:
-        return request['files']
-    return [{'path': path, 'caption': ''}] if (path := request.get('file')) else []
+        return [{'description': item['caption'], **item} for item in request['files']]
+    return [{'path': path, 'caption': '', 'description': ''}] if (path := request.get('file')) else []
 
 
 def request_focus(request):
