@@ -147,6 +147,8 @@ class ProviderAnswer(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.asked.append((f'https://{self.headers["Host"]}{self.path}', dict(self.headers.items()), body))
         status, headers = self.server.answers.popleft() if self.server.answers else (201, {})
+        if callable(status):
+            status = status(self)  # Something that happens while the hub waits for this answer.
         if status is None:
             return self.connection.close()
         self.send_response(status)
@@ -192,6 +194,12 @@ class NotifyCase(PhoneCase, HTTPFixture):
         if (OPENSSL and sys.platform != 'win32'):
             self.hub.notifier.signer = OpensslSigner(OPENSSL)  # The test's own PATH holds only a fake Tailscale.
         self.look = self.hub.notifier.look
+
+    def push_test(self, endpoint=CHROME + 'one', expected=200):
+        return self.request('/api/notifications/test', 'POST', {'endpoint': endpoint}, expected=expected)[0]
+
+    def device(self, name='Phone'):
+        return next(item for item in self.get('/api/notifications')['devices'] if item['name'] == name)
 
     def approve(self, on=True):
         """Phone access as its own tests check it, without asking Tailscale."""
@@ -330,6 +338,108 @@ class SendingTests(NotifyCase):
             self.look(10_000 + later)
             self.assertEqual(self.woken(), [])
 
+    def test_a_restart_does_not_lose_a_notice_that_was_not_delivered_yet(self):
+        self.turn_on()
+        self.turn_on(EDGE + 'pc', 'PC')
+        self.provider.answers.append((503, {}))
+        self.ask()
+        self.look(1)
+        self.assertEqual(len(self.woken()), 2)
+        self.start()
+        self.look(10)
+        self.assertEqual(self.woken(), [CHROME + 'one'])  # Only the one that was refused.
+        self.start()
+        self.look(20)
+        self.assertEqual(self.woken(), [])
+
+    def test_a_removal_while_a_push_is_under_way_harms_nobody(self):
+        notifier, send = self.hub.notifier, self.hub.notifier.send
+        for endpoint in (CHROME + 'one', EDGE + 'pc'):
+            self.turn_on(endpoint, endpoint[-2:])
+
+        def removed_first(device, *more):
+            if notifier.kept['devices'].get(device, {}).get('name') == 'ne':
+                notifier.remove(device)
+            return send(device, *more)
+
+        self.ask()
+        with patch.object(notifier, 'send', removed_first):
+            self.look(1)
+        self.assertEqual(self.woken(), [EDGE + 'pc'])
+        # Its service says that it ended, but the device has registered again in the meantime.
+        old = self.turn_on()['devices'][-1]['id']
+
+        def again(_):
+            notifier.remove(old)
+            notifier.add({'endpoint': CHROME + 'one', 'name': 'Again'}, None)
+            return 410
+
+        self.provider.answers.extend([(201, {}), (again, {})])
+        self.ask()
+        self.look(2)
+        self.assertEqual([item['name'] for item in self.get('/api/notifications')['devices']], ['pc', 'Again'])
+
+    def test_the_sender_outlives_a_failure_and_says_it_once(self):
+        failures = [KeyError('secret-address')] * 3 + [SystemExit]  # The last one ends the thread.
+        log = StringIO()
+        with patch.object(self.hub.notifier, 'look', side_effect=failures) as look, redirect_stderr(log):
+            sender = Thread(target=self.hub.notifier.run, daemon=True)
+            sender.start()
+            end = time.monotonic() + 10
+            while sender.is_alive() and time.monotonic() < end:
+                self.hub.notifier.changed.set()
+                time.sleep(.02)
+        self.assertEqual(look.call_count, 4)
+        self.assertEqual((log.getvalue().count('KeyError'), 'secret-address' in log.getvalue()), (1, False))
+
+    def test_a_failure_with_one_device_does_not_keep_the_others_waiting(self):
+        self.turn_on()
+        self.turn_on(EDGE + 'pc', 'PC')
+        self.ask()
+        self.push_test()
+        wake = hub_config.wake
+
+        def broken(endpoint, *more):
+            if endpoint == CHROME + 'one':
+                raise KeyError(endpoint)
+            return wake(endpoint, *more)
+
+        with patch.object(self.hub.notifier, 'call', lambda origin, *push: broken(*push)):
+            for now in (1, 2, 3):
+                try:
+                    self.look(now)
+                except KeyError:
+                    pass
+        self.assertEqual(self.woken(), [EDGE + 'pc'])
+        self.assertEqual(self.device()['test'], {'waiting': False, 'problem': {'id': 'notify_offline', 'params': {}}})
+        self.look(10)
+        self.assertEqual(self.woken(), [CHROME + 'one'])
+
+    def test_a_slow_service_holds_up_neither_the_hub_nor_the_sender(self):
+        for index in range(hub_config.MAX_TESTS + 1):
+            self.turn_on(f'{CHROME}{index}', str(index))
+
+        def drops(answer):
+            for _ in range(60):  # A byte in time every time, so no single wait runs out.
+                try:
+                    answer.wfile.write(b'H')
+                except OSError:
+                    break
+                time.sleep(.1)
+
+        self.provider.answers.extend([(drops, {})] * 20)
+        start = time.monotonic()
+        for index in range(hub_config.MAX_TESTS):
+            self.assertTrue(self.push_test(f'{CHROME}{index}')['devices'][index]['test']['waiting'])
+        self.assertEqual(self.push_test(f'{CHROME}{hub_config.MAX_TESTS}', expected=429)['error']['id'], 'notify_test_busy')
+        self.assertLess(time.monotonic() - start, 3)
+        with patch.object(hub_config, 'SEND_LIMIT', .3):
+            start = time.monotonic()
+            self.look(1)
+        self.assertLess(time.monotonic() - start, 4)
+        tests = [item['test'] for item in self.get('/api/notifications')['devices']][:hub_config.MAX_TESTS]
+        self.assertEqual({(test['waiting'], test['problem']['id']) for test in tests}, {(False, 'notify_offline')})
+
     def test_a_refusal_or_a_redirect_is_neither_repeated_nor_followed(self):
         self.turn_on()
         for status, headers in ((403, {}), (307, {'Location': CHROME + 'elsewhere'}), (302, {'Location': 'https://127.0.0.1/api/config'})):
@@ -415,31 +525,52 @@ class AccessTests(NotifyCase):
         log = StringIO()
         with redirect_stderr(log):
             answers = [self.turn_on(CHROME + 'private-token'), self.get('/api/notifications')]
-            device = answers[0]['devices'][0]['id']
-            answers.append(self.request('/api/notifications/test', 'POST', {'id': device})[0])
-            for status in (500, 403, None):
+            for status in (201, 500, 403, None):
                 self.provider.answers.append((status, {}))
-                answers.append(self.request('/api/notifications/test', 'POST', {'id': device}, expected=502)[0])
-            answers += [self.get('/api/notifications'), self.get('/api/notifications/waiting', device=device)]
+                answers.append(self.push_test(CHROME + 'private-token'))
+                self.look(1)
+                answers.append(self.get('/api/notifications'))
+            self.assertEqual(len(self.woken()), 4)
+            answers.append(self.get('/api/notifications/waiting'))
         said = json.dumps(answers) + log.getvalue()
         self.assertNotIn('private-token', said)
         self.assertNotIn('googleapis', said)
         self.assertNotIn('vapid', said)
-        self.assertEqual({key for key in answers[0]['devices'][0]}, {'id', 'name', 'added', 'paused', 'problem'})
+        self.assertEqual({key for key in answers[0]['devices'][0]}, {'id', 'name', 'added', 'paused', 'problem', 'test'})
         # The folder keeps itself out of the project's own history.
         self.assertEqual((self.hub.notifier.folder / '.gitignore').read_text().strip(), '*')
 
-    def test_a_test_wakes_only_its_device_and_says_that_it_is_a_test(self):
-        device = self.turn_on()['devices'][0]['id']
-        self.turn_on(EDGE + 'pc', 'PC')
-        self.request('/api/notifications/test', 'POST', {'id': device})
-        self.assertEqual(self.woken(), [CHROME + 'one'])
-        self.ask(self.alpha, self.beta)
-        self.assertEqual(self.get('/api/notifications/waiting', device=device), {'waiting': 2, 'test': True})
-        self.assertEqual(self.get('/api/notifications/waiting', device=device), {'waiting': 2, 'test': False})
+    def test_a_device_can_test_only_itself(self):
+        self.approve()
+        self.turn_on(CHROME + 'pc', 'PC')
+        self.turn_on(APPLE + 'phone', headers=AFAR)
+        own = {**AFAR, 'X-Asset-Hub': '1'}
+        # All a phone can learn about the others is the list.
+        for item in self.get('/api/notifications')['devices']:
+            for body in ({'id': item['id']}, {'endpoint': item['id']}, {'endpoint': CHROME + 'p'}, {'endpoint': None}):
+                self.request('/api/notifications/test', 'POST', body, own, 404)
+        self.look(1)
+        self.assertEqual(self.woken(), [])
+        self.request('/api/notifications/test', 'POST', {'endpoint': APPLE + 'phone'}, own)
+        self.look(2)
+        self.assertEqual(self.woken(), [APPLE + 'phone'])
+        self.assertEqual((self.device('PC')['test'], self.device()['test']), (None, {'waiting': False, 'problem': None}))
         self.provider.answers.append((410, {}))
-        self.assertEqual(self.request('/api/notifications/test', 'POST', {'id': device}, expected=410)[0]['error']['id'], 'notify_expired')
-        self.assertEqual(self.request('/api/notifications/test', 'POST', {'id': device}, expected=404)[0]['error']['id'], 'notify_device_unknown')
+        self.push_test(APPLE + 'phone')
+        self.look(3)
+        self.assertEqual([item['name'] for item in self.get('/api/notifications')['devices']], ['PC'])
+        self.assertEqual(self.push_test(APPLE + 'phone', expected=404)['error']['id'], 'notify_device_unknown')
+
+    def test_a_test_never_takes_the_place_of_a_notice(self):
+        self.turn_on()
+        self.ask(self.alpha, self.beta)
+        self.push_test()
+        self.look(1)
+        topics = {headers['Topic'] for _, headers, _ in self.provider.asked}
+        self.assertEqual((len(self.provider.asked), len(topics)), (2, 2))
+        # Whichever arrives first, the device is told the same.
+        for _ in range(2):
+            self.assertEqual(self.get('/api/notifications/waiting'), {'waiting': 2})
 
     def test_a_changed_registration_takes_the_place_of_the_old_one(self):
         old = self.turn_on()['devices'][0]['id']
@@ -533,11 +664,11 @@ WORKER = r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-const {source, search = '', languages = ['en'], answer = null, pages = [], endpoint = 'https://fcm.googleapis.com/fcm/send/one'} = JSON.parse(readFileSync(0, 'utf8'));
+const {source, search = '', languages = ['en'], answer = null, pages = []} = JSON.parse(readFileSync(0, 'utf8'));
 const handlers = {}, seen = {shown: [], asked: [], opened: [], told: [], focused: []};
 const self = {
   location: {href: 'https://hub.example/sw.js' + search}, addEventListener: (name, run) => { handlers[name] = run; }, skipWaiting() {},
-  registration: {pushManager: {getSubscription: async () => endpoint && {endpoint}}, showNotification: async (title, options) => { seen.shown.push([title, options]); }},
+  registration: {showNotification: async (title, options) => { seen.shown.push([title, options]); }},
   clients: {claim() {}, openWindow: async url => { seen.opened.push(url); }, matchAll: async options => {
     assert.deepEqual({...options}, {type: 'window', includeUncontrolled: true});
     return pages.map(page => ({...page, postMessage: data => seen.told.push([page.url, data]), focus: async () => { seen.focused.push(page.url); }}));
@@ -549,7 +680,7 @@ const fetch = async url => {
   if (answer === 'never') return new Promise(() => {});
   return {ok: answer.ok ?? true, json: async () => answer};
 };
-vm.runInNewContext(source, {self, fetch, URL, TextEncoder, Uint8Array, crypto, navigator: {languages}, setTimeout: (run, time, value) => setTimeout(run, time / 20, value), Response});
+vm.runInNewContext(source, {self, fetch, URL, navigator: {languages}, setTimeout: (run, time, value) => setTimeout(run, time / 20, value), Response});
 const event = more => ({...more, waitUntil(work) { this.work = work; }});
 const push = event({data: null}); handlers.push(push); await push.work;
 let closed = false;
@@ -572,18 +703,16 @@ class WorkerTests(HTTPFixture):
 
     @unittest.skipUnless(NODE, 'needs Node')
     def test_a_push_always_shows_something_in_the_chosen_language(self):
-        device = sha256((CHROME + 'one').encode()).hexdigest()[:16]
-        cases = [(lang, {'waiting': 3, 'test': False}, 'push_title', 'push_waiting') for lang in LOCALES]
-        cases += [('ko', {'waiting': 3, 'test': True}, 'push_test_title', 'push_test_text')]
-        cases += [('ko', answer, 'push_title', 'push_open') for answer in ({'waiting': 0, 'test': False}, {'ok': False}, None, 'never')]
-        for lang, answer, title, body in cases:
+        cases = [(lang, {'waiting': 3}, 'push_waiting') for lang in LOCALES]
+        cases += [('ko', answer, 'push_open') for answer in ({'waiting': 0}, {'ok': False}, None, 'never')]
+        for lang, answer, body in cases:
             with self.subTest(lang=lang, answer=answer):
                 words = self.words(lang)
                 seen = self.run_worker(search=f'?lang={lang}', languages=['fr'], answer=answer)
-                self.assertEqual([(shown[0], shown[1]['body']) for shown in seen['shown']], [(words[title], words[body].replace('{p1}', '3'))])
-                self.assertEqual(seen['asked'], [f'/api/notifications/waiting?device={device}'])
+                self.assertEqual([(shown[0], shown[1]['body']) for shown in seen['shown']], [(words['push_title'], words[body].replace('{p1}', '3'))])
+                self.assertEqual(seen['asked'], ['/api/notifications/waiting'])
         self.assertEqual(self.run_worker(languages=['de', 'ja-JP'])['shown'][0][0], self.words('ja')['push_title'])
-        self.assertEqual(self.run_worker(search='?lang=pt', languages=['de'], endpoint=None)['shown'][0][0], self.words('en')['push_title'])
+        self.assertEqual(self.run_worker(search='?lang=pt', languages=['de'])['shown'][0][0], self.words('en')['push_title'])
 
     @unittest.skipUnless(NODE, 'needs Node')
     def test_a_tap_opens_the_inbox_in_the_window_that_is_there_or_a_new_one(self):
@@ -657,9 +786,13 @@ class PageTests(NotifyCase):
                 self.assertNotIn('#notifications', page.url)
                 toggle.check()
                 self.until(lambda: len(self.names()) == 1)
-                page.locator('#notify-test:enabled').click()
-                feedback.get_by_text('Sent.').wait_for()
-                self.assertEqual(len(self.woken()), 1)
+                for answer, words in ((201, 'Sent.'), (403, 'code 403')):
+                    self.provider.answers.append((answer, {}))
+                    page.locator('#notify-test:enabled').click()
+                    feedback.get_by_text('Sending').wait_for()
+                    self.look(time.time())
+                    feedback.get_by_text(words).wait_for()
+                    self.assertEqual(len(self.woken()), 1)
                 for more in page.locator('.notify-more>summary').all():
                     more.click()
                 page.locator('#notify-devices').get_by_text('(this device)').wait_for()
@@ -695,6 +828,12 @@ class PageTests(NotifyCase):
         self.assertEqual(self.names(), [])
         back()
         self.until(lambda: len(self.names()) == 1)
+        self.provider.answers.append((410, {}))
+        page.locator('#notify-test:enabled').click()
+        page.locator('#notify-feedback').get_by_text('Sending').wait_for()
+        self.look(time.time())
+        page.locator('#notify-feedback').get_by_text('was renewed').wait_for()
+        self.assertEqual(len(self.names()), 1)
         # The hub lost its state.
         shutil.rmtree(self.hub.notifier.folder)
         self.start()
@@ -737,7 +876,7 @@ class PageTests(NotifyCase):
         site = f'http://127.0.0.1:{self.server.server_port}'
         tools.send('ServiceWorker.deliverPushMessage', {'origin': site, 'registrationId': versions[0]['registrationId'], 'data': ''})
         shown = 'navigator.serviceWorker.ready.then(ready => ready.getNotifications()).then(list => list.map(item => item.title))'
-        self.until(lambda: page.evaluate(shown) == ['New review request'])
+        self.until(lambda: page.evaluate(shown) == ['Review requests'])
         # On the files, then with a request open: both times the tap ends at the list.
         page.locator('#touch-nav [data-screen=files]').click()
         tap = '''async () => {

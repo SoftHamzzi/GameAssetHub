@@ -2305,7 +2305,7 @@ class Handler(BaseHTTPRequestHandler):
                     address = None if self.on_this_pc else f'https://{self.headers["Host"].lower()}'
                     self.send_json(200, hub.notifier.add(self.read_body(), address))
                 elif path == '/api/notifications/test':
-                    self.send_json(200, hub.notifier.test(self.read_body().get('id')))
+                    self.send_json(200, hub.notifier.test(self.read_body().get('endpoint')))
                 elif path == '/api/settings/taste':
                     self.send_json(200, hub.save_taste_settings(self.read_body()))
                 elif path == '/api/settings/taste/open':
@@ -2418,8 +2418,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/notifications':
                 self.send_json(200, hub.notifier.status())
             elif path == '/api/notifications/waiting':
-                self.send_json(200, {'waiting': review_counts(hub.reviews())['inbox_waiting_count'],
-                                     'test': hub.notifier.is_test(query.get('device'))})
+                self.send_json(200, {'waiting': review_counts(hub.reviews())['inbox_waiting_count']})
             elif path == '/plugin-frame':
                 page, policy = plugin_frame()
                 self.send_common(200, 'text/html; charset=utf-8', len(page), Plugin_Policy=policy)

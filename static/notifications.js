@@ -144,11 +144,28 @@ export function makeNotifications({el, button, api, jsonPost, preference, openIn
       }
     });
   };
+  // The hub sends it in its own time and keeps how that went, so this page asks until it is known.
   test.onclick = () => run(async () => {
+    test.disabled = true;
     try {
-      await api('/api/notifications/test', jsonPost({id: here}));
-      tell($t('notify_test_sent'));
-    } catch (error) { await settle(); throw error; }
+      const made = await (await manager()).getSubscription();
+      let mine, status = await api('/api/notifications/test', jsonPost({endpoint: made?.endpoint}))
+        .catch(async error => { await settle(); throw error; });
+      tell($t('notify_test_sending'));
+      for (const end = Date.now() + 90_000; Date.now() < end;) {
+        mine = status.devices.find(item => item.id === here);
+        if (!mine?.test?.waiting) break;
+        await new Promise(resolve => { setTimeout(resolve, 500); });
+        status = await api('/api/notifications');
+      }
+      if (!mine) {
+        await settle();
+        throw new MessageError($t(here ? 'notify_expired' : 'notify_device_unknown'));
+      }
+      paint(status);
+      if (!mine.test || mine.test.waiting) throw new MessageError($t('notify_test_busy'));
+      tell(mine.test.problem ? message(mine.test.problem) : $t('notify_test_sent'));
+    } finally { test.disabled = !here; }
   });
   menu.addEventListener('beforetoggle', event => { if (event.newState === 'open') run(settle); });
   // Without a word about a hub that is away: the page says that already.

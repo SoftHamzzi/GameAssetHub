@@ -45,20 +45,17 @@ self.addEventListener('fetch', event => {
 /* A push is an empty wake-up call. What it is about, this device asks the hub itself, and shows a plain line when the
    hub does not answer in time: browsers take the permission away from an app that stays silent. */
 async function news() {
-  const {endpoint} = await self.registration.pushManager.getSubscription();
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)));
-  const device = Array.from(digest.subarray(0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
-  const response = await fetch(`/api/notifications/waiting?device=${device}`, {cache: 'no-store'});
+  const response = await fetch('/api/notifications/waiting', {cache: 'no-store'});
   return response.ok ? response.json() : {};
 }
 self.addEventListener('push', event => event.waitUntil((async () => {
   const late = new Promise(resolve => { setTimeout(resolve, 3000, {}); });
-  const {waiting, test} = await Promise.race([news().catch(() => ({})), late]);
+  const {waiting} = await Promise.race([news().catch(() => ({})), late]);
   const languages = [new URL(self.location.href).searchParams.get('lang'), ...navigator.languages.map(item => item.slice(0, 2).toLowerCase())];
   const lang = languages.find(item => item in words) || 'en', say = words[lang];
-  await self.registration.showNotification(test ? say.push_test_title : say.push_title, {
-    body: test ? say.push_test_text : waiting ? say.push_waiting.replace('{p1}', waiting) : say.push_open,
-    icon: '/icon-192.png', lang, tag: test ? 'test' : 'reviews', renotify: true});
+  await self.registration.showNotification(say.push_title, {
+    body: waiting ? say.push_waiting.replace('{p1}', waiting) : say.push_open,
+    icon: '/icon-192.png', lang, tag: 'reviews', renotify: true});
 })()));
 self.addEventListener('notificationclick', event => {
   event.notification.close();

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from traceback import extract_tb
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -318,6 +319,8 @@ PUSH_CONTACT = 'https://github.com/SoftHamzzi/GameAssetHub'
 PUSH_TTL = 4 * 3600
 TOKEN_LIFE = 12 * 3600
 MAX_DEVICES = 20
+MAX_TESTS = 4
+SEND_LIMIT = 15
 
 
 def push_origin(endpoint):
@@ -448,10 +451,10 @@ class NoRedirect(HTTPRedirectHandler):
 push_service = build_opener(NoRedirect)
 
 
-def wake(endpoint, authorization, ttl):
+def wake(endpoint, authorization, ttl, topic):
     """One empty push. Returns the answer's status, 0 without one, and how long the service asks to wait."""
     request = Request(endpoint, data=b'', method='POST', headers={
-        'Authorization': authorization, 'TTL': str(ttl), 'Urgency': 'normal', 'Topic': 'reviews',
+        'Authorization': authorization, 'TTL': str(ttl), 'Urgency': 'normal', 'Topic': topic,
         'Content-Type': 'application/octet-stream', 'User-Agent': 'GameAssetHub'})
     try:
         with push_service.open(request, timeout=10) as response:
@@ -460,7 +463,7 @@ def wake(endpoint, authorization, ttl):
         with exc:
             after = exc.headers.get('Retry-After', '')
             return exc.code, int(after) if re.fullmatch(r'[0-9]{1,6}', after) else 0
-    except (OSError, HTTPException):
+    except (OSError, HTTPException, ValueError):
         return 0, 0
 
 
@@ -468,7 +471,8 @@ class Notifier:
     """The devices that asked to hear about new review requests, and the pushes to them.
 
     Requests are saved by this server and by the MCP processes of AI tools. The server alone sends, after it sees a
-    new request in the review file, so one saved batch is one push to each device, whoever saved it.
+    new request in the review file, so one saved batch is one push to each device, whoever saved it. All pushes, tests
+    too, are made one after another by the thread in `run`, so no request to the hub waits for a push service.
     `requests()` returns when each request came, all of them and those still waiting. `approval()` returns the
     private address that other devices may use now.
     """
@@ -477,7 +481,7 @@ class Notifier:
         self.folder, self.review_file, self.requests, self.approval = folder, review_file, requests, approval
         self.lock = threading.RLock()
         self.changed = threading.Event()
-        self.problems, self.tests, self.tokens, self.queue = {}, {}, {}, {}
+        self.problems, self.tests, self.tokens, self.calls = {}, {}, {}, {}
         self.seen = self.stamp = None
         self.waiting = set()
 
@@ -487,7 +491,9 @@ class Notifier:
 
     @cached_property
     def kept(self):
-        return {'devices': {}, 'expired': [], 'told': '', **read_object(self.folder / 'devices.json')}
+        # `queue` holds the notices that are not settled yet, beside the time of the newest request they tell about.
+        # Both are saved together, so a restart never loses a notice. At worst it is sent twice.
+        return {'devices': {}, 'expired': [], 'told': '', 'queue': {}, **read_object(self.folder / 'devices.json')}
 
     def keep(self):
         write_object(self.folder / 'devices.json', self.kept)
@@ -506,7 +512,8 @@ class Notifier:
             address = self.approval()[0]
             return {'available': self.signer is not None, 'key': self.key, 'expired': self.kept['expired'],
                     'devices': [{'id': device, 'name': entry['name'], 'added': entry['added'],
-                                 'paused': entry['address'] not in (None, address), 'problem': self.problems.get(device)}
+                                 'paused': entry['address'] not in (None, address), 'problem': self.problems.get(device),
+                                 'test': self.tests.get(device)}
                                 for device, entry in self.kept['devices'].items()]}
 
     def make_key(self):
@@ -548,12 +555,13 @@ class Notifier:
             devices[device] = {'endpoint': endpoint, 'name': name.strip(), 'added': int(time.time()), 'address': address}
             self.kept['expired'] = [item for item in self.kept['expired'] if item != device]
             self.problems.pop(device, None)
+            self.tests.pop(device, None)
             self.keep()
             self.changed.set()
             return self.status()
 
     def forget(self, device):
-        for held in (self.kept['devices'], self.problems, self.tests, self.queue):
+        for held in (self.kept['devices'], self.kept['queue'], self.problems, self.tests):
             held.pop(device, None)
 
     def remove(self, device):
@@ -563,24 +571,19 @@ class Notifier:
                 self.keep()
             return self.status()
 
-    def test(self, device):
+    def test(self, endpoint):
+        """Queue a test for the device that asks. Only that device knows its own address, no answer of the hub names one.
+        `status()` tells how it went."""
         with self.lock:
-            if device not in self.kept['devices']:
+            device = next((device for device, entry in self.kept['devices'].items() if entry['endpoint'] == endpoint), None)
+            if device is None:
                 raise HubError(404, msg('notify_device_unknown'))
-            self.tests[device] = time.monotonic() + 60
-        self.send(device, 60)
-        with self.lock:
-            if device not in self.kept['devices']:
-                raise HubError(410, msg('notify_expired'))
-            if problem := self.problems.get(device):
-                self.tests.pop(device, None)
-                raise HubError(502, problem)
-        return {'sent': True}
-
-    def is_test(self, device):
-        """Whether the push that woke this device was the test it asked for."""
-        with self.lock:
-            return self.tests.pop(device, 0) > time.monotonic()
+            if not self.tests.get(device, {}).get('waiting'):
+                if sum(test['waiting'] for test in self.tests.values()) >= MAX_TESTS:
+                    raise HubError(429, msg('notify_test_busy'))
+                self.tests[device] = {'waiting': True, 'problem': None}
+            self.changed.set()
+            return self.status()
 
     def authorization(self, origin):
         now = time.time()
@@ -593,11 +596,23 @@ class Notifier:
             self.tokens[origin] = token, until
         return f'vapid t={token}, k={self.key}'
 
-    def send(self, device, ttl):
+    def call(self, origin, *push):
+        """`wake`, with one limit for all of it: looking up a name, or an answer that comes in drops, has none of its own."""
+        if (last := self.calls.get(origin)) and last.is_alive():
+            return 0, 0
+        answers = []
+        self.calls[origin] = call = threading.Thread(target=lambda: answers.append(wake(*push)), daemon=True)
+        call.start()
+        call.join(SEND_LIMIT)
+        return answers[0] if answers else (0, 0)
+
+    def send(self, device, ttl, topic):
         """Wake one device. Returns None when that is settled, or how long the service wants to be left alone first."""
         with self.lock:
-            endpoint = self.kept['devices'][device]['endpoint']
-            origin = push_origin(endpoint)
+            entry = self.kept['devices'].get(device)
+            if entry is None:
+                return None
+            origin = push_origin(entry['endpoint'])
             try:
                 if origin is None or self.key is None:
                     raise OSError
@@ -605,10 +620,10 @@ class Notifier:
             except OSError:
                 self.problems[device] = msg('notify_key_unreadable')
                 return None
-        status, after = wake(endpoint, authorization, ttl)
+        status, after = self.call(origin, entry['endpoint'], authorization, ttl, topic)
         with self.lock:
-            if device not in self.kept['devices']:
-                return None
+            if self.kept['devices'].get(device) is not entry:
+                return 0  # The device was removed or registered again meanwhile. This answer says nothing about it now.
             if status in (404, 410):
                 # The browser may not know yet that its registration ended. Its page asks here and registers again.
                 self.forget(device)
@@ -623,10 +638,10 @@ class Notifier:
                                      else msg('notify_refused', p1=status))
             return after if again else None
 
-    def look(self, now):
-        """Queue a push for a request that was not there at the last look, then send what is due."""
+    def find_news(self, now):
+        """Queue a notice for a request that was not there at the last look, and drop those that no longer matter."""
         with self.lock:
-            devices = self.kept['devices']
+            devices, queue = self.kept['devices'], self.kept['queue']
             if not devices:
                 return
             try:
@@ -640,38 +655,68 @@ class Notifier:
                 new = self.waiting - seen
                 self.seen, self.stamp = known, stamp
                 if new:
+                    # A newer request takes the place of one that is still being tried.
+                    queue.update({device: {'at': max(new), 'until': now + PUSH_TTL, 'due': now, 'tries': 0} for device in devices})
                     self.kept['told'] = max(new)
                     self.keep()
-                    # A newer request takes the place of one that is still being tried.
-                    self.queue = {device: {'at': max(new), 'until': now + PUSH_TTL, 'due': now, 'tries': 0} for device in devices}
-            if not self.queue:
+            if not queue:
                 return
             address = self.approval()[0]
-            for device, job in list(self.queue.items()):
-                if job['at'] not in self.waiting or now >= job['until'] or devices[device]['address'] not in (None, address):
-                    del self.queue[device]
-            due = [(device, job) for device, job in self.queue.items() if job['due'] <= now]
-        for device, job in due:
+            gone = [device for device, job in queue.items()
+                    if job['at'] not in self.waiting or now >= job['until'] or devices[device]['address'] not in (None, address)]
+            if gone:
+                for device in gone:
+                    del queue[device]
+                self.keep()
+
+    def next_push(self, now):
+        """A test somebody waits for, then a notice that is due."""
+        with self.lock:
+            tests = ((device, test) for device, test in self.tests.items() if test['waiting'])
+            notices = ((device, job) for device, job in self.kept['queue'].items() if job['due'] <= now)
+            return next(tests, None) or next(notices, None)
+
+    def look(self, now):
+        """Make every push that is due. What a failure means is noted first, so one that ends this look is not the
+        first thing the next one does again, and the other devices get theirs."""
+        self.find_news(now)
+        while push := self.next_push(now):
+            device, job = push
+            if 'waiting' in job:
+                with self.lock:
+                    job.update(problem=msg('notify_offline'))
+                try:
+                    self.send(device, 60, 'test')
+                    job.update(problem=self.problems.get(device))
+                finally:
+                    job.update(waiting=False)
+                continue
             with self.lock:
-                if self.queue.get(device) is not job:
-                    continue
-            after = self.send(device, max(1, int(job['until'] - now)))
+                job['due'] = now + min(5 * 4 ** job['tries'], 300)
+                job['tries'] += 1
+            after = self.send(device, max(1, int(job['until'] - now)), 'reviews')
             with self.lock:
-                if self.queue.get(device) is not job:
+                if self.kept['queue'].get(device) is not job:
                     continue
                 if after is None:
-                    del self.queue[device]
+                    del self.kept['queue'][device]
                 else:
-                    job['due'] = now + max(after, min(5 * 4 ** job['tries'], 300))
-                    job['tries'] += 1
+                    job['due'] = max(job['due'], now + after)
+                self.keep()
 
     def run(self):
+        said = set()
         while True:
             self.changed.clear()
             try:
                 self.look(time.time())
-            except (HubError, OSError):
-                pass  # The review file is being replaced or cannot be read now. The next look finds the same news.
+            except Exception as exc:
+                # The next look tries again. Each kind is said once, without its text, which may hold a device's address.
+                place = extract_tb(exc.__traceback__)[-1]
+                failure = f'{type(exc).__name__} in {place.name}, line {place.lineno}'
+                if failure not in said:
+                    said.add(failure)
+                    print(f'Notifications: {failure}. Trying again.', file=sys.stderr, flush=True)
             self.changed.wait(1 if self.kept['devices'] else None)
 
 
