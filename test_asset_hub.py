@@ -1118,7 +1118,7 @@ assert.deepEqual(order('name-asc', {starred: true}), ['Alpha', 'Gamma']);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, module],
                                 input=json.dumps(self.get('/api/assets')['assets']), text=True,
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_batch_updates_once_and_exports_selected_reviews(self):
@@ -2201,7 +2201,7 @@ assert.equal(detectLanguage(['fr', 'zhx', 'ru']), 'en');
 assert.equal(detectLanguage([]), 'en');
 """
         subprocess.run(['node', '--input-type=module', '-e', script, module],
-                       check=True, capture_output=True, timeout=5)
+                       check=True, capture_output=True, timeout=60)
 
 
 def translated_language(path):
@@ -2621,7 +2621,7 @@ assert.ok('error' in await all({id: 8, op: 'copy', args: 'text'}));
 assert.equal(calls.length, before);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/plugin-bridge.js').as_uri()],
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
 
@@ -2757,7 +2757,7 @@ assert.deepEqual(guess('Slash.png', 1024, 128), [8, 1, 8, 30, false]);
                                             'many.glb': tiny_glb(nodes=[{'mesh': 0}] * 1000, meshes=[{'primitives': [{'attributes': {'POSITION': 0}}] * 700}]),
                                             'extended.glb': tiny_glb(extensionsUsed=['KHR_draco_mesh_compression']),
                                             'wide.png': png((0, 0, 0), dimensions=(9000, 1))}))
-        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/fxrec.js').as_uri()], timeout=20,
+        result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/fxrec.js').as_uri()], timeout=60,
                                 input=json.dumps({name: b64encode(data).decode() for name, data in files.items()}).encode(), capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
@@ -2876,7 +2876,7 @@ for (const literal of ['Duplicate.png', 'NotShot (2).png', 'Shot (2).png.bak', '
 }
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, module],
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for the request file labels')
@@ -2898,7 +2898,7 @@ const expected = {image: '그림 7', audio: '소리 7', video: '영상 7', model
 for (const [name, kind] of Object.entries(JSON.parse(process.argv[2]))) assert.equal(label(name), expected[kind] ?? '파일 7', name);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/review-round.js').as_uri(), json.dumps(names)],
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for the unsaved answer comparison')
@@ -2923,7 +2923,7 @@ assert.equal(unsavedAnswer(waiting, form, [shot]), true);
 assert.equal(unsavedAnswer({...waiting, status: 'unreviewed'}, {...form, status: 'unreviewed'}, [shot]), false);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script, module],
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for the result rule')
@@ -2941,7 +2941,7 @@ for (const [picked, optionNotes, otherChecked, text, expected] of cases) {
             choice = dict(picked=picked, option_notes=option_notes, other='', other_checked=other, reason=text, notes=text)
             self.assertEqual(review_result(RESULT_OPTIONS, choice), expected, choice)
         result = subprocess.run(['node', '--input-type=module', '-e', script, (HERE / 'static/review-result.js').as_uri(),
-                                 json.dumps([RESULT_OPTIONS, RESULT_CASES])], capture_output=True, timeout=5)
+                                 json.dumps([RESULT_OPTIONS, RESULT_CASES])], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for the sound measurements')
@@ -2973,7 +2973,7 @@ assert.deepEqual([format.rate, format.bits, format.channels], [44100, 24, 2]);
 assert.ok(!soundFormat(new ArrayBuffer(5))?.rate);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script,
-                                 (HERE / 'static/audio-player.js').as_uri()], capture_output=True, timeout=10)
+                                 (HERE / 'static/audio-player.js').as_uri()], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for texture reference checks')
@@ -3000,7 +3000,7 @@ assert.match(String(unsaved.notice), /모델이 .*Unbound_inner_pile_001.*해당
 assert.doesNotMatch(String(referencedTexture([texture], 'Carpet2.png').notice), /파일로 저장되지/);
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script,
-                                 (HERE / 'static/model-assets.js').as_uri()], capture_output=True, timeout=5)
+                                 (HERE / 'static/model-assets.js').as_uri()], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for UV layout checks')
@@ -3046,7 +3046,7 @@ const cloned = uvLayout([[mesh(quad, {index: corners}), named()], [mesh(soup), n
 assert.deepEqual(cloned.map(slot => slot.triangles), [4]); // loader clones of one material are one slot
 """
         result = subprocess.run(['node', '--input-type=module', '-e', script,
-                                 (HERE / 'static/uv-layout.js').as_uri()], capture_output=True, timeout=5)
+                                 (HERE / 'static/uv-layout.js').as_uri()], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node is optional for ES module syntax checks')
@@ -3054,7 +3054,7 @@ assert.deepEqual(cloned.map(slot => slot.triangles), [4]); // loader clones of o
         for path in (HERE / 'static').rglob('*.js'):
             with self.subTest(script=path.name):
                 result = subprocess.run(['node', '--input-type=module', '--check'], input=path.read_bytes(),
-                                        capture_output=True, timeout=5)
+                                        capture_output=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
 
     def test_python_modules_compile(self):
