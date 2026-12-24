@@ -29,7 +29,7 @@ input[type=checkbox] {width:22px;height:22px;flex:none}
 input[type=range] {height:44px}
 :is(.rail-head,.rail-dock summary,.rail-dock summary>span,.tree-count,.file-group-toggle,.file-group-toggle small,.tile-lines small,.tile-meta time,.tile-parent,.file-badge,.latest-badge,.browser-bar>output,
   .queue-line,.queue-state,.review-strip .request-picture>span:last-child,.review-label,.review-note-link,.review-note-photos,.review-buttons button,.section-head h3,.section-head small,.section-info,.dimension,.inspector-section h3,
-  .meta-path code,.meta-field dt,.meta-field dd,.tag-chip,.license-title,.license-box pre,.handoff-status,.time,.format-pill,.stats-hud,.image-stage-info,.sound-facts,.viewer-row label,.video-preview label,
+  .meta-path code,.meta-field dt,.meta-field dd,.tag-chip,.license-title,.license-box pre,.handoff-status,.time,.format-pill,.stage-notes>span,.image-stage-info,.sound-facts,.viewer-row label,.video-preview label,
   .studio-identity small,.studio-feedback,.studio-settings label,.studio-note,.ai-connection>p,.round-badge,.tile-review,.stage-tools .segmented>button,.attachment-badge,.sound-head small,.compare-foot,.eyebrow,
   .plugin-list,.plugin-list small,.phone-setup code,.phone-setup pre) {font-size:13px}
 .tile-lines strong,.review-extra>summary,.attachment-manage>summary,.review-choice-options legend,.sound-head strong {font-size:14px}
@@ -40,12 +40,45 @@ input[type=range] {height:44px}
 /* Rows answer the finger at once; nothing waits for a pointer to hover. */
 :is(button,.tile-open,.queue-open):active {background-color:var(--accent-soft)}
 
+/* A name longer than its place is one line that a finger draws sideways, soft at the edge that hides more of it. Only the name
+   moves: the tap still belongs to what holds it, and a drag up or down to the list around it. */
+@property --more-before {syntax:'<length>';inherits:false;initial-value:0px}
+@property --more-after {syntax:'<length>';inherits:false;initial-value:0px}
+@keyframes more {
+  from {--more-before:0px;--more-after:26px}
+  15%,85% {--more-before:26px;--more-after:26px}
+  to {--more-before:26px;--more-after:0px}
+}
+/* A browser that cannot tie the edge to the scroll position ends the name in dots instead. It still moves. */
+:root {--soften:none;--cut:ellipsis}
+@supports (animation-timeline:scroll()) {
+  :root {--soften:more linear both;--cut:clip}
+}
+#touch-title,.breadcrumb,.tile-lines strong,.tile-lines strong>span:first-child,.tile-parent,.tree-name,.organization-list button,.queue-text strong,.review-strip>button strong,
+.crumb-pill,.review-strip .request-picture>span:last-child,.image-compare-name,.sound-facts strong,.sound-facts span,.sound-head strong,.uv-slot>span,.studio-identity h2,.long-choice>span {
+  --soft:linear-gradient(to right,#0000,#000 var(--more-before),#000 calc(100% - var(--room,0px) - var(--more-after)),#0000 calc(100% - var(--room,0px)));
+  overflow:auto hidden;overscroll-behavior-x:contain;touch-action:pan-x pan-y;scrollbar-width:none;white-space:nowrap;text-overflow:var(--cut);
+  mask-image:var(--soft);animation:var(--soften);animation-timeline:scroll(self inline)
+}
+/* These lie in a row that slides too: at the end of the name the next drag moves the row. */
+.image-compare-name,.review-strip .request-picture>span:last-child {overscroll-behavior-x:auto}
+.review-strip .request-picture>span:last-child {display:block}
+/* A list of long names shows the chosen one the same way. Its arrow stays in place while the name moves behind it.
+   Browsers make a list as wide as its longest name, so an unseen copy of the chosen one (newChoice) sets the width. */
+.long-choice.long-choice {position:relative;display:flex;min-width:0;border:1px solid var(--border);border-radius:6px;background:var(--panel-elevated)}
+.long-choice::after {content:'';position:absolute;top:50%;right:12px;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-70%) rotate(45deg);pointer-events:none}
+.long-choice.long-choice>span {--room:26px;display:grid;grid-template-columns:minmax(max-content,1fr);min-width:0;font-size:16px}
+.long-choice>span::before {content:attr(data-name);grid-area:1/1;height:0;visibility:hidden;white-space:pre;padding:0 36px 0 8px}
+.long-choice.long-choice select {grid-area:1/1;width:0;min-width:100%;max-width:none;appearance:none;padding:0 32px 0 8px;border:0;background:none}
+.long-choice:focus-within {outline:2px solid var(--accent);outline-offset:1px}
+.compare-choices .long-choice {flex:1}
+
 /* Bars */
 .chrome-main {height:auto;min-height:52px;padding-inline:6px;gap:4px}
 .chrome-sub {height:auto;flex-wrap:wrap;gap:6px;padding:5px 8px}
 .chrome-actions {gap:0;padding:0;border:0}
-.breadcrumb {flex:1 1 auto;max-width:none;padding:0;border:0;background:none;overflow-x:auto;scrollbar-width:none}
-.chrome .breadcrumb button {min-height:44px;flex:none;max-width:52vw;min-width:44px;font-size:15px}
+.breadcrumb {flex:1 1 auto;max-width:none;padding:0;border:0;background:none}
+.chrome .breadcrumb button {min-height:44px;flex:none;max-width:none;min-width:44px;font-size:15px}
 .breadcrumb button[aria-current] {font-size:17px}
 .chrome-sub .search {flex:1 1 220px;width:auto}
 .chrome-sub>.popover {order:-1}
@@ -78,8 +111,8 @@ input[type=range] {height:44px}
 .file-grid {--tile:112px;--file-columns:repeat(auto-fill,minmax(var(--tile),1fr))}
 .file-tile {contain-intrinsic-size:auto 160px}
 .tile-lines strong {display:flex}
-.tile-lines strong span {overflow:hidden;text-overflow:ellipsis;white-space:pre}
-.tile-lines strong span:last-child {flex:none;max-width:100%}
+.tile-lines strong>span {flex:0 1 auto;min-width:0;white-space:pre}
+.tile-lines strong>span:last-child {flex:none}
 .tile-lines :is(.round-badge,.tile-review) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tile-parent {min-height:44px;margin:0;border:9px solid transparent;border-inline-width:0;background-clip:padding-box}
 /* Every card has the same lines, whatever it has to say: two for the name, one for a detail, one for reviews if any card has one.
@@ -87,7 +120,11 @@ input[type=range] {height:44px}
 .file-grid:not([data-view=list]) .file-tile {container-type:inline-size}
 .file-grid:not([data-view=list]) .tile-lines {grid-template-rows:37px 18px;gap:1px}
 .file-grid[data-reviews]:not([data-view=list]) .tile-lines {grid-template-rows:37px 18px 21px}
-.file-grid:not([data-view=list]) .tile-lines strong {flex-wrap:wrap;align-content:start}
+/* The end of the name keeps the second line while the beginning moves on the first. */
+.file-grid:not([data-view=list]) .tile-lines strong {flex-wrap:wrap;align-content:start;
+  mask:var(--soft) 0 0/100% 50% no-repeat,linear-gradient(#000 0 0) 0 100%/100% 50% no-repeat}
+.file-grid:not([data-view=list]) .tile-lines strong>span {flex:none;overflow:visible;mask:none}
+.file-grid:not([data-view=list]) .tile-lines strong>span:last-child {position:sticky;left:0}
 .file-grid:not([data-view=list]) .tile-meta {flex-wrap:nowrap}
 .file-grid:not([data-view=list]) .file-tile[data-folder] time,.file-grid:not([data-view=list]) .file-tile:not([data-folder]) small:has(+time) {display:none}
 .file-grid:not([data-view=list]) .file-tile :is(.tile-play,.tile-menu.tile-menu) {top:calc((100cqw - 11px) / 1.13 - 38px);right:auto;bottom:auto;left:4px;
@@ -152,8 +189,18 @@ input.batch-checkbox {top:0;left:0;width:44px;height:44px;appearance:none;border
 
 /* What is open */
 .stage-tools {flex-wrap:wrap;gap:6px;padding:4px 8px}
-.stage-tools .clip-group {flex-wrap:wrap}
 .overlay-buttons {top:6px;right:6px}
+/* Beside an open UV layout a small phone leaves the model a strip. The clip bar stays; enlarging brings the rest back. */
+@container (max-height:132px) {
+  .stage-notes {display:none}
+}
+@container (max-height:112px) {
+  .overlay-buttons:has(~.clip-group) {display:none}
+}
+.sound-facts {display:grid;align-content:center;justify-items:start;gap:2px;padding-right:58px}
+.sound-facts>* {max-width:100%}
+.sound-head strong {display:block}
+.sound-transport>.icon-button+input[type=range] {margin:0}
 .wave-view .wave-scroll {touch-action:none}
 .popup {max-width:min(440px,94vw)}
 .settings-tools {justify-content:flex-start}
@@ -181,7 +228,7 @@ dialog,.popup,.asset-menu {overscroll-behavior:contain}
   :root[data-detail] :is(#library-panel,.browser,#review-list) {visibility:hidden}
 
   #touch-back svg {margin:auto}
-  #touch-title {flex:1;min-width:0;padding-inline:6px;overflow:hidden;font-size:18px;text-overflow:ellipsis;white-space:nowrap}
+  #touch-title {flex:1;min-width:0;padding-inline:6px;font-size:18px}
   :root[data-detail] #touch-title {font-size:16px}
   .chrome-main .breadcrumb {flex:1;max-width:none}
   :root:not([data-detail]) #touch-back,:root[data-screen=files]:not([data-detail]) #touch-title,

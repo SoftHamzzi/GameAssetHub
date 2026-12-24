@@ -4,6 +4,7 @@ The layout tests drive a real browser. They run when ASSETHUB_BROWSER_TESTS=1 wi
 """
 
 import gzip
+from base64 import b64encode
 from importlib.util import find_spec
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -20,6 +22,7 @@ from threading import BoundedSemaphore, Event, Thread
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 from urllib.request import urlopen
 import zlib
 
@@ -27,7 +30,7 @@ import hub_config
 from hub_config import PhoneError, phone_addresses, phone_state, project_identity
 from hub_i18n import LOCALES
 from server import APP_PATH, FROM_AFAR, create_server
-from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, fixture, png
+from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, effect_recording, fixture, png
 
 NAME = 'my-pc.example.ts.net'
 AFAR = {'Host': NAME, 'X-Forwarded-For': '100.64.1.2'}
@@ -195,6 +198,67 @@ class PhonePageTests(PhoneCase, HTTPFixture):
         now = self.request('/api/phone')[0]
         self.assertEqual((now['state'], now['address']), ('ready', f'https://{NAME}:8443'))
         self.assertEqual(self.tailscale.read()['changes'], [])
+
+    def test_a_slow_or_silent_tailscale_does_not_interrupt_an_open_phone(self):
+        door, asked, go_on = hub_config.PhoneDoor(), Event(), Event()
+        key, answers = ('https://pc.example.ts.net', 8765), [['https://pc.example.ts.net']]
+        def ask(port):
+            if len(answers) > 1:
+                asked.set()
+                go_on.wait(10)
+            answer = answers[-1]
+            if answer is None:
+                raise PhoneError('no answer')
+            return answer
+        def age(seconds):
+            door.known = (*door.known[:2], door.known[2] - seconds, door.known[3] - seconds)
+        def settled():
+            for _ in range(200):
+                if not door.asking:
+                    return
+                time.sleep(.01)
+            self.fail('the question never ended')
+        with patch.object(hub_config, 'phone_addresses', ask):
+            self.assertTrue(door.private(*key))
+            answers.append(None)
+            age(door.FRESH)
+            started = time.monotonic()
+            self.assertTrue(door.private(*key))
+            self.assertTrue(asked.wait(5))
+            self.assertTrue(door.private(*key))
+            self.assertLess(time.monotonic() - started, 5, 'nobody waits for the question')
+            go_on.set()
+            settled()
+            time.sleep(.05)
+            self.assertTrue(door.private(*key), 'one missing answer does not shut the phone out')
+            answers.append([])
+            age(door.FRESH)
+            door.private(*key)
+            settled()
+            time.sleep(.05)
+            self.assertFalse(door.private(*key), 'a clear no does')
+            answers.append([key[0]])
+            age(2)
+            self.assertTrue(door.private(*key))
+            answers.append(None)
+            age(door.TRUST)
+            self.assertFalse(door.private(*key), 'silence does not count forever')
+
+    def test_requests_that_wait_for_a_silent_tailscale_share_one_question(self):
+        door, asked, questions = hub_config.PhoneDoor(), Event(), []
+        def ask(port):
+            questions.append(port)
+            asked.set()
+            time.sleep(.3)
+            raise PhoneError('no answer')
+        with patch.object(hub_config, 'phone_addresses', ask), patch.object(hub_config.PhoneDoor, 'DENIED', .25):
+            answers = []
+            waiting = [Thread(target=lambda: answers.append(door.private('https://pc.example.ts.net', 8765))) for _ in range(6)]
+            for thread in waiting:
+                thread.start()
+            for thread in waiting:
+                thread.join(10)
+        self.assertEqual((answers, len(questions)), ([False] * 6, 1))
 
     def test_no_answer_from_tailscale_keeps_other_devices_out(self):
         self.tailscale.write(serve=proxied((443, self.here)))
@@ -481,8 +545,8 @@ CARDS = '''() => {
     const boxes = shown.map(node => {
       if (node.matches('button,input,.file-badge,.latest-badge')) return node.getBoundingClientRect();
       const range = document.createRange(); range.selectNodeContents(node);
-      const words = range.getBoundingClientRect(), box = node.getBoundingClientRect();
-      return new DOMRect(words.x, words.y, Math.min(words.right, box.right) - words.x, words.height);
+      const words = range.getBoundingClientRect(), box = (node.closest('strong') ?? node).getBoundingClientRect();
+      return new DOMRect(words.x, words.y, Math.min(words.right, box.right, node.getBoundingClientRect().right) - words.x, words.height);
     });
     const outer = tile.getBoundingClientRect();
     boxes.forEach((a, i) => {
@@ -498,6 +562,58 @@ CARDS = '''() => {
   if (heights.size !== 1) problems.push(`heights ${[...heights]}`);
   return problems;
 }'''
+# What floats over the stage and meets its neighbour or the edge, and controls wider than what holds them.
+STAGE = '''() => {
+  const problems = [], shown = node => node.checkVisibility() && node.getBoundingClientRect().width > 0;
+  const name = node => node.className || node.tagName, part = document.querySelector('.stage-frame') ?? document.querySelector('#stage-viewport').parentElement;
+  const stage = document.querySelector('#stage-viewport').getBoundingClientRect();
+  const laid = [...document.querySelectorAll('.stage-overlay>:not(.stage-notes),.stage-notes>*,.sound-facts>*')].filter(shown);
+  laid.forEach((node, i) => {
+    const a = node.getBoundingClientRect();
+    if (a.left < stage.left - 1 || a.right > stage.right + 1 || a.top < stage.top - 1 || a.bottom > stage.bottom + 1) problems.push(`${name(node)} leaves the stage`);
+    for (const other of laid.slice(i + 1)) {
+      const b = other.getBoundingClientRect();
+      if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) problems.push(`${name(node)} on ${name(other)}`);
+    }
+  });
+  for (const node of part.querySelectorAll('button,select,summary,input,output,label')) {
+    if (!shown(node) || node.matches('.axis-tip')) continue;
+    const box = node.getBoundingClientRect();
+    for (let host = node.parentElement; host !== part; host = host.parentElement) {
+      if (/auto|scroll/.test(getComputedStyle(host).overflowX) && !host.matches('.viewer-popover-body')) break;
+      const outer = host.getBoundingClientRect();
+      if (host.matches('.clip-group,.viewer-row,.viewer-setting,.viewer-popover-body') && outer.width && (box.right > outer.right + 1 || box.left < outer.left - 1)) {
+        problems.push(`${name(node)} "${node.textContent.slice(0, 20)}" is wider than ${name(host)}`); break;
+      }
+      if (getComputedStyle(host).position === 'absolute') break;
+    }
+  }
+  return problems;
+}'''
+LONG = 'Signal_Tower_Rooftop_Beacon_Idle_Breathing_Loop_Variation_Final'
+
+
+def moving_model(clip):
+    """One triangle that a clip of this name moves, and a second clip."""
+    data = struct.pack('<9f', -.5, 0, 0, .5, 0, 0, 0, 1.6, 0) + struct.pack('<2f', 0, 1) + struct.pack('<6f', 0, 0, 0, .4, 0, 0) + struct.pack('<6f', 0, 0, 1, 0, 0, 1)
+    return {
+        'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+        'meshes': [{'primitives': [{'attributes': {'POSITION': 0, 'TEXCOORD_0': 3}}]}],
+        'buffers': [{'byteLength': len(data), 'uri': 'data:application/octet-stream;base64,' + b64encode(data).decode()}],
+        'bufferViews': [{'buffer': 0, 'byteOffset': start, 'byteLength': size} for start, size in ((0, 36), (36, 8), (44, 24), (68, 24))],
+        'accessors': [{'componentType': 5126, 'count': 3, 'bufferView': 0, 'type': 'VEC3', 'min': [-.5, 0, 0], 'max': [.5, 1.6, 0]},
+                      {'componentType': 5126, 'count': 2, 'bufferView': 1, 'type': 'SCALAR'},
+                      {'componentType': 5126, 'count': 2, 'bufferView': 2, 'type': 'VEC3'},
+                      {'componentType': 5126, 'count': 3, 'bufferView': 3, 'type': 'VEC2'}],
+        'animations': [{'name': name, 'samplers': [{'input': 1, 'output': 2}],
+                        'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'translation'}}]} for name in (clip, 'Rest')]}
+
+
+def tone():
+    samples = struct.pack('<h', 4000) * 8000
+    return b'RIFF' + struct.pack('<I', 36 + len(samples)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, 8000, 16000, 2, 16) + b'data' + struct.pack('<I', len(samples)) + samples
+
+
 SIDEWAYS = '''() => [document.scrollingElement, ...document.querySelectorAll('#inspector,#review-inbox,#library,dialog[open]')]
   .filter(node => node.scrollWidth > node.clientWidth + 1).map(node => `${node.id || node.tagName} ${node.scrollWidth} > ${node.clientWidth}`)'''
 
@@ -757,6 +873,122 @@ class TouchTests(PhoneCase, HTTPFixture):
                         page.locator('.tile-play').first.wait_for()
                         self.assertEqual(page.evaluate(CARDS), [])
                         page.context.close()
+
+    def long_names(self):
+        """One file of every kind with a name no phone has room for."""
+        folder = f'{ALPHA}/Long'
+        line = {'type': 'ribbon', 'material': 0, 'facing': 'camera', 'counts': [2, 2], 'constants': {'size': [.1]},
+                'tracks': {'position': {'type': 'f32', 'size': 3, 'offset': 60}}}
+        fixture(self.root, f'{folder}/{LONG}.gltf', moving_model(LONG))
+        fixture(self.root, f'{folder}/{LONG}.fxrec', effect_recording(loop=True, emitters=[{'name': f'NE_{LONG}_{i}', 'renderers': [line]} for i in range(2)]))
+        fixture(self.root, f'{folder}/{LONG}_8x8.png', noise(512, 512))
+        for i in (1, 2):
+            fixture(self.root, f'{folder}/{LONG}_{i}.wav', tone())
+            fixture(self.root, f'{folder}/{LONG}_{i}.png', noise(400, 300))
+        self.addCleanup(shutil.rmtree, self.root / folder)
+        self.server.hub.catalog(fresh=True)
+        return folder
+
+    def test_nothing_on_the_stage_overlaps_or_outgrows_its_bar(self):
+        folder = self.long_names()
+        # The narrow one is what a larger system font leaves of a phone.
+        for width, height, language in ((300, 650, 'ko'), (360, 780, 'ko'), (390, 844, 'en'), (412, 891, 'ko'), (820, 1180, 'en')):
+            page = self.open(viewport={'width': width, 'height': height})
+            for name, ready, menu in ((f'{LONG}.gltf', '.clip-group', None), (f'{LONG}.fxrec', '.clip-group', '.emitter-detail'),
+                                      (f'{LONG}_8x8.png', '.flipbook-bar', '.flipbook-bar .viewer-popover'), (f'{LONG}_1.wav', '.sound-facts:visible', None)):
+                with self.subTest(width=width, language=language, name=name):
+                    page.goto(f'http://{NAME}{APP_PATH}?' + urlencode({'folder': folder, 'file': f'{folder}/{name}', 'lang': language}))
+                    page.locator(ready).wait_for()
+                    page.wait_for_timeout(200)
+                    self.assertEqual(page.evaluate(STAGE), [])
+                    if name.endswith('.gltf'):
+                        page.locator('.stage-tools [data-value="UV Checker"]').tap()
+                        page.locator('.uv-view[data-ready]').wait_for()
+                        page.wait_for_timeout(300)
+                        self.assertEqual(page.evaluate(STAGE), [], 'beside the UV layout')
+                    if menu:
+                        page.locator(f'{menu}>summary').tap()
+                        self.assertEqual([problem for problem in page.evaluate(STAGE) if 'wider' in problem], [])
+                        box, stage = page.locator(f'{menu}>.viewer-popover-body').bounding_box(), page.locator('#stage-viewport').bounding_box()
+                        self.assertGreaterEqual(box['x'], 0)
+                        self.assertLessEqual(box['x'] + box['width'], width)
+                        if name.endswith('.png'):
+                            self.assertGreaterEqual(box['y'], stage['y'])
+            page.context.close()
+        self.assertEqual(self.problems, [])
+
+    def test_a_long_name_is_read_with_a_sideways_drag(self):
+        folder = self.long_names()
+        page = self.open(viewport={'width': 360, 'height': 780})
+
+        def go(file=''):
+            page.goto(f'http://{NAME}{APP_PATH}?' + urlencode({'folder': folder, **({'file': f'{folder}/{file}'} if file else {})}))
+
+        def read(selector):
+            """Drags the name to its end. What is open, and where the page stands, stay as they were."""
+            place = page.locator(selector).first
+            place.wait_for()
+            page.wait_for_timeout(300)
+            state = '''() => [location.href, history.length, document.documentElement.hasAttribute('data-detail'),
+              document.querySelector('dialog[open]')?.id, document.querySelector('#touch-title').textContent, scrollY, document.querySelector('#inspector').scrollTop, window.taps].join()'''
+            page.evaluate("() => { window.taps = 0; addEventListener('click', () => window.taps++, true); }")
+            before, picked = page.evaluate(state), "node => node.querySelector('select')?.value"
+            chosen = place.evaluate(picked)
+            place.scroll_into_view_if_needed()
+            place.evaluate('node => node.scrollLeft = 0')
+            self.assertGreater(place.evaluate('node => node.scrollWidth - node.clientWidth'), 20, selector)
+            fade = "node => ['--more-before', '--more-after'].map(side => parseFloat(getComputedStyle(node).getPropertyValue(side)) > 0)"
+            page.wait_for_timeout(50)
+            self.assertEqual(place.evaluate(fade), [False, True], selector)
+            box = place.bounding_box()
+            y = box['y'] + min(9, box['height'] / 2)
+            for _ in range(20):
+                self.swipe(page, ((box['x'] + box['width'] * .85, y), (box['x'] + box['width'] * .15, y)))
+                page.wait_for_timeout(120)
+                if place.evaluate('node => node.scrollLeft + node.clientWidth >= node.scrollWidth - 1'):
+                    break
+            else:
+                self.fail(f'{selector}: the end of the name is never shown')
+            page.wait_for_timeout(100)
+            self.assertEqual(place.evaluate(fade), [True, False], selector)
+            self.assertEqual((page.evaluate(state), place.evaluate(picked)), (before, chosen), selector)
+            if chosen is not None:
+                reach = "node => node.querySelector('select').getBoundingClientRect().right - node.getBoundingClientRect().right"
+                self.assertGreaterEqual(place.evaluate(reach), -1, f'{selector}: the list ends before its name does')
+
+        go()
+        page.locator('.tile-open').first.wait_for()
+        read('.breadcrumb')
+        for view, name in (('grid', '.tile-lines strong'), ('list', '.tile-lines strong>span:first-child')):
+            page.locator(f'#view-modes [data-view={view}]').tap()
+            read(name)
+        page.locator('.tile-lines strong').first.tap()
+        self.until(page, "document.documentElement.hasAttribute('data-detail')")
+        read('#touch-title')
+        go(f'{LONG}.gltf')
+        read('.clip-group .long-choice>span')
+        self.assertEqual(page.locator('.meta-field', has_text=re.compile('clips', re.I)).locator('dd').inner_text(), '2')
+        clip = page.locator('.clip-group select')
+        clip.tap()
+        self.assertEqual(page.evaluate('window.taps'), 1)
+        clip.select_option('1')
+        self.assertLessEqual(page.locator('.clip-group .long-choice>span').evaluate('node => node.scrollWidth - node.clientWidth'), 0)
+        go(f'{LONG}_1.wav')
+        read('.sound-facts strong')
+        go(f'{LONG}_1.png')
+        compare = page.locator('.stage-tools .image-compare-control>button:visible').first
+        compare.tap()
+        page.go_back()
+        page.locator(f'.file-tile[data-entry$="{LONG}_2.png"] .tile-open').tap()
+        read('.image-compare-name')
+        compare.tap()
+        read('#compare .long-choice>span')
+        self.server.hub.request_reviews([{'asset_id': self.door, 'summary': 'A door.', 'files': [
+            {'path': f'{BETA}/Renders/Door.png', 'caption': 'The door, seen from the street on a winter evening'}]}])
+        page.goto(f'http://{NAME}{APP_PATH}')
+        page.locator('.queue-open', has_text='A door.').tap()
+        read('.review-strip .request-picture>span:last-child')
+        self.assertEqual(self.problems, [])
 
     def test_what_belongs_to_the_pc_is_not_offered_on_a_phone(self):
         page = self.open()

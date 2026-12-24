@@ -2,7 +2,7 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option,
 import {hubIcon, setIconButton} from './actions-menu.js';
 import {binSize, openSound, readSound, sampleRate, SoundPlayer} from './audio-player.js';
 import {buttonsFor, syncPlayButton} from './review-media.js';
-import {fingers} from './touch.js';
+import {fingers, newChoice, newName, showEnd} from './touch.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -291,7 +291,7 @@ export function makeAudioDeck({fileURL, notify, el, button, onstate}) {
       if (player.range?.end > opened.duration) { player.range = null; player.loop = false; }
       describe(); transport.sync(); view.place();
     });
-    player.set(next); view.set([next]); describe();
+    player.set(next); view.set([next]); describe(); name.scrollLeft = details.scrollLeft = 0;
     if (start || auditioning) controls.play();
   }
   return {element, transport: transport.element, playButton: transport.play, muteButton: controls.muteButton, select, toggle, mute: controls.mute,
@@ -353,6 +353,10 @@ export function makeSoundCompare({fileURL, notify, el, button}) {
     }
     for (const [i, {lane}] of lanes.entries()) lane.setAttribute('aria-pressed', String(i === active));
   }
+  function label(index) {
+    const {file} = tracks[index], {name} = lanes[index];
+    newName(name, file.name); $prop(name, 'title', file.path); showEnd(newChoice(selects[index]));
+  }
   function load(index) {
     const file = choices.get(selects[index].value);
     tracks[index]?.close();
@@ -360,7 +364,7 @@ export function makeSoundCompare({fileURL, notify, el, button}) {
       if (opened.problem === 'media') notify($t('could_not_open_the_audio_file'), true);
       if (tracks.length === 2) level();
     });
-    $text(lanes[index].name, file.name); $prop(lanes[index].name, 'title', file.path);
+    label(index);
     if (index === active) player.set(tracks[index], player.currentTime);
   }
   player.onchange = () => { transport.sync(); view.place(); };
@@ -370,7 +374,7 @@ export function makeSoundCompare({fileURL, notify, el, button}) {
   setIconButton($('sound-swap'), 'swap', $t('swap_a_and_b')).onclick = () => {
     const [a, b] = selects;
     [a.value, b.value] = [b.value, a.value]; tracks.reverse(); active = 1 - active;
-    for (const [i, {name}] of lanes.entries()) { $text(name, tracks[i].file.name); $prop(name, 'title', tracks[i].file.path); }
+    label(0); label(1);
     listen(active); view.set(tracks, active, true); level();
   };
   dialog.addEventListener('close', () => {

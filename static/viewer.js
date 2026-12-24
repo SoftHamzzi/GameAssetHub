@@ -4,7 +4,6 @@ import {three, moduleAt, readModel, analyze, loadedResourcePaths, modelResourceP
 import {cameraViews, hdrDefaults, mountViewerControls} from './viewer-controls.js';
 
 const number = $numberFormat({maximumFractionDigits: 2});
-const integer = $numberFormat();
 
 export function release(root) {
   const geometries = new Set(), materials = new Set(), textures = new Set(), skeletons = new Set(), bitmaps = new Set();
@@ -720,18 +719,7 @@ export async function createViewer(fileURL) {
       controls = mountViewerControls(toolbar, viewer, selected, asset, {
         overlay, expand, notify, bind, clips, T, canToggleSkeleton: !stats.skeletonOnly && stats.bones > 0,
       });
-      const bonesText = $t('bones_count', {p1: stats.bones});
-      if (stats.skeletonOnly) {
-        setSkeleton(true);
-        controls.stats($t('skeleton_stats', {p1: $t('skeleton'), p2: stats.bones, p3: clips.length}),
-          $t('shows_joints_and_animation_skeleton_without_any'));
-      } else {
-        const hudParts = [$t('tris_count', {p1: stats.rendered}), $t('verts_count', {p1: stats.slots}),
-          $t('meshes_count', {p1: stats.meshes})];
-        if (stats.bones) hudParts.push(bonesText);
-        controls.stats(joined(hudParts, ' · '),
-          $t('triangles_vertices_meshes_materials', {p1: integer.format(stats.rendered), p2: integer.format(stats.slots), p3: integer.format(stats.meshes), p4: integer.format(stats.materials.size)}));
-      }
+      if (stats.skeletonOnly) setSkeleton(true);
       if (clips.length) {
         clipSelect(0, {speed: 1, loop: true});
         if (stats.skeletonOnly) playback(true);

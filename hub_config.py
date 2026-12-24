@@ -250,22 +250,54 @@ def from_own_device(headers):
 
 
 class PhoneDoor:
-    """Whether the address a project turned on is still private. Tailscale is asked again every few seconds."""
+    """Whether the address a project turned on is still private.
+
+    Asking starts a program, which can take seconds on a busy PC. So nobody waits once the answer was yes: it counts on while
+    it is asked again beside the requests. A clear no ends it at once, and silence from Tailscale does after TRUST seconds.
+    """
+    FRESH, TRUST, DENIED = 10, 300, 2
 
     def __init__(self):
-        self.lock = threading.Lock()
-        self.known = None
+        self.lock = threading.Condition()
+        self.known = None  # (address, port), private, when it was asked, when Tailscale last confirmed it
+        self.asking = False
 
     def private(self, address, port):
-        # Everyone waiting here needs this one answer, and requests from this PC never come here.
+        key = address, port
         with self.lock:
-            if self.known is None or self.known[0] != (address, port) or time.monotonic() >= self.known[2]:
-                try:
-                    private = address in phone_addresses(port)
-                except PhoneError:
-                    private = False
-                self.known = (address, port), private, time.monotonic() + (10 if private else 2)
-            return self.known[1]
+            while True:
+                known, now = self.known, time.monotonic()
+                mine = known is not None and known[0] == key
+                if mine and known[1] and now - known[3] < self.TRUST:
+                    if now - known[2] >= self.FRESH and not self.asking:
+                        self.asking = True
+                        threading.Thread(target=self.ask, args=(key, known), daemon=True).start()
+                    return True
+                if mine and not known[1] and now - known[2] < self.DENIED:
+                    return False
+                if not self.asking:
+                    self.asking = True
+                    break
+                self.lock.wait()  # One question at a time: its answer is for everyone.
+        return self.ask(key, None)
+
+    def ask(self, key, last):
+        """Ask Tailscale once. `last` is the yes this question renews, which one missing answer does not end."""
+        private, silent = False, True
+        try:
+            private, silent = key[0] in phone_addresses(key[1]), False
+        except PhoneError:
+            pass
+        finally:
+            with self.lock:
+                now = time.monotonic()
+                if last is None:
+                    self.known = key, private, now, now
+                elif self.known is last:
+                    self.known = (key, True, now, last[3]) if silent else (key, private, now, now)
+                self.asking = False
+                self.lock.notify_all()
+        return private
 
 
 def project_identity(repo, config_path=None, state_dir=None):

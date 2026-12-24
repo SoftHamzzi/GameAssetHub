@@ -3,7 +3,7 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option,
 import {imageInspection, imageTools} from './image-inspect.js';
 import {boundedCanvas, downloadCanvasPNG} from './download.js';
 import {setIconButton} from './actions-menu.js';
-import {fingers} from './touch.js';
+import {fingers, newChoice, newName, showEnd} from './touch.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -50,7 +50,7 @@ export function makeCompare(fileURL, notify, el, button, sounds) {
       $prop(action, 'title', !reference ? set : reference.path === file?.path ? wait : both);
       element.toggleAttribute('data-held', Boolean(reference));
       name.hidden = clear.hidden = !reference;
-      $text(name, reference ? `A · ${reference.name}` : '');
+      newName(name, reference ? `A · ${reference.name}` : '');
       $prop(name, 'title', reference?.name ?? '');
     }
     controls.push(sync);
@@ -154,7 +154,7 @@ export function makeCompare(fileURL, notify, el, button, sounds) {
   view.onpointerleave = () => { if (hovered !== -1) inspectors[hovered].leave(); hovered = -1; };
   for (const [i, select] of selects.entries()) {
     select.onchange = () => {
-      inspectors[i].clear(); sheets[i].hidden = true;
+      inspectors[i].clear(); sheets[i].hidden = true; showEnd(newChoice(select));
       const file = choices.get(select.value);
       images[i].src = fileURL(file.path, file.version);
     };

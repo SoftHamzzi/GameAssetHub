@@ -4,7 +4,7 @@ import {showText} from './media-text.js';
 import {imageInspection} from './image-inspect.js';
 import {canBeSheet, mountFlipbook} from './flipbook.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
-import {touch, smaller, fingers, afar} from './touch.js';
+import {touch, smaller, fingers, newName, afar} from './touch.js';
 
 const $ = id => document.getElementById(id);
 
@@ -31,7 +31,7 @@ export function makeStage({el, button, api, fileURL, notify, copy, bind, audio, 
   function expand(control) {
     if (!current || onEnlarge()) return;
     if (modal.open) { closeModal(true); return; }
-    toggle = control; $text($('model-title'), current.name);
+    toggle = control; newName($('model-title'), current.name);
     const {kind} = current;
     $text($('model-kind'), kind === 'audio' ? $t('audio') : kind === 'video' ? $t('video') : kind === 'effect' ? $t('effects')
       : kind === 'text' ? $t('documents') : ['model', 'blend'].includes(kind) ? $t('3d_studio') : '');

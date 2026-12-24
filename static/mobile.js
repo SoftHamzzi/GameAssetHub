@@ -1,9 +1,9 @@
 /* The phone and tablet side of the page. A phone shows one panel at a time; a tablet shows a list beside what is open.
    Every panel, folder and sheet that opens is an entry in the browser's history, so the back button and the back swipe
    undo the last step instead of leaving the app. On a PC nothing here acts. */
-import {t as $t, text as $text} from './i18n.js';
+import {t as $t} from './i18n.js';
 import {setIconButton, hubIcon} from './actions-menu.js';
-import {phone, touch} from './touch.js';
+import {newName, phone, showEnd, touch} from './touch.js';
 
 const $ = id => document.getElementById(id);
 const root = document.documentElement, workspace = $('workspace');
@@ -35,14 +35,10 @@ export function makeMobile({browser, delivery, reviewing}) {
     root.dataset.screen = screen;
     root.toggleAttribute('data-detail', detail);
     for (const node of nav.children) node.setAttribute('aria-current', String(node.dataset.screen === screen));
-    $text(title, detail ? caption : screen === 'review' ? $t('review_requests') : $t('folders'));
+    newName(title, detail ? caption : screen === 'review' ? $t('review_requests') : $t('folders'));
     showPlace();
   }
-  // The open folder is at the end of its path, which can be longer than the screen.
-  function showPlace() {
-    const path = document.querySelector('.breadcrumb');
-    if (touch.matches) path.scrollLeft = path.scrollWidth;
-  }
+  const showPlace = () => showEnd(document.querySelector('.breadcrumb'));
   function go(nextScreen, nextDetail) {
     nextDetail &&= phone.matches;
     if (nextScreen === screen && nextDetail === detail) return;
@@ -153,7 +149,7 @@ export function makeMobile({browser, delivery, reviewing}) {
       if (screen === 'folders') { screen = 'files'; paint(); }
       record(Boolean(history.state?.screen) && !detail);
     },
-    caption(value) { caption = value; if (detail) $text(title, caption); },
+    caption(value) { caption = value; if (detail) newName(title, caption); },
     // The stage takes the whole screen of a phone, with the same picture, sound or model still open.
     enlarge() {
       if (!phone.matches) return false;

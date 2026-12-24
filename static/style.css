@@ -293,7 +293,9 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 .preview {display:grid;place-items:center;color:var(--muted)}
 .preview>canvas {width:100%;height:100%;display:block;touch-action:none;min-width:0;min-height:0}
 .preview-message {padding:15px;text-align:center;overflow-wrap:anywhere}
-.stage-overlay {pointer-events:none;overflow:visible;container-type:size}
+/* What floats over the stage shares its lower edge: notes, the clip bar, the axes. On a narrow stage the bar has the edge to itself. */
+.stage-overlay {pointer-events:none;overflow:visible;container-type:size;display:grid;
+  grid-template:minmax(0,1fr) auto / minmax(max-content,1fr) minmax(0,auto) minmax(max-content,1fr)}
 .stage-overlay button,.stage-overlay details {pointer-events:auto}
 .overlay-buttons {position:absolute;z-index:1;top:9px;right:9px;display:flex;align-items:center;gap:5px}
 .overlay-buttons>button,.viewer-popover>summary {border:1px solid var(--border);border-radius:6px;background:color-mix(in srgb,var(--panel-elevated) 83%,transparent);cursor:pointer}
@@ -324,6 +326,7 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 .wire-detail>summary {--icon-button-size:19px;--icon-size:13px;height:100%;border:0;background:transparent;color:inherit}
 .wire-detail .viewer-popover-body {left:0;right:auto;width:max-content;flex-wrap:nowrap}
 .emitter-detail .viewer-popover-body {left:0;right:auto;width:min(280px,65vw)}
+.emitter-detail .viewer-setting {grid-template-columns:minmax(0,1fr) auto;overflow-wrap:anywhere}
 .viewer-popover>summary::-webkit-details-marker {display:none}
 .viewer-popover-body>div+div,.viewer-popover-body>p {margin-top:6px}
 .overlay-buttons:has(>.viewer-settings[open]) {z-index:10}
@@ -348,26 +351,39 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 .viewer-setting>input[role=switch]::before {content:"";width:11px;height:11px;border-radius:50%;background:var(--muted)}
 .viewer-setting>input[role=switch]:checked {background:var(--accent-soft);border-color:var(--accent)}
 .viewer-setting>input[role=switch]:checked::before {justify-self:end;background:var(--accent-text)}
-.clip-group {position:absolute;z-index:1;bottom:8px;left:50%;transform:translateX(-50%);pointer-events:auto;
+.clip-group {position:relative;z-index:1;grid-area:2/2;place-self:end center;min-width:0;max-width:calc(100cqw - 16px);margin:0 8px 8px;pointer-events:auto;
   padding:3px 5px;background:var(--panel);border:1px solid var(--border);border-radius:6px}
 .clip-group .viewer-row {flex-wrap:nowrap;min-width:0}
-.clip-group select {max-width:105px}
+.clip-group .long-choice,.long-choice select {min-width:0}
+.long-choice>span,.compare-choices .long-choice {display:contents}
 .clip-group .viewer-row input[type=range] {width:55px}
 .clip-group output {white-space:nowrap;color:var(--muted);font-size:10px}
 .flipbook-bar .viewer-row input[type=range] {width:min(220px,30cqw)}
 .flipbook-bar output {min-width:52px;text-align:right}
-.flipbook-settings {width:min(300px,65vw)}
+.flipbook-bar .viewer-popover {position:static}
+.flipbook-bar .flipbook-settings {left:50%;right:auto;transform:translateX(-50%);width:min(300px,calc(100cqw - 18px));max-height:min(48dvh,calc(100cqh - 72px))}
 .flipbook-settings input[type=number] {justify-self:end;width:76px;min-height:24px;padding:2px 6px;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:5px}
 .flipbook-frame {display:block;width:100%;height:100%}
 .inspect-sheet[data-flipbook=dark] {background:#0c0e12}
 .inspect-sheet[data-flipbook=light] {background:#d9dce3}
-.grid-hud {position:absolute;left:11px;bottom:7px;font-size:10px;color:var(--muted);background:var(--stage-bg);padding:1px 4px;border-radius:4px}
-.stats-hud {position:absolute;z-index:1;top:9px;left:11px;font:600 11px/1.3 var(--mono);color:var(--text);background:color-mix(in srgb,var(--panel-elevated) 84%,transparent);border:1px solid var(--border);padding:4px 8px;border-radius:6px;pointer-events:auto;backdrop-filter:blur(4px);letter-spacing:.01em}
+.stage-notes {grid-area:2/1;place-self:end start;display:grid;justify-items:start;gap:3px;max-width:calc(100cqw - 104px);margin:0 0 7px 11px}
+.stage-notes>span {font-size:10px;color:var(--muted);background:var(--stage-bg);padding:1px 4px;border-radius:4px}
+.stage-notes>.effect-hud {color:var(--text);font-variant-numeric:tabular-nums}
 @container (max-width:310px) {
-  .stats-hud {top:42px;max-width:calc(100% - 22px)}
   .viewer-setting>.segmented>button {font-size:10px;padding-inline:1px}
 }
-.axis-gizmo {position:absolute;isolation:isolate;right:9px;bottom:8px;width:78px;height:78px}
+.axis-gizmo {position:relative;isolation:isolate;grid-area:2/3;place-self:end;width:78px;height:78px;margin:0 9px 8px 0}
+@container (max-width:640px) {
+  .clip-group {grid-column:1/-1}
+  .stage-notes,.axis-gizmo {grid-row:1}
+}
+/* The axes go only where the buttons above and the clip bar below leave them no room. */
+@container (max-height:124px) {
+  .axis-gizmo {display:none}
+}
+@container (max-width:640px) and (max-height:200px) {
+  .clip-group~.axis-gizmo,.axis-gizmo:has(~.clip-group) {display:none}
+}
 .axis-gizmo svg {width:100%;height:100%;opacity:.8}
 .axis-gizmo line {stroke:var(--axis);stroke-width:1.5}
 .axis-0 {--axis:#e76b70}.axis-1 {--axis:#74c389}.axis-2 {--axis:#6aa7ef}

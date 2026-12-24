@@ -329,7 +329,6 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
     if (geometry) {
       if (geometry.skeletonOnly) {
         field(fields, $t('format'), $t('skeleton_without_meshes'));
-        field(fields, $t('clips'), number.format(geometry.clips));
       } else {
         field(fields, $t('triangles_tris'), number.format(geometry.triangles));
         field(fields, $t('vertices_verts'), number.format(geometry.vertices));
@@ -337,6 +336,7 @@ export function makeInspector({el, button, pressed, api, copy, section, statuses
       }
       if (geometry.materials?.length) field(fields, $t('materials'), number.format(geometry.materials.length));
       if (geometry.bones) field(fields, $t('bones'), number.format(geometry.bones));
+      if (geometry.clips || geometry.skeletonOnly) field(fields, $t('clips'), number.format(geometry.clips));
       field(fields, $t('bounding_box'), $t('file_units', {p1: joined(geometry.bounds.map(number.format), ' × ')}));
     }
     const dimensions = detail?.files.find(item => item.path === file.path)?.dimensions;

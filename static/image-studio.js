@@ -2,7 +2,7 @@ import {t as $t, text as $text, prop as $prop, MessageError as $MessageError, er
 import {downloadAdjusted, imageInspection, imageTools} from './image-inspect.js';
 import {imageCrop} from './image-crop.js';
 import {setIconButton} from './actions-menu.js';
-import {fingers} from './touch.js';
+import {fingers, newName} from './touch.js';
 
 const $ = id => document.getElementById(`studio-${id}`);
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
@@ -204,7 +204,7 @@ export function makeImageStudio({fileURL, compare, save, saved}) {
   function load() {
     resetLayer(); status(); message($t('loading_image'));
     const file = current();
-    $text($('title'), file.name); $text($('resolution'), '');
+    newName($('title'), file.name); $text($('resolution'), '');
     $text($('count'), `${index + 1} / ${files.length}`);
     if (file.blob) objectURL = URL.createObjectURL(file.blob);
     $prop(base, 'alt', file.name); base.src = objectURL ?? fileURL(file.path, file.version);

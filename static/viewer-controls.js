@@ -2,6 +2,7 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option,
   errorText, joined, number, numberFormat} from './i18n.js';
 import {downloadBlob} from './download.js';
 import {setIconButton} from './actions-menu.js';
+import {newChoice} from './touch.js';
 
 export const hdrDefaults = {intensity: 1, rotation: 145, blur: .1, brightness: 1};
 
@@ -128,7 +129,7 @@ const effectLimits = {
 };
 const rendererNames = {sprite: $t('effect_sprites'), mesh: $t('effect_meshes'), ribbon: $t('effect_ribbons')};
 
-function effectControls(host, viewer, effect, notify, hud) {
+function effectControls(host, viewer, effect, notify, notes) {
   const menu = details('', host, 'viewer-popover emitter-detail');
   setIconButton(menu.firstChild, 'checkList', $t('emitters')).setAttribute('role', 'button');
   const list = element('div', '', 'viewer-popover-body'); menu.append(list);
@@ -137,8 +138,8 @@ function effectControls(host, viewer, effect, notify, hud) {
     const control = settingSwitch(list, emitter.name, true, on => viewer.setEmitter(index, on));
     $prop(control.parentElement, 'title', joined(types.map(type => rendererNames[type]), ', '));
   });
-  const {materials, notes = [], emitters} = effect.recording;
-  const limits = new Set([...[...materials, ...emitters.flatMap(item => item.renderers)].flatMap(item => item.notes ?? []), ...notes.map(item => item.note)]
+  const {materials, notes: remarks = [], emitters} = effect.recording;
+  const limits = new Set([...[...materials, ...emitters.flatMap(item => item.renderers)].flatMap(item => item.notes ?? []), ...remarks.map(item => item.note)]
     .map(note => effectLimits[note]).filter(Boolean));
   if (limits.size) {
     list.append(element('p', $t('effect_redraw_differs'), 'dimension'));
@@ -150,7 +151,7 @@ function effectControls(host, viewer, effect, notify, hud) {
       .catch(error => notify(errorText(error), true))), 'image', $t('effect_engine_clip'), $t('effect_engine_clip_hint'));
     reference.setAttribute('aria-pressed', 'false'); host.append(reference);
   }
-  hud.hidden = false;
+  const hud = element('span', '', 'effect-hud'); notes.prepend(hud);
   let last;
   return {
     showFrame(frame, frames, count) {
@@ -169,8 +170,7 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
   const reset = setIconButton(button(), 'reset', $t('reset_view'), $t('reset_view_home'));
   bind(fit, 'fit'); bind(reset, 'reset');
   overlayActions.append(grow, fit, reset); overlay.append(overlayActions);
-  const statsHud = element('div', '', 'stats-hud'); statsHud.hidden = true; overlay.append(statsHud);
-  const hud = element('span', '', 'grid-hud'); overlay.append(hud);
+  const notes = element('div', '', 'stage-notes'), hud = element('span', '', 'grid-hud'); notes.append(hud); overlay.append(notes);
   const bearing = orientation(T, overlay, bind);
   const wireSplit = element('div', '', 'segmented wire-split');
   wireSplit.setAttribute('role', 'group');
@@ -215,7 +215,7 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     else selectUv();
   };
   let showFrame = () => {}, showReference = () => {};
-  if (effect) ({showFrame, showReference} = effectControls(host, viewer, effect, notify, statsHud));
+  if (effect) ({showFrame, showReference} = effectControls(host, viewer, effect, notify, notes));
   if (canToggleSkeleton) {
     const skeleton = setIconButton(button('', () => {
       const on = skeleton.getAttribute('aria-pressed') !== 'true';
@@ -288,7 +288,9 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     const play = setIconButton(button(), 'play', $t('play_clip'), $t('play_clip_space'));
     bind(play, 'play', {play: viewer.toggleClip}); transport.append(play);
     const names = select('', clips.map((clip, i) => [$live(() => `${clip.name || $t('unnamed_2')} (${numberFormat().format(i + 1)})`), i]), transport,
-      index => viewer.clipSelect(Number(index), {loop: looping, speed: rate}));
+      index => { newChoice(names); viewer.clipSelect(Number(index), {loop: looping, speed: rate}); });
+    const place = element('span'); names.before(place); place.append(names); place.parentElement.classList.add('long-choice');
+    newChoice(names);
     $attr(names, 'aria-label', $t('animation_clip'));
     pickClip = index => { if (names.value !== String(index)) { names.value = index; names.onchange(); } };
     settingSwitch(animation, $t('loop_playback'), true, on => { looping = on; viewer.clipLoop(on); });
@@ -331,7 +333,6 @@ export function mountViewerControls(host, viewer, file, asset, {overlay, expand,
     hdrStatus(text) { $text(hdrNote, text); },
     environment(on) { lightPreset(on); backdrop(on); },
     diagnostic(text) { $text(diagnostic, text); },
-    stats(text, title = '') { $text(statsHud, text); $prop(statsHud, 'title', title); statsHud.hidden = !text; },
     gridSize(value) { $text(hud, $t('grid_cell_size', {p1: value})); },
     bearing, turntable(on) { turn.checked = on; }, clipTime: syncTime, playing: syncPlay, pickClip,
     effectFrame: showFrame, reference: showReference,

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1] - 2026-12-24
+
+- A long name on a phone or tablet can be read to its end: drag it sideways. A soft edge shows that there is more. This works for file and clip names, folder paths, review requests and both sides of a comparison, and the drag never opens or changes what the name belongs to. A tap still does what it did.
+- A model's triangles, vertices, meshes, bones and clips are listed under **Metadata** and no longer lie over the 3D stage, on a computer too.
+- Buttons and lists on the stage stay inside their bar however long an animation or emitter name is, and no longer cover the grid size, the axes or each other.
+- On a phone, the settings of a flipbook open whole instead of being cut off at the top of the stage, and a sound's name no longer runs under the enlarge button.
+- A phone no longer loses its connection for a moment, or waits, when the PC is so busy that Tailscale answers slowly. The page keeps working while the address is checked again beside it.
+
 ## [1.3.0] - 2026-12-24
 
 - **Works on phones and tablets.** The phone has its own layout with **Reviews**, **Files** and **Folders** at the bottom, one screen at a time. Swipe between a request's files, pinch into a picture or UV layout, turn a 3D model with a finger, play sounds, answer and deliver. The save buttons stay above the keyboard, and the back button closes what is open before it leaves a screen. A tablet shows two panels. The layout on a computer has not changed.

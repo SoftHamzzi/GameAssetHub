@@ -3106,7 +3106,7 @@ class PreviewBrowser(HTTPFixture):
         self.addCleanup(fixture(self.root, path, effect_recording()).unlink)
         self.open_preview(path)
         page = self.page
-        hud = page.locator('.stats-hud')
+        hud = page.locator('.effect-hud')
         expect(hud).to_contain_text('/ 2', timeout=30_000)
         page.locator('.clip-group button').click()
         scrub = page.locator('.clip-group input[type=range]')
@@ -4824,7 +4824,7 @@ class PreviewBrowser(HTTPFixture):
         fixture(self.root, texture, png((46, 108, 84)))
         self.page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
         self.open_preview(model)
-        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형 1')
+        expect(self.page.locator('.meta-field', has_text='TRIS (삼각형)').locator('dd')).to_have_text('1')
         self.page.get_by_role('button', name='Surface.obj 동작', exact=True).click()
         menu = self.page.get_by_role('menu', name='에셋 동작')
         expect(menu.get_by_role('menuitem')).to_have_text([
@@ -4881,7 +4881,7 @@ class PreviewBrowser(HTTPFixture):
         fixture(self.root, path, b'v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n')
         self.open_preview(path)
         canvas = self.page.locator('#stage-surface canvas')
-        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형')
+        expect(self.page.locator('#inspector-info')).to_contain_text('삼각형')
         self.page.evaluate("""async () => {
           const {three} = await import('/model-assets.js');
           const {PerspectiveCamera} = await three();
@@ -5009,7 +5009,7 @@ class PreviewBrowser(HTTPFixture):
         # A different, flat HDR is sufficient to distinguish the local source from the room.
         fixture(self.root, f'{ALPHA}/Export/Local.hdr', b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n' + bytes([25, 95, 160, 129]) * 16)
         self.open_preview(path)
-        expect(self.page.locator('.stats-hud')).to_contain_text('삼각형')
+        expect(self.page.locator('#inspector-info')).to_contain_text('삼각형')
         canvas = self.page.locator('#stage-surface canvas')
         clip = canvas.bounding_box()
         clip.update(x=clip['x'] + 8, y=clip['y'] + 50, width=50, height=32)
@@ -5137,7 +5137,8 @@ class PreviewBrowser(HTTPFixture):
                 path = f'{BETA}/Reach.{suffix}'
                 fixture(self.root, path, contents)
                 self.open_preview(path)
-                expect(self.page.locator('.stats-hud')).to_have_text('스켈레톤 · 본 3 · 클립 1')
+                for name, value in (('BONES (본)', '3'), ('CLIPS (클립)', '1')):
+                    expect(self.page.locator('.meta-field', has_text=name).locator('dd')).to_have_text(value)
                 self.page.wait_for_function("() => Number(document.querySelector('[aria-label=\"클립 탐색\"]').value) > .15")
                 self.page.get_by_role('button', name='클립 일시 정지', exact=True).click()
                 expect(self.page.get_by_role('button', name='클립 재생', exact=True)).to_be_visible()

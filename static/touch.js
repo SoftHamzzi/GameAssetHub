@@ -1,6 +1,18 @@
+import {text as $text} from './i18n.js';
+
 // What the page does differently where a finger is the main pointer. A window on a PC never matches.
 export const touch = matchMedia('(pointer: coarse)');
 export const phone = matchMedia('(pointer: coarse) and (max-width: 640px), (pointer: coarse) and (max-height: 500px)');
+
+/* On a phone or tablet a name too long for its place is drawn sideways by a finger (mobile.css). A new name starts at its
+   beginning; a path starts at its end, where the file is. */
+export function newName(node, name) { $text(node, name); node.scrollLeft = 0; }
+export function showEnd(node) { if (touch.matches) node.scrollLeft = node.scrollWidth; }
+// After another name is chosen in a list of long names.
+export function newChoice(select) {
+  const place = select.parentElement;
+  place.dataset.name = select.selectedOptions[0].text; place.scrollLeft = 0; return place;
+}
 
 // The page of another device: the hub says so, and refuses there whatever belongs to its own PC.
 export const afar = document.documentElement.hasAttribute('data-afar');
