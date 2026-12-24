@@ -160,6 +160,21 @@ Filter to what is in the engine and copy its path. Unreal, Unity, Godot or your 
 - **Turn off phone access** keeps other devices out at once and removes the address if the hub added it.
 - With [Pillow](https://pypi.org/project/pillow/) installed (`python -m pip install Pillow`), the phone gets smaller copies of pictures and loads the original when you zoom in. Without it everything works, only slower on a weak connection.
 
+### Review notifications
+
+A phone, tablet or browser can show a notification when an AI asks for a review, even while the hub's page is closed. It is off until you turn it on, on each device separately.
+
+1. Open the hub on that device. On an iPhone or iPad (16.4 or later) open it from the home screen; Safari tabs cannot receive notifications.
+2. In **Settings → App and phone**, turn on **Notify this device of review requests** and allow it when the browser asks.
+3. Press **Send a test notification**.
+
+- One batch of requests makes one notification. Tapping it opens **Reviews**.
+- The notification says how many requests are waiting when the device can reach the hub, and only that there is something to review when it cannot, for example with Tailscale off. It never contains an asset's name.
+- Notifications travel through the browser maker's service (Google, Microsoft, Apple or Mozilla), so the computer and the device both need the internet. The hub sends that service an empty message. [What the service can see](SECURITY.md#notifications).
+- The computer must be on with the hub running. A request made while it is off is announced when the hub starts again.
+- **Devices with notifications** lists every device; **Remove** stops one of them. Devices added through the phone address are not notified while phone access is off.
+- The empty messages carry a signature, made by Windows itself or by the `openssl` program on macOS and Linux. Without it, the setting says so and stays off.
+
 ## Interface language
 
 ![Display settings with the language selector and the Add a language form](docs/screenshots/language-settings.png)
@@ -222,7 +237,7 @@ Copy [`hub_config.example.json`](hub_config.example.json) to `hub_config.json` a
 
 Run `python server.py` without `--dir`. It looks for `hub_config.json` in the working directory, then next to the script. Without config, it browses the working directory, excluding hidden folders, `node_modules`, and `__pycache__`. Library paths are relative to the project root and must not overlap. By default, the config folder is the project root; use `--config path/to/hub_config.json` to select a file or `--repo-root path/to/project` to set another base. An embedded legacy config beside the script can infer the enclosing Git checkout.
 
-`state_dir` may be project-relative or absolute. It stores `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`, `plugins/` and `plugins.json`. Back up the state directory to keep reviews, attachments and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. Older `reviews.json` in the state directory, `_AssetHub/reviews.json`, and `organization.json` are read until their replacement is first written and are not modified.
+`state_dir` may be project-relative or absolute. It stores `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`, `plugins/`, `plugins.json` and `notifications/` (the signing key and the devices). Back up the state directory to keep reviews, attachments and organization; thumbnail caches can be rebuilt. State is kept out of the catalog. Older `reviews.json` in the state directory, `_AssetHub/reviews.json`, and `organization.json` are read until their replacement is first written and are not modified.
 
 For older layouts, use any of `source_art`, `source_audio`, and `art_docs` instead of `roots`.
 
@@ -378,7 +393,7 @@ The hub writes JSON Lines to `taste_log.jsonl` and Markdown to `YYYY-MM-DD.md` (
 
 ## Tests and credits
 
-Run `python -B -m unittest test_asset_hub test_phone` from the source folder. Node.js enables browser-module checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also run browser scenarios. See the [contribution guide](CONTRIBUTING.md).
+Run `python -B -m unittest test_asset_hub test_phone test_notifications` from the source folder. Node.js enables browser-module checks. With Python Playwright, Microsoft Edge, and internet access, set `ASSETHUB_BROWSER_TESTS=1` to also run browser scenarios. See the [contribution guide](CONTRIBUTING.md).
 
 The studio layout was inspired by [Game Asset Manager](https://github.com/iam-aydin/Game-Asset-Manager). The 3D viewer uses [Three.js](https://threejs.org/), and the embedded thumbnail reader follows [Blender’s `.blend` file header and block format](https://github.com/blender/blender/blob/main/scripts/modules/_blendfile_header.py). The screenshots use procedural demo assets.
 

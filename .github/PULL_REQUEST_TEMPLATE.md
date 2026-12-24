@@ -8,7 +8,7 @@
 
 ## Tests
 
-<!-- Report the result of `python -B -m unittest test_asset_hub test_phone`. Name any skipped opt-in checks and why. -->
+<!-- Report the result of `python -B -m unittest test_asset_hub test_phone test_notifications`. Name any skipped opt-in checks and why. -->
 
 ## Screenshots
 

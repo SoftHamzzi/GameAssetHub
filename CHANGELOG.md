@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0] - 2026-12-24
+
+- **Notifications for review requests.** Turn on **Settings → App and phone → Notify this device of review requests** on a phone, tablet or computer, and it tells you when an AI asks for a review, even while the hub's page is closed. Tapping it opens **Reviews**. Each device has its own switch, off at first, with a test button and a list where any device can be removed. [How to turn it on](README.md#review-notifications).
+- The browser maker's notification service gets an empty message: no asset names, no text, no pictures. [What it can see](SECURITY.md#notifications).
+- On an iPhone or iPad, notifications need iOS or iPadOS 16.4 and the hub added to the home screen.
+
 ## [1.3.1] - 2026-12-24
 
 - A long name on a phone or tablet can be read to its end: drag it sideways. A soft edge shows that there is more. This works for file and clip names, folder paths, review requests and both sides of a comparison, and the drag never opens or changes what the name belongs to. A tap still does what it did.

@@ -1,10 +1,15 @@
-"""How other programs and devices reach this hub: AI tools through MCP, a phone through a private Tailscale address.
+"""How this hub and the outside reach each other: AI tools through MCP, a phone through a private Tailscale address,
+and the notifications the hub sends to devices that asked for them.
 
 An installed hub checks an update against its own list of file names, so a new module here would stop every
-older install from updating. That is why the phone part lives in this file.
+older install from updating. That is why the phone and notification parts live in this file.
 """
 
+from base64 import urlsafe_b64encode
+import ctypes
+from functools import cached_property
 from hashlib import sha256
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -15,9 +20,13 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from catalog import HubError
 from hub_i18n import msg
+from hub_update import read_object, write_object
 
 HOME = Path(__file__).resolve().parent
 TOOL_NAME = 'game-asset-hub'
@@ -298,6 +307,372 @@ class PhoneDoor:
                 self.asking = False
                 self.lock.notify_all()
         return private
+
+
+# Notifications (Web Push, RFC 8030 and RFC 8292). A push carries no content, so the service in between learns nothing
+# about the project: the device wakes up and asks this hub itself.
+PUSH_HOST = re.compile(r'fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com'
+                       r'|(?:[a-z0-9-]{1,63}\.)+(?:push\.apple\.com|notify\.windows\.com)')
+PUSH_ENDPOINT = re.compile(r"(https://([a-z0-9.-]{1,253}))/[A-Za-z0-9._~:/?@!$&'()*+,;=%-]*")
+PUSH_CONTACT = 'https://github.com/SoftHamzzi/GameAssetHub'
+PUSH_TTL = 4 * 3600
+TOKEN_LIFE = 12 * 3600
+MAX_DEVICES = 20
+
+
+def push_origin(endpoint):
+    """The push service an address belongs to. None unless it is one of the browsers' own: a page sends the address,
+    and the hub must never contact anything else for it."""
+    match = PUSH_ENDPOINT.fullmatch(endpoint) if isinstance(endpoint, str) and len(endpoint) <= 2048 else None
+    return match[1] if match and PUSH_HOST.fullmatch(match[2]) else None
+
+
+def write_private(path, data):
+    """A new file only its owner can read, from its first moment."""
+    path.unlink(missing_ok=True)
+    with open(path, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+        file.write(data)
+
+
+class WindowsBlob(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_ulong), ('data', ctypes.POINTER(ctypes.c_char))]
+
+
+class WindowsSigner:
+    """P-256 signatures by Windows itself (CNG). The key at rest is encrypted for this Windows user (DPAPI)."""
+
+    file = 'key.bin'
+
+    def __init__(self):
+        self.bcrypt = ctypes.WinDLL('bcrypt')
+        self.algorithm = ctypes.c_void_p()
+        self.ask('BCryptOpenAlgorithmProvider', ctypes.byref(self.algorithm), 'ECDSA_P256', None, 0)
+
+    def ask(self, name, *arguments):
+        if status := getattr(self.bcrypt, name)(*arguments):
+            raise OSError(f'{name}: {status & 0xffffffff:#x}')
+
+    @staticmethod
+    def protect(name, data):
+        kept = ctypes.create_string_buffer(data, len(data))
+        source, result = WindowsBlob(len(data), kept), WindowsBlob()
+        # 1: never show a window.
+        if not getattr(ctypes.WinDLL('crypt32'), name)(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+            raise OSError(f'{name} failed')
+        try:
+            return ctypes.string_at(result.data, result.size)
+        finally:
+            ctypes.WinDLL('kernel32').LocalFree(result.data)
+
+    def create(self, path):
+        key, size = ctypes.c_void_p(), ctypes.c_ulong()
+        self.ask('BCryptGenerateKeyPair', self.algorithm, ctypes.byref(key), 256, 0)
+        try:
+            self.ask('BCryptFinalizeKeyPair', key, 0)
+            blob = ctypes.create_string_buffer(104)
+            self.ask('BCryptExportKey', key, None, 'ECCPRIVATEBLOB', blob, len(blob), ctypes.byref(size), 0)
+        finally:
+            self.bcrypt.BCryptDestroyKey(key)
+        write_private(path, self.protect('CryptProtectData', blob.raw))
+
+    def read(self, path):
+        blob = self.protect('CryptUnprotectData', path.read_bytes())
+        if len(blob) != 104:
+            raise OSError('not a P-256 key')
+        return blob
+
+    def public(self, path):
+        return b'\4' + self.read(path)[8:72]  # The blob is a header of 8 bytes, then X, Y and the secret number.
+
+    def sign(self, path, data):
+        blob, key, size = self.read(path), ctypes.c_void_p(), ctypes.c_ulong()
+        self.ask('BCryptImportKeyPair', self.algorithm, None, 'ECCPRIVATEBLOB', ctypes.byref(key), blob, len(blob), 0)
+        try:
+            signature = ctypes.create_string_buffer(64)
+            self.ask('BCryptSignHash', key, None, sha256(data).digest(), 32, signature, 64, ctypes.byref(size), 0)
+        finally:
+            self.bcrypt.BCryptDestroyKey(key)
+        return signature.raw
+
+
+class OpensslSigner:
+    """P-256 signatures by the openssl program, for systems without one of their own that Python can reach."""
+
+    file = 'key.pem'
+
+    def __init__(self, program):
+        self.program = program
+
+    def run(self, *arguments, data=b''):
+        try:
+            done = subprocess.run([self.program, *map(str, arguments)], input=data, capture_output=True, timeout=20,
+                                  creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+        except subprocess.TimeoutExpired as exc:
+            raise OSError('openssl does not answer') from exc
+        if done.returncode or not done.stdout:
+            raise OSError('openssl refused')
+        return done.stdout
+
+    def create(self, path):
+        write_private(path, self.run('ecparam', '-name', 'prime256v1', '-genkey', '-noout'))
+
+    def public(self, path):
+        return self.run('ec', '-in', path, '-pubout', '-outform', 'DER')[-65:]
+
+    def sign(self, path, data):
+        # openssl writes two whole numbers in DER; the token holds both as 32 bytes.
+        der, numbers, at = self.run('dgst', '-sha256', '-sign', path, data=data), [], 2
+        for _ in range(2):
+            end = at + 2 + der[at + 1]
+            numbers.append(int.from_bytes(der[at + 2:end]).to_bytes(32))
+            at = end
+        return b''.join(numbers)
+
+
+def push_signer():
+    if sys.platform == 'win32':
+        return WindowsSigner()
+    program = shutil.which('openssl')
+    return OpensslSigner(program) if program else None
+
+
+def base64url(data):
+    return urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+push_service = build_opener(NoRedirect)
+
+
+def wake(endpoint, authorization, ttl):
+    """One empty push. Returns the answer's status, 0 without one, and how long the service asks to wait."""
+    request = Request(endpoint, data=b'', method='POST', headers={
+        'Authorization': authorization, 'TTL': str(ttl), 'Urgency': 'normal', 'Topic': 'reviews',
+        'Content-Type': 'application/octet-stream', 'User-Agent': 'GameAssetHub'})
+    try:
+        with push_service.open(request, timeout=10) as response:
+            return response.status, 0
+    except HTTPError as exc:
+        with exc:
+            after = exc.headers.get('Retry-After', '')
+            return exc.code, int(after) if re.fullmatch(r'[0-9]{1,6}', after) else 0
+    except (OSError, HTTPException):
+        return 0, 0
+
+
+class Notifier:
+    """The devices that asked to hear about new review requests, and the pushes to them.
+
+    Requests are saved by this server and by the MCP processes of AI tools. The server alone sends, after it sees a
+    new request in the review file, so one saved batch is one push to each device, whoever saved it.
+    `requests()` returns when each request came, all of them and those still waiting. `approval()` returns the
+    private address that other devices may use now.
+    """
+
+    def __init__(self, folder, review_file, requests, approval):
+        self.folder, self.review_file, self.requests, self.approval = folder, review_file, requests, approval
+        self.lock = threading.RLock()
+        self.changed = threading.Event()
+        self.problems, self.tests, self.tokens, self.queue = {}, {}, {}, {}
+        self.seen = self.stamp = None
+        self.waiting = set()
+
+    @cached_property
+    def signer(self):
+        return push_signer()
+
+    @cached_property
+    def kept(self):
+        return {'devices': {}, 'expired': [], 'told': '', **read_object(self.folder / 'devices.json')}
+
+    def keep(self):
+        write_object(self.folder / 'devices.json', self.kept)
+
+    @cached_property
+    def key(self):
+        """The public half of the key. None until a device first asks for notifications, or when it cannot be read."""
+        path = self.signer and self.folder / self.signer.file
+        try:
+            return base64url(self.signer.public(path)) if path and path.is_file() else None
+        except OSError:
+            return None
+
+    def status(self):
+        with self.lock:
+            address = self.approval()[0]
+            return {'available': self.signer is not None, 'key': self.key, 'expired': self.kept['expired'],
+                    'devices': [{'id': device, 'name': entry['name'], 'added': entry['added'],
+                                 'paused': entry['address'] not in (None, address), 'problem': self.problems.get(device)}
+                                for device, entry in self.kept['devices'].items()]}
+
+    def make_key(self):
+        with self.lock:
+            if self.signer is None:
+                raise HubError(409, msg('notify_no_openssl'))
+            if self.key is None:
+                self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (self.folder / '.gitignore').write_text('*\n', encoding='ascii')
+                # Every device is tied to the key it was turned on with, so a new key starts a new list.
+                for device in list(self.kept['devices']):
+                    self.forget(device)
+                self.keep()
+                self.signer.create(self.folder / self.signer.file)
+                self.tokens.clear()
+                del self.key
+            return {'key': self.key}
+
+    def add(self, data, address):
+        """`address` is the private address the device came through, None for this PC."""
+        endpoint, name, replaces = data.get('endpoint'), data.get('name'), data.get('replaces')
+        if push_origin(endpoint) is None:
+            raise HubError(400, msg('notify_service_unknown'))
+        if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= 60:
+            raise HubError(400, msg('check_the_json_format'))
+        device = sha256(endpoint.encode('ascii')).hexdigest()[:16]
+        with self.lock:
+            devices = self.kept['devices']
+            if self.key is None:
+                raise HubError(409, msg('notify_key_unreadable'))
+            if not devices:
+                # Only what comes from now on is news.
+                self.kept['told'] = max(self.requests()[0], default='')
+                self.seen = None
+            if isinstance(replaces, str) and replaces != device:
+                self.forget(replaces)
+            if device not in devices and len(devices) >= MAX_DEVICES:
+                raise HubError(409, msg('notify_too_many', p1=MAX_DEVICES))
+            devices[device] = {'endpoint': endpoint, 'name': name.strip(), 'added': int(time.time()), 'address': address}
+            self.kept['expired'] = [item for item in self.kept['expired'] if item != device]
+            self.problems.pop(device, None)
+            self.keep()
+            self.changed.set()
+            return self.status()
+
+    def forget(self, device):
+        for held in (self.kept['devices'], self.problems, self.tests, self.queue):
+            held.pop(device, None)
+
+    def remove(self, device):
+        with self.lock:
+            if device in self.kept['devices']:
+                self.forget(device)
+                self.keep()
+            return self.status()
+
+    def test(self, device):
+        with self.lock:
+            if device not in self.kept['devices']:
+                raise HubError(404, msg('notify_device_unknown'))
+            self.tests[device] = time.monotonic() + 60
+        self.send(device, 60)
+        with self.lock:
+            if device not in self.kept['devices']:
+                raise HubError(410, msg('notify_expired'))
+            if problem := self.problems.get(device):
+                self.tests.pop(device, None)
+                raise HubError(502, problem)
+        return {'sent': True}
+
+    def is_test(self, device):
+        """Whether the push that woke this device was the test it asked for."""
+        with self.lock:
+            return self.tests.pop(device, 0) > time.monotonic()
+
+    def authorization(self, origin):
+        now = time.time()
+        token, until = self.tokens.get(origin, ('', 0))
+        if not 3600 < until - now <= TOKEN_LIFE:
+            until = int(now) + TOKEN_LIFE
+            claims = {'typ': 'JWT', 'alg': 'ES256'}, {'aud': origin, 'exp': until, 'sub': PUSH_CONTACT}
+            text = '.'.join(base64url(json.dumps(part, separators=(',', ':')).encode('ascii')) for part in claims)
+            token = f'{text}.{base64url(self.signer.sign(self.folder / self.signer.file, text.encode("ascii")))}'
+            self.tokens[origin] = token, until
+        return f'vapid t={token}, k={self.key}'
+
+    def send(self, device, ttl):
+        """Wake one device. Returns None when that is settled, or how long the service wants to be left alone first."""
+        with self.lock:
+            endpoint = self.kept['devices'][device]['endpoint']
+            origin = push_origin(endpoint)
+            try:
+                if origin is None or self.key is None:
+                    raise OSError
+                authorization = self.authorization(origin)
+            except OSError:
+                self.problems[device] = msg('notify_key_unreadable')
+                return None
+        status, after = wake(endpoint, authorization, ttl)
+        with self.lock:
+            if device not in self.kept['devices']:
+                return None
+            if status in (404, 410):
+                # The browser may not know yet that its registration ended. Its page asks here and registers again.
+                self.forget(device)
+                self.kept['expired'] = [*self.kept['expired'], device][-MAX_DEVICES:]
+                self.keep()
+                return None
+            if 200 <= status < 300:
+                self.problems.pop(device, None)
+                return None
+            again = status in (0, 408, 429) or status >= 500
+            self.problems[device] = (msg('notify_offline') if not status else msg('notify_busy', p1=status) if again
+                                     else msg('notify_refused', p1=status))
+            return after if again else None
+
+    def look(self, now):
+        """Queue a push for a request that was not there at the last look, then send what is due."""
+        with self.lock:
+            devices = self.kept['devices']
+            if not devices:
+                return
+            try:
+                info = self.review_file.stat()
+                stamp = info.st_mtime_ns, info.st_size, info.st_ino
+            except FileNotFoundError:
+                stamp = None
+            if self.seen is None or stamp != self.stamp:
+                known, self.waiting = self.requests()
+                seen = {at for at in known if at <= self.kept['told']} if self.seen is None else self.seen
+                new = self.waiting - seen
+                self.seen, self.stamp = known, stamp
+                if new:
+                    self.kept['told'] = max(new)
+                    self.keep()
+                    # A newer request takes the place of one that is still being tried.
+                    self.queue = {device: {'at': max(new), 'until': now + PUSH_TTL, 'due': now, 'tries': 0} for device in devices}
+            if not self.queue:
+                return
+            address = self.approval()[0]
+            for device, job in list(self.queue.items()):
+                if job['at'] not in self.waiting or now >= job['until'] or devices[device]['address'] not in (None, address):
+                    del self.queue[device]
+            due = [(device, job) for device, job in self.queue.items() if job['due'] <= now]
+        for device, job in due:
+            with self.lock:
+                if self.queue.get(device) is not job:
+                    continue
+            after = self.send(device, max(1, int(job['until'] - now)))
+            with self.lock:
+                if self.queue.get(device) is not job:
+                    continue
+                if after is None:
+                    del self.queue[device]
+                else:
+                    job['due'] = now + max(after, min(5 * 4 ** job['tries'], 300))
+                    job['tries'] += 1
+
+    def run(self):
+        while True:
+            self.changed.clear()
+            try:
+                self.look(time.time())
+            except (HubError, OSError):
+                pass  # The review file is being replaced or cannot be read now. The next look finds the same news.
+            self.changed.wait(1 if self.kept['devices'] else None)
 
 
 def project_identity(repo, config_path=None, state_dir=None):

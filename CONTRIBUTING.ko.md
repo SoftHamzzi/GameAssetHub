@@ -17,7 +17,7 @@ Python 3.11 이상과 공유 가능한 테스트 에셋 폴더를 사용하세�
 ## 테스트하기
 
 ```sh
-python -B -m unittest test_asset_hub test_phone
+python -B -m unittest test_asset_hub test_phone test_notifications
 ```
 
 - 기본 테스트에는 브라우저나 Blender가 필요하지 않습니다. `PATH`에 Node.js가 있으면 브라우저 모듈 검사도 실행합니다.

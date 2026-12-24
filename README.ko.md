@@ -160,6 +160,21 @@ AI가 MCP로 선택지를 올려 묻고, 한 화면에서 답합니다.
 - **휴대폰 연결 끄기**를 누르면 다른 기기에서 바로 열 수 없게 되고, 허브가 추가한 주소라면 지웁니다.
 - [Pillow](https://pypi.org/project/pillow/)를 설치하면(`python -m pip install Pillow`) 휴대폰은 그림을 작은 사본으로 받고 확대할 때만 원본을 받습니다. 없어도 모두 되지만 느린 연결에서는 더 걸립니다.
 
+### 리뷰 알림
+
+AI가 리뷰를 요청하면 허브 화면을 닫아 두어도 휴대폰, 태블릿, PC 브라우저에 알림이 뜹니다. 처음에는 꺼져 있고 기기마다 따로 켭니다.
+
+1. 알림을 받을 기기에서 허브를 엽니다. 아이폰과 아이패드(16.4 이상)는 홈 화면에 추가한 앱으로 여세요. 사파리 탭에서는 알림을 받을 수 없습니다.
+2. **설정 → 앱과 휴대폰**에서 **이 기기에 리뷰 요청 알림**을 켜고, 브라우저가 물으면 허용합니다.
+3. **시험 알림 보내기**를 눌러 확인합니다.
+
+- 한 번에 들어온 요청 묶음은 알림 하나로 옵니다. 누르면 **리뷰**가 열립니다.
+- 기기가 허브에 닿으면 기다리는 요청이 몇 개인지 보여 주고, Tailscale이 꺼져 있는 등 닿지 않으면 리뷰할 것이 있다고만 알립니다. 에셋 이름은 나오지 않습니다.
+- 알림은 브라우저를 만든 회사(구글, 마이크로소프트, 애플, 모질라)의 서비스를 거치므로 PC와 기기 모두 인터넷이 필요합니다. 허브는 그 서비스에 내용이 빈 신호만 보냅니다. [그 서비스가 볼 수 있는 것](SECURITY.md#notifications)
+- PC가 켜져 있고 허브가 실행 중이어야 합니다. 꺼져 있을 때 들어온 요청은 허브를 다시 켜면 알려 줍니다.
+- **알림을 받는 기기**에서 켜 둔 기기를 보고 **빼기**로 그만 보낼 수 있습니다. 휴대폰 주소로 등록한 기기에는 휴대폰 연결이 꺼져 있는 동안 보내지 않습니다.
+- 신호에 하는 서명은 윈도우의 기능을 쓰고, 맥과 리눅스에서는 `openssl` 프로그램을 씁니다. 없으면 설정에 이유가 나오고 켤 수 없습니다.
+
 ## 화면 언어
 
 ![화면 설정의 언어 선택](docs/screenshots/language-settings-ko.png)
@@ -216,7 +231,7 @@ GitHub가 자동으로 만든 소스 코드 압축 파일은 업데이트용이 
 
 `--dir` 없이 `python server.py`를 실행합니다. 작업 폴더에서 먼저 `hub_config.json`을 찾고, 없으면 스크립트 옆을 확인합니다. 설정이 없다면 작업 폴더를 열며 숨김 폴더, `node_modules`, `__pycache__`는 제외합니다. 보관함 경로는 프로젝트 루트에 대한 상대 경로이며 서로 겹치면 안 됩니다. 기본 프로젝트 루트는 설정 파일이 있는 폴더입니다. `--config path/to/hub_config.json`으로 파일을, `--repo-root path/to/project`로 기준 폴더를 지정할 수 있습니다. 스크립트 옆에 기존 방식의 설정이 있으면 상위 Git 작업 폴더를 찾아 기준으로 삼을 수 있습니다.
 
-`state_dir`에는 프로젝트 기준 상대 경로나 절대 경로를 쓸 수 있습니다. 이곳에 `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`, `plugins/`, `plugins.json`이 저장되며 보관함 검색에는 나타나지 않습니다. 리뷰와 첨부, 모음과 필터를 보존하려면 상태 폴더를 백업하세요. 썸네일 캐시는 다시 만들 수 있습니다. 이전 상태 폴더의 `reviews.json`과 `_AssetHub/reviews.json`, `organization.json`은 새 경로에 처음 저장할 때까지 읽기만 하며 원본은 바꾸지 않습니다.
+`state_dir`에는 프로젝트 기준 상대 경로나 절대 경로를 쓸 수 있습니다. 이곳에 `.asset_hub_reviews.json`, `markups/`, `thumbs/`, `collections.json`, `saved_filters.json`, `plugins/`, `plugins.json`, `notifications/`(서명 키와 알림 기기)가 저장되며 보관함 검색에는 나타나지 않습니다. 리뷰와 첨부, 모음과 필터를 보존하려면 상태 폴더를 백업하세요. 썸네일 캐시는 다시 만들 수 있습니다. 이전 상태 폴더의 `reviews.json`과 `_AssetHub/reviews.json`, `organization.json`은 새 경로에 처음 저장할 때까지 읽기만 하며 원본은 바꾸지 않습니다.
 
 이전 폴더 구조에서는 `roots` 대신 `source_art`, `source_audio`, `art_docs`를 쓸 수 있습니다.
 
@@ -363,7 +378,7 @@ AI는 전달문에 적힌 `asset_id_or_path`(에셋 ID), `round`(판 번호), `a
 
 ## 테스트와 출처
 
-소스 폴더에서 `python -B -m unittest test_asset_hub test_phone`를 실행합니다. Node.js가 있으면 브라우저 모듈도 검사합니다. Python Playwright, Microsoft Edge, 인터넷 연결이 있으면 `ASSETHUB_BROWSER_TESTS=1`로 브라우저 시나리오를 실행할 수 있습니다.
+소스 폴더에서 `python -B -m unittest test_asset_hub test_phone test_notifications`를 실행합니다. Node.js가 있으면 브라우저 모듈도 검사합니다. Python Playwright, Microsoft Edge, 인터넷 연결이 있으면 `ASSETHUB_BROWSER_TESTS=1`로 브라우저 시나리오를 실행할 수 있습니다.
 
 개발, 테스트, 풀 리퀘스트는 [기여 안내](CONTRIBUTING.ko.md)를 참고하세요.
 

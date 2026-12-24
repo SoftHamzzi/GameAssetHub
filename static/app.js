@@ -19,6 +19,7 @@ import {makePluginSettings} from './plugin-settings.js';
 import {setText} from './dom-sync.js';
 import {makeMobile} from './mobile.js';
 import {makePhoneSetup} from './phone-setup.js';
+import {makeNotifications} from './notifications.js';
 import {touch, smaller, afar} from './touch.js';
 
 const $ = id => document.getElementById(id);
@@ -783,6 +784,11 @@ const aiDelivery = makeAIDelivery({api, jsonPost, el, button, pressed, dot, file
 });
 const mobile = makeMobile({browser, delivery: aiDelivery, reviewing: () => Boolean(reviewing)});
 makePhoneSetup({el, button, api, jsonPost, copy});
+makeNotifications({el, button, api, jsonPost, preference, openInbox() {
+  $('settings-menu').hidePopover();
+  aiDelivery.open('inbox');
+  mobile.inbox();
+}});
 function savedReviewMessage() { return $t('saved_pending_delivery_to_ai', {p1: unsentReviews}); }
 async function refreshReviewStates() {
   const id = detail?.id, seq = detailSeq;
@@ -1578,6 +1584,10 @@ function applyDeepLink(hash) {
   const queryAsset = new URLSearchParams(location.search).get('asset');
   if (hash === '#delivered') {
     aiDelivery.open('delivery');
+  } else if (hash === '#notifications') {
+    history.replaceState(history.state, '', location.pathname + location.search);
+    $('settings-menu').showPopover();
+    $('notify-on').closest('section').scrollIntoView();
   } else if (/^#inbox(?:=|$)/.test(hash)) {
     aiDelivery.open('inbox', decodeURIComponent(hash.slice('#inbox='.length)));
   } else if (hash.startsWith('#asset=')) {

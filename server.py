@@ -35,8 +35,8 @@ from batch_tools import FileTools, Organization, checked_location, checked_path,
 from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
                      relative_parts, visible_ref)
-from hub_config import (PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off, phone_on,
-                        phone_state, project_identity)
+from hub_config import (Notifier, PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off,
+                        phone_on, phone_state, project_identity)
 from hub_i18n import LOCALES, msg, said
 from hub_update import CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, supervise, update_issue, version, write_object
 from image_headers import PNG_COLORS, image_header
@@ -83,7 +83,7 @@ STATIC = {APP_PATH: 'index.html', '/style.css': 'style.css', '/app.js': 'app.js'
           '/review-inbox.js': 'review-inbox.js', '/updates.js': 'updates.js',
           '/mobile.css': 'mobile.css', '/mobile.js': 'mobile.js', '/touch.js': 'touch.js',
           '/manifest.webmanifest': 'app-manifest.json', '/sw.js': 'sw.js',
-          '/phone-setup.js': 'phone-setup.js', '/qr.js': 'qr.js',
+          '/phone-setup.js': 'phone-setup.js', '/qr.js': 'qr.js', '/notifications.js': 'notifications.js',
           '/plugins.js': 'plugins.js', '/plugin-bridge.js': 'plugin-bridge.js',
           '/plugin-settings.js': 'plugin-settings.js', '/plugin-frame.js': 'plugin-frame.js',
           '/daylight-interior.hdr': 'daylight-interior.hdr',
@@ -114,10 +114,11 @@ FROM_AFAR = {
             '/api/folder-filter-index', '/api/folder', '/api/recent', '/api/thumb', '/api/blend-preview', '/api/organization',
             '/api/config', '/api/settings/languages', '/api/catalog/signature', '/api/assets', '/api/asset', '/api/ai/status',
             '/api/reviews', '/api/review-inbox', '/api/review-queue', '/api/review-deliveries', '/api/reviews/pending',
-            '/api/reviews/handoff', '/api/review', '/api/engine-sync'},
+            '/api/reviews/handoff', '/api/review', '/api/engine-sync', '/api/notifications', '/api/notifications/waiting'},
     'POST': {'/api/update/heartbeat', '/api/review', '/api/reviews/batch', '/api/reviews/export', '/api/review-inbox/dismiss',
-             '/api/ai/send', '/api/save-markup', '/api/review-attachment', '/api/plugins/tags', '/api/collections', '/api/saved-filters'},
-    'DELETE': {'/api/review-attachment'}}
+             '/api/ai/send', '/api/save-markup', '/api/review-attachment', '/api/plugins/tags', '/api/collections', '/api/saved-filters',
+             '/api/notifications/key', '/api/notifications/device', '/api/notifications/test'},
+    'DELETE': {'/api/review-attachment', '/api/notifications/device'}}
 APP_ICONS = ('/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/apple-touch-icon.png')
 SMALL_WIDTHS = {'320', '1440'}
 MAX_SMALL_PICTURES = 48 * 1024**2
@@ -750,6 +751,7 @@ class Hub:
         self.inventory_lock = Lock()
         self.phone_lock = Lock()
         self.phone_door = PhoneDoor()
+        self.notifier = Notifier(paths.state_dir / 'notifications', paths.state_dir / REVIEW_FILE, self.request_times, self.phone_approval)
         self.identity = project_identity(paths.repo, config_path, paths.state_dir if state_override is not None else None)
         self.inventory_pending = None
         self.cache = IndexCache(paths.state_dir, paths.repo)
@@ -1398,6 +1400,17 @@ class Hub:
                                    round_state=round_state(reviews[asset.id]), **choice))
             self.write_reviews(reviews)
             return dict(queued=queued, **review_counts(reviews))
+
+    def request_times(self):
+        """When each review request came: all of them, and those that still wait for an answer."""
+        known, waiting = set(), set()
+        for record in self.reviews().values():
+            at = (record.get('review_request') or {}).get('requested_at')
+            if isinstance(at, str):
+                known.add(at)
+                if review_request_state(record) == 'waiting':
+                    waiting.add(at)
+        return known, waiting
 
     def dismiss_review_requests(self, data):
         ids = self.review_asset_ids(data)
@@ -2126,9 +2139,10 @@ class Handler(BaseHTTPRequestHandler):
         content_type = ('application/manifest+json' if path.name == 'app-manifest.json' else
                         'text/html; charset=utf-8' if path.suffix == '.html' else TYPES.get(path.suffix) or mimetypes.guess_type(path.name)[0])
         if path.name == 'sw.js':
-            # The words shown while the hub is unreachable travel inside the worker, because nothing can be fetched then.
+            # The words shown while the hub is unreachable, and in a notification, travel inside the worker,
+            # because nothing can be fetched then.
             words = {lang: {key.removeprefix('offline_'): text for key, text in read_json(HOME / f'static/locales/{lang}.json').items()
-                            if key.startswith('offline_')} for lang in LOCALES}
+                            if key.startswith(('offline_', 'push_'))} for lang in LOCALES}
             data = data.replace(b'__WORDS__', json.dumps(words, ensure_ascii=False).encode('utf-8'))
         if path.name == 'index.html' and not self.on_this_pc:
             data = data.replace(b'<html ', b'<html data-afar ', 1)  # Hides what another device may not do.
@@ -2261,6 +2275,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, {'removed': hub.clear_cache()})
                 elif path == '/api/review-attachment':
                     self.send_json(200, hub.change_attachment(query, delete=True))
+                elif path == '/api/notifications/device':
+                    self.send_json(200, hub.notifier.remove(query.get('id')))
                 else:
                     raise HubError(404, msg('address_not_found'))
             elif self.command == 'POST':
@@ -2282,6 +2298,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(201, {'cached': True})
                 elif path == '/api/phone':
                     self.send_json(200, hub.phone(self.server.server_port, self.read_body().get('on') is True))
+                elif path == '/api/notifications/key':
+                    self.read_body()
+                    self.send_json(200, hub.notifier.make_key())
+                elif path == '/api/notifications/device':
+                    address = None if self.on_this_pc else f'https://{self.headers["Host"].lower()}'
+                    self.send_json(200, hub.notifier.add(self.read_body(), address))
+                elif path == '/api/notifications/test':
+                    self.send_json(200, hub.notifier.test(self.read_body().get('id')))
                 elif path == '/api/settings/taste':
                     self.send_json(200, hub.save_taste_settings(self.read_body()))
                 elif path == '/api/settings/taste/open':
@@ -2391,6 +2415,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_data(icon, 'image/png', f'"{blake2b(icon, digest_size=12).hexdigest()}"')
             elif path == '/api/phone':
                 self.send_json(200, hub.phone(self.server.server_port))
+            elif path == '/api/notifications':
+                self.send_json(200, hub.notifier.status())
+            elif path == '/api/notifications/waiting':
+                self.send_json(200, {'waiting': review_counts(hub.reviews())['inbox_waiting_count'],
+                                     'test': hub.notifier.is_test(query.get('device'))})
             elif path == '/plugin-frame':
                 page, policy = plugin_frame()
                 self.send_common(200, 'text/html; charset=utf-8', len(page), Plugin_Policy=policy)
@@ -2727,6 +2756,7 @@ def main():
             restart = True
             server.shutdown()
 
+        Thread(target=server.hub.notifier.run, daemon=True).start()
         state = UpdateState(server.hub.paths.state_dir)
         if os.environ.get('ASSETHUB_UPDATES_DISABLED') == '1':
             server.update_disabled = state.data.get('error') or msg('running_the_previous_version_check_the_installation')

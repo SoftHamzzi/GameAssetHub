@@ -120,6 +120,11 @@ button.icon-label {display:inline-flex;align-items:center;gap:5px}
 .settings-tools button:disabled {pointer-events:auto}
 .settings-section summary {cursor:pointer;padding:4px 0}
 .settings-link {justify-self:start;color:var(--accent-text);text-decoration:underline}
+.notify-more>summary {display:list-item;align-content:center}
+#notify-devices {display:grid;gap:5px;margin:0;padding:0;list-style:none}
+#notify-devices li {display:flex;align-items:center;gap:8px}
+#notify-devices li>span {flex:1;min-width:0;overflow-wrap:anywhere}
+#notify-devices small {display:block;color:var(--muted)}
 /* A row keeps its height and its columns whatever the plugin's state is: long texts are cut, the state has its own place. */
 .plugin-list {display:grid;gap:6px;min-width:0}
 .plugin-row {display:grid;grid-template-columns:minmax(0,1fr) 98px;gap:2px 8px;align-items:center;height:58px;padding:5px 9px;border:1px solid var(--border);border-radius:8px;background:var(--panel-elevated)}

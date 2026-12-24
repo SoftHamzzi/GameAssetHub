@@ -142,6 +142,8 @@ export function makeMobile({browser, delivery, reviewing}) {
     shows: () => detail || !phone.matches,
     entered() { if (screen !== 'review') go('review', false); },
     left() { if (screen === 'review') go('files', false); },
+    // The list of requests, also when one of them is open on a phone.
+    inbox() { go('review', false); },
     emptied() { if (detail && !applying) history.back(); },
     travelled() {
       showPlace();

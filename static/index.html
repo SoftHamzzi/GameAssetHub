@@ -70,6 +70,12 @@
             <button id="phone-open" type="button" data-local aria-haspopup="dialog" data-msg="phone_use"></button>
           </div>
           <p id="app-install-hint" class="section-info settings-help"></p>
+          <label class="settings-row" for="notify-on"><span data-msg="notify_switch"></span> <input id="notify-on" type="checkbox" role="switch" aria-describedby="notify-help" disabled></label>
+          <p id="notify-help" class="section-info settings-help" data-msg="notify_help"></p>
+          <a id="notify-window" class="settings-link" href="/assethub/#notifications" target="_blank" rel="noopener" data-msg="notify_open_window" hidden></a>
+          <div class="settings-tools"><button id="notify-test" type="button" data-msg="notify_test" disabled></button></div>
+          <details class="notify-more"><summary id="notify-count"></summary><ul id="notify-devices"></ul></details>
+          <details class="notify-more"><summary data-msg="notify_privacy"></summary><p class="section-info settings-help" data-msg="notify_privacy_text"></p></details>
         </section>
         <section class="settings-section" aria-labelledby="settings-version">
           <h3 id="settings-version" data-msg="version_and_updates"></h3>
@@ -147,6 +153,7 @@
           <p id="language-feedback" role="status" hidden></p>
           <p id="taste-feedback" role="status" hidden></p>
           <p id="plugin-feedback" role="status" hidden></p>
+          <p id="notify-feedback" role="status" hidden></p>
         </div>
         <dialog id="plugin-about" class="batch-tools-dialog plugin-about" aria-labelledby="plugin-about-title">
           <header class="compare-head"><h2 id="plugin-about-title"></h2><button id="plugin-about-close" class="quiet square" type="button" data-msg-aria-label="close">×</button></header>

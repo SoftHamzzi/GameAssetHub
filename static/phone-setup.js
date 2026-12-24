@@ -20,7 +20,6 @@ export function makePhoneSetup({el, button, api, jsonPost, copy}) {
   installed.addEventListener('change', paintInstall);
   install.onclick = () => { const asked = prompt; prompt = null; asked.prompt(); paintInstall(); };
   paintInstall();
-  navigator.serviceWorker?.register('/sw.js').catch(() => { /* It only explains a missing connection. */ });
 
   const p = (value, className) => el('p', className, value);
   function link(value, href) {
