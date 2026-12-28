@@ -143,6 +143,23 @@ class PhonePageTests(PhoneCase, HTTPFixture):
     def turn(self, on, expected=200, **headers):
         return self.request('/api/phone', 'POST', {'on': on}, headers, expected)[0]
 
+    def test_another_device_may_see_the_hub_in_the_named_dashboard_and_in_no_other_page_of_this_pc(self):
+        dashboard = 'http://127.0.0.1:4174'
+        self.tailscale.write(serve=proxied((8443, self.here), (443, dashboard), (9443, 'http://127.0.0.1:5000')))
+        self.turn(True)
+        doors = {4174: hub_config.PhoneDoor()}
+        with patch.object(self.server.hub.paths, 'embed_origins', [dashboard]), patch.object(self.server.hub, 'dashboard_doors', doors):
+            afar = {**AFAR, 'Host': f'{NAME}:8443'}
+            frame = {'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe'}
+            policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
+            self.assertTrue(policy.endswith(f'frame-ancestors {dashboard} https://{NAME}'), policy)
+            policy = self.request(APP_PATH, headers=frame)[1]['Content-Security-Policy']
+            self.assertTrue(policy.endswith(f'frame-ancestors {dashboard}'), policy)
+            self.tailscale.write(serve={**proxied((8443, self.here), (443, dashboard)), 'AllowFunnel': {f'{NAME}:443': True}})
+            doors[4174].known = None
+            policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
+            self.assertTrue(policy.endswith(f'frame-ancestors {dashboard}'), 'a dashboard open to the internet does not count')
+
     def test_turning_on_and_off_touches_only_the_address_it_made(self):
         theirs = proxied((443, 'http://127.0.0.1:3000'))
         self.tailscale.write(serve=theirs)
@@ -857,6 +874,11 @@ class TouchTests(PhoneCase, HTTPFixture):
                 page.locator('.question-title', has_text='Any sound?').wait_for()
                 self.fits(page, f'{size}, one question')
                 self.assertEqual(self.problems, [])
+        # The dashboard only changes the address of a page it already shows.
+        page = self.open(asked)
+        page.locator('.queue-open', has_text='Any sound?').wait_for()
+        page.evaluate("location.hash = '#inbox=question%3Aalone'")
+        page.locator('.question-title', has_text='Any sound?').wait_for()
         # A sent one is named by its category at the top, like one that waits.
         hub, alone = self.server.hub, 'question:alone'
         hub.save_review({'project': hub.identity, 'asset_id': alone, 'picked': ['b'], 'base_requested_at': hub.reviews()[alone]['review_request']['requested_at'], 'base_updated_at': None})

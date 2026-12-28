@@ -1751,8 +1751,9 @@ function applyDeepLink(hash) {
 // A step through the app's own history says itself what to show.
 window.addEventListener('hashchange', () => {
   if (history.state?.screen) return;
+  const named = questionsOnly && touch.matches && /^#inbox=./.test(location.hash);  // Opening the list writes the address anew.
   applyDeepLink(location.hash);
-  if (questionsOnly && touch.matches && /^#inbox=./.test(location.hash)) mobile.named();
+  if (named) mobile.named();
 });
 for (const [icon, selectors] of Object.entries({
   settings: '#hub-settings',

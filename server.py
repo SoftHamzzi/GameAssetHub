@@ -918,6 +918,7 @@ class Hub:
         self.inventory_lock = Lock()
         self.phone_lock = Lock()
         self.phone_door = PhoneDoor()
+        self.dashboard_doors = {urlsplit(origin).port: PhoneDoor() for origin in self.paths.embed_origins}
         self.notifier = Notifier(paths.state_dir / 'notifications', paths.state_dir / REVIEW_FILE, self.request_times, self.phone_approval)
         self.identity = project_identity(paths.repo, config_path, paths.state_dir if state_override is not None else None)
         self.inventory_pending = None
@@ -2164,8 +2165,9 @@ class Hub:
     def ai_send(self, data):
         """`review_versions` holds the guard of each answer (see `round_state`): the page names what the user was looking at,
         so a request that comes late, or twice, does nothing. Without it the hub picks the unsent answers itself.
+        Then `of` says of which page they are: `assets` unless it is given.
         Without `target_id` the answer to a question goes to the session that asked it (see `send_questions`)."""
-        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
+        args = {'of', 'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
         unsent_only = data.get('unsent_only', status in ('pending', 'actionable'))
@@ -2175,7 +2177,7 @@ class Hub:
                 or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
                 or ('asset_ids' in data and (not isinstance(ids, list) or not ids
                                             or any(not isinstance(item, str) for item in ids)))
-                or ('review_versions' in data and (data.keys() & {'status', 'asset_ids', 'unsent_only', 'dry_run'}
+                or ('review_versions' in data and (data.keys() & {'of', 'status', 'asset_ids', 'unsent_only', 'dry_run'}
                                                    or not isinstance(guards, dict) or not guards
                                                    or any(not isinstance(guard, str) for guard in guards.values())))
                 or (mark_sent and (guards is None or target_id is not None))):
@@ -2193,7 +2195,8 @@ class Hub:
                 if len(rows) < len(guards):
                     return self.nothing_sent('changed', guards)
             else:
-                rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=reviews, include_choice=True)
+                chosen = reviews if ids else part_of(reviews, data.get('of', 'assets'))
+                rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=chosen, include_choice=True)
                         if row['round_state'] and row['round_state']['deliverable']]
             draft = self.delivery_draft(rows, reviews, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'), copied=dry_run)
             if dry_run or not rows:
@@ -2251,11 +2254,11 @@ class Hub:
                     review_versions={key: guard for reply in replies for key, guard in reply['review_versions'].items()},
                     **page_counts(self.reviews(), (row['asset_id'] for row in rows)))
 
-    def review_handoff(self, status, asset_id=None):
+    def review_handoff(self, status, asset_id=None, part='assets'):
         if status not in ('changes', 'hold', 'all'):
             raise HubError(400, msg('check_the_status_of_the_review_to'))
         catalog = self.catalog()
-        stored = self.reviews()
+        stored = part_of(self.reviews(), part)
         if asset_id is not None:
             catalog.asset(asset_id)
             stored = {asset_id: stored.get(asset_id, {})}
@@ -2491,9 +2494,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', headers.pop('Cache_Control',
                          'no-cache' if status in (200, 206, 304) and 'ETag' in headers else 'no-store'))
         ancestors = self.server.hub.paths.embed_origins
-        if ancestors and (name := self.private_name):
-            # Another device opens a dashboard of this PC, and the hub in it, under this PC's private name.
-            ancestors = (*ancestors, f'https://{name}:*')
+        if ancestors and self.from_afar and content_type.startswith('text/html'):
+            # Another device has the dashboards that may show the hub under their private addresses.
+            ancestors = (*ancestors, *(address for port, door in self.server.hub.dashboard_doors.items() for address in door.private(None, port) or ()))
         if policy := headers.pop('Plugin_Policy', None):
             # Every ancestor is checked, so a hub embedded elsewhere has to name that page here too.
             self.send_header('Content-Security-Policy', policy + ' '.join(("'self'", *ancestors)))
@@ -2512,11 +2515,8 @@ class Handler(BaseHTTPRequestHandler):
         return names_this_pc(self.headers.get('Host', ''), self.server.server_port) and not forwarded(self.headers)
 
     @property
-    def private_name(self):
-        """This PC's name in the private network, when a request of another device came in by it."""
-        host = self.headers.get('Host', '') if getattr(self, 'headers', None) else ''
-        name = re.fullmatch(r'([a-z0-9.-]+\.ts\.net)(?::[0-9]+)?', host.lower())
-        return name[1] if name and forwarded(self.headers) else None
+    def from_afar(self):
+        return bool(getattr(self, 'headers', None)) and forwarded(self.headers)
 
     def packed(self, data, headers):
         """Text for another device, which may be on a slow line."""
@@ -3011,7 +3011,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {k: public_review(v) for k, v in sorted(hub.reviews().items())
                                      if v.get('status') == 'changes' and review_request_state(v) != 'waiting'})
             elif path == '/api/reviews/handoff':
-                self.send_json(200, hub.review_handoff(query.get('status', 'changes'), query.get('id')))
+                self.send_json(200, hub.review_handoff(query.get('status', 'changes'), query.get('id'), part))
             elif path == '/api/review':
                 record = hub.reviews().get(query.get('id'))
                 self.send_json(200, page_review(record) if record is not None else {})

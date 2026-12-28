@@ -260,7 +260,7 @@ def from_own_device(headers):
 
 
 class PhoneDoor:
-    """Whether the address a project turned on is still private.
+    """Whether the address a project turned on is still private. Without an address, the private ones that lead to a port.
 
     Asking starts a program, which can take seconds on a busy PC. So nobody waits once the answer was yes: it counts on while
     it is asked again beside the requests. A clear no ends it at once, and silence from Tailscale does after TRUST seconds.
@@ -269,7 +269,7 @@ class PhoneDoor:
 
     def __init__(self):
         self.lock = threading.Condition()
-        self.known = None  # (address, port), private, when it was asked, when Tailscale last confirmed it
+        self.known = None  # (address, port), the answer, when it was asked, when Tailscale last confirmed it
         self.asking = False
 
     def private(self, address, port):
@@ -282,7 +282,7 @@ class PhoneDoor:
                     if now - known[2] >= self.FRESH and not self.asking:
                         self.asking = True
                         threading.Thread(target=self.ask, args=(key, known), daemon=True).start()
-                    return True
+                    return known[1]
                 if mine and not known[1] and now - known[2] < self.DENIED:
                     return False
                 if not self.asking:
@@ -295,7 +295,8 @@ class PhoneDoor:
         """Ask Tailscale once. `last` is the yes this question renews, which one missing answer does not end."""
         private, silent = False, True
         try:
-            private, silent = key[0] in phone_addresses(key[1]), False
+            found = phone_addresses(key[1])
+            private, silent = key[0] in found if key[0] else found, False
         except PhoneError:
             pass
         finally:
@@ -304,7 +305,7 @@ class PhoneDoor:
                 if last is None:
                     self.known = key, private, now, now
                 elif self.known is last:
-                    self.known = (key, True, now, last[3]) if silent else (key, private, now, now)
+                    self.known = (key, last[1], now, last[3]) if silent else (key, private, now, now)
                 self.asking = False
                 self.lock.notify_all()
         return private
