@@ -1241,7 +1241,7 @@ class PageTests(NotifyCase):
         site = f'http://127.0.0.1:{self.server.server_port}'
         tools.send('ServiceWorker.deliverPushMessage', {'origin': site, 'registrationId': versions[0]['registrationId'], 'data': ''})
         shown = 'registration.getNotifications().then(list => list.map(item => item.title))'
-        self.until(lambda: worker.evaluate(shown) == ['Waiting for your answer'])
+        self.until(lambda: worker.evaluate(shown) == ['Review requests'])
         # On the files, then with a request open: both times the tap ends at the list.
         page.locator('#touch-nav [data-screen=files]').click()
         tap = '''async () => {
