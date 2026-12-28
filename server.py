@@ -893,6 +893,18 @@ def review_counts(reviews):
                 badge_count=badge, overdue=overdue_answers(reviews))
 
 
+def part_of(reviews, part):
+    """The reviews one page deals with: those of assets, or the questions in words, which GameDevHub shows. AI clients get 'all'."""
+    if part not in ('assets', 'questions', 'all'):
+        raise HubError(400, msg('check_the_review_queue_filter'))
+    return reviews if part == 'all' else {key: record for key, record in reviews.items() if names_question(key) == (part == 'questions')}
+
+
+def page_counts(reviews, ids):
+    """The counts for the page that these reviews are on. No page shows both kinds."""
+    return review_counts(part_of(reviews, 'questions' if any(map(names_question, ids)) else 'assets'))
+
+
 class AnswersChanged(Exception):
     """An answer is no longer the one somebody was looking at. Nothing was sent."""
 
@@ -1380,7 +1392,7 @@ class Hub:
             if answered is not previous or changed:
                 reviews[asset_id] = record
                 warning = self.write_review_answers(reviews, (taste,) if taste else ())
-            return record, review_counts(reviews), warning
+            return record, page_counts(reviews, (asset_id,)), warning
 
     def save_draft(self, data):
         """Keep what somebody is writing, so that another device can go on with it. It is no answer, and no AI gets it.
@@ -1585,7 +1597,7 @@ class Hub:
                 result[asset_id] = {**record, **after}
             warning = self.write_review_answers(reviews, tastes) if updated else None
             response = {'reviews': {key: public_review(value) for key, value in result.items()},
-                        'updated': updated, **review_counts(reviews)}
+                        'updated': updated, **page_counts(reviews, result)}
             if warning:
                 response['warning'] = warning
             return response
@@ -1694,9 +1706,10 @@ class Hub:
             return dict(asset_id=QUESTION + name, round_state=round_state(record), **review_counts(reviews))
 
     def request_times(self):
-        """When each review request came: all of them, and those that still wait for an answer."""
+        """When each review request came: all of them, and those that still wait for an answer. This hub announces no
+        questions in words: they belong to GameDevHub."""
         known, waiting = set(), set()
-        for record in self.reviews().values():
+        for record in part_of(self.reviews(), 'assets').values():
             at = (record.get('review_request') or {}).get('requested_at')
             if isinstance(at, str):
                 known.add(at)
@@ -1719,7 +1732,7 @@ class Hub:
                     dismissed += 1
             if dismissed:
                 self.write_reviews(reviews)
-            return dict(dismissed=dismissed, **review_counts(reviews))
+            return dict(dismissed=dismissed, **page_counts(reviews, ids))
 
     def review_inbox_rows(self, scope='all', *, catalog=None, reviews=None, queue=False):
         if scope not in ('all', 'waiting', 'reviewed'):
@@ -1891,7 +1904,7 @@ class Hub:
                     raise
             return dict(attachment=entry, markups=record['markups'], status=record['status'], review=page_review(record),
                         previous_updated_at=previous.get('updated_at'), previous_answered_at=answer_time(previous),
-                        **review_counts(reviews))
+                        **page_counts(reviews, (asset.id,)))
 
     def change_attachment(self, data, delete=False):
         asset = self.catalog().asset(data.get('asset_id'))
@@ -1957,7 +1970,7 @@ class Hub:
                         self.write_reviews(reviews)
                         raise
             return dict(markups=record['markups'], review=page_review(record), previous_updated_at=original.get('updated_at'),
-                        previous_answered_at=answer_time(original), **review_counts(reviews))
+                        previous_answered_at=answer_time(original), **page_counts(reviews, (asset.id,)))
 
     def review_attachments(self, record):
         attachments = []
@@ -2025,14 +2038,14 @@ class Hub:
         requesters = {answer_request(record).get('requester_id') for record in records}
         return next(iter(requesters)) if len(requesters) == 1 else None
 
-    def ai_status(self):
+    def ai_status(self, part='assets'):
         reviews = self.reviews()
         # Each question names the session that asked it, so questions have no part in the one recommendation for all.
         state, targets = self.bridge.targets(self.requester(
             record for record in reviews.values()
             if not is_question(record) and (info := round_state(record)) and (info['deliverable'] or info['state'] == 'waiting')))
         return dict(tern=state, targets=targets, recommended_id=next((target['id'] for target in targets if target['recommended']), None),
-                    mcp_configs=self.mcp_configs, **review_counts(reviews))
+                    mcp_configs=self.mcp_configs, **review_counts(part_of(reviews, part)))
 
     def mark_delivered(self, guards):
         """The user has delivered these answers by hand, or found one that nobody knew about."""
@@ -2053,7 +2066,7 @@ class Hub:
                 count += 1
             if count:
                 self.write_reviews(reviews)
-            return count, review_counts(reviews)
+            return count, page_counts(reviews, guards)
 
     def settle(self, numbers, outcome):
         """Store what became of these attempts, {asset_id: (round, number)}. Returns whether one is in doubt, and the counts."""
@@ -2066,7 +2079,7 @@ class Hub:
                 add_to_delivery(item, attempt, outcome=outcome)
                 doubt |= next(delivery_state(entry)[0] == 'unknown' for entry in deliveries(item) if entry['number'] == attempt)
             self.write_reviews(reviews)
-            return doubt, review_counts(reviews)
+            return doubt, page_counts(reviews, numbers)
 
     @staticmethod
     def round_of(record, number):
@@ -2102,7 +2115,7 @@ class Hub:
         try:
             self.bridge.send(target, draft['prompt'], commit)
         except AnswersChanged:
-            return self.nothing_sent('changed')
+            return self.nothing_sent('changed', guards)
         except OutcomeUnknown as exc:
             outcome, problem = 'unknown', exc.message
         except HubError:
@@ -2135,19 +2148,18 @@ class Hub:
         if not copied:
             rows = [{**row, 'delivery': next_delivery(reviews[row['asset_id']])} for row in rows]
         guards = {row['asset_id']: row['round_state']['guard'] for row in rows}
-        counts = review_counts(reviews)
         groups = {row['question']['group']['id'] for row in rows if row.get('question') and row['question']['group']}
         open_questions = [record['review_request'] for record in reviews.values()
                           if is_question(record) and review_request_state(record) == 'waiting']
-        prompt = build_prompt(rows, remaining_inbox=counts['inbox_waiting_count'] - len(open_questions) if waiting else 0,
+        prompt = build_prompt(rows, remaining_inbox=page_counts(reviews, ())['inbox_waiting_count'] if waiting else 0,
                               remaining_questions=sum(bool(req['group']) and req['group']['id'] in groups for req in open_questions),
                               unconfirmed=[answer for answer in unconfirmed_answers(reviews) if answer['asset_id'] not in guards])
         return dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
-                    review_versions=guards, **counts)
+                    review_versions=guards, **page_counts(reviews, guards))
 
-    def nothing_sent(self, mode):
+    def nothing_sent(self, mode, ids):
         return dict(ok=True, sent_count=0, queued_count=0, target_label=None, prompt='', review_versions={}, mode=mode,
-                    **review_counts(self.reviews()))
+                    **page_counts(self.reviews(), ids))
 
     def ai_send(self, data):
         """`review_versions` holds the guard of each answer (see `round_state`): the page names what the user was looking at,
@@ -2179,7 +2191,7 @@ class Hub:
                 rows = [row for row in self.review_rows('all', asset_ids=guards, reviews=reviews, include_choice=True)
                         if (info := row['round_state']) and info['guard'] == guards[row['asset_id']] and info['state'] in SENDABLE]
                 if len(rows) < len(guards):
-                    return self.nothing_sent('changed')
+                    return self.nothing_sent('changed', guards)
             else:
                 rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=reviews, include_choice=True)
                         if row['round_state'] and row['round_state']['deliverable']]
@@ -2237,7 +2249,7 @@ class Hub:
         return dict(ok=True, mode='split', target_label=None, prompt='', deliveries=deliveries,
                     sent_count=sum(reply['sent_count'] for reply in replies), queued_count=len(rows),
                     review_versions={key: guard for reply in replies for key, guard in reply['review_versions'].items()},
-                    **review_counts(self.reviews()))
+                    **page_counts(self.reviews(), (row['asset_id'] for row in rows)))
 
     def review_handoff(self, status, asset_id=None):
         if status not in ('changes', 'hold', 'all'):
@@ -2479,6 +2491,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', headers.pop('Cache_Control',
                          'no-cache' if status in (200, 206, 304) and 'ETag' in headers else 'no-store'))
         ancestors = self.server.hub.paths.embed_origins
+        if ancestors and (name := self.private_name):
+            # Another device opens a dashboard of this PC, and the hub in it, under this PC's private name.
+            ancestors = (*ancestors, f'https://{name}:*')
         if policy := headers.pop('Plugin_Policy', None):
             # Every ancestor is checked, so a hub embedded elsewhere has to name that page here too.
             self.send_header('Content-Security-Policy', policy + ' '.join(("'self'", *ancestors)))
@@ -2495,6 +2510,13 @@ class Handler(BaseHTTPRequestHandler):
     @property
     def on_this_pc(self):
         return names_this_pc(self.headers.get('Host', ''), self.server.server_port) and not forwarded(self.headers)
+
+    @property
+    def private_name(self):
+        """This PC's name in the private network, when a request of another device came in by it."""
+        host = self.headers.get('Host', '') if getattr(self, 'headers', None) else ''
+        name = re.fullmatch(r'([a-z0-9.-]+\.ts\.net)(?::[0-9]+)?', host.lower())
+        return name[1] if name and forwarded(self.headers) else None
 
     def packed(self, data, headers):
         """Text for another device, which may be on a slow line."""
@@ -2712,7 +2734,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(request.query, max_num_fields=16).items()}
-            path = request.path
+            path, part = request.path, query.get('of', 'assets')
             hub = self.server.hub
             if self.command == 'DELETE':
                 if path == '/api/thumb-cache':
@@ -2865,7 +2887,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/notifications':
                 self.send_json(200, hub.notifier.status())
             elif path == '/api/notifications/waiting':
-                self.send_json(200, {'waiting': review_counts(hub.reviews())['inbox_waiting_count']})
+                self.send_json(200, {'waiting': page_counts(hub.reviews(), ())['inbox_waiting_count']})
             elif path == '/plugin-frame':
                 page, policy = plugin_frame()
                 self.send_common(200, 'text/html; charset=utf-8', len(page), Plugin_Policy=policy)
@@ -2952,37 +2974,38 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/file-context':
                 self.send_json(200, hub.file_context(query.get('id'), query.get('path')))
             elif path == '/api/catalog/signature':
-                reviews = hub.reviews()
-                self.send_json(200, {**hub.inventory().report, **review_counts(reviews),
+                reviews = part_of(hub.reviews(), part)
+                # The page of the questions shows no library, so nobody has to look through the folders for it.
+                self.send_json(200, {**(hub.inventory().report if part != 'questions' else {}), **review_counts(reviews),
                                      'review_revision': review_revision(reviews), 'taste_enabled': hub.asks_reason()})
             elif path == '/api/assets':
                 catalog = hub.catalog(fresh=True)
                 reviews = hub.reviews()
                 self.send_json(200, dict(assets=[a.summary(reviews.get(a.id, {})) for a in catalog.assets.values()],
                                          counts=catalog.counts(), folder_tree=catalog.folder_tree, signature=catalog.signature,
-                                         taste_enabled=hub.asks_reason(), warnings=hub.catalog_warnings(catalog), **hub.config(), **review_counts(reviews),
+                                         taste_enabled=hub.asks_reason(), warnings=hub.catalog_warnings(catalog), **hub.config(), **page_counts(reviews, ()),
                                          **({'engine_sync': catalog.engine_sync} if catalog.engine_sync is not None else {})))
             elif path == '/api/asset':
                 asset_id = query.get('id')
                 self.send_json(200, hub.asset_detail(asset_id))
             elif path == '/api/ai/status':
-                self.send_json(200, hub.ai_status())
+                self.send_json(200, hub.ai_status(part))
             elif path == '/api/ai/mcp-config':
                 self.send_json(200, hub.mcp_configs)
             elif path == '/api/reviews':
-                reviews = hub.reviews()
+                reviews = part_of(hub.reviews(), part)
                 rows = hub.review_rows(query.get('status', 'pending'), reviews=reviews, include_choice=True)
                 self.send_json(200, dict(reviews=rows, **review_counts(reviews)))
             elif path == '/api/review-inbox':
-                reviews = hub.reviews()
+                reviews = part_of(hub.reviews(), part)
                 self.send_json(200, dict(items=hub.review_inbox_rows(query.get('scope', 'all'), reviews=reviews),
                                          **review_counts(reviews)))
             elif path == '/api/review-queue':
-                reviews = hub.reviews()
+                reviews = part_of(hub.reviews(), part)
                 self.send_json(200, dict(items=hub.review_inbox_rows(reviews=reviews, queue=True),
                                          **review_counts(reviews)))
             elif path == '/api/review-deliveries':
-                reviews = hub.reviews()
+                reviews = part_of(hub.reviews(), part)
                 self.send_json(200, dict(reviews=hub.delivered_reviews(reviews), **review_counts(reviews)))
             elif path == '/api/reviews/pending':
                 self.send_json(200, {k: public_review(v) for k, v in sorted(hub.reviews().items())

@@ -1,5 +1,5 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, live as $live, dateFormat as $dateFormat, joined, bound, labelNode} from './i18n.js';
-import {hubIcon} from './actions-menu.js';
+import {hubIcon, setIconLabel} from './actions-menu.js';
 import {answerOptions, decisionText, noteText} from './review-result.js';
 
 const dateFormat = $dateFormat({dateStyle: 'medium', timeStyle: 'short'});
@@ -90,11 +90,10 @@ export function unfinishedAnswer({round_state, choice}) {
     (choice.picked.length || choice.other || choice.other_checked || choice.reason || choice.option_notes));
 }
 
-// Save and save-and-deliver of the review form.
-export function reviewSaveButtons({el, button, keys, unsaved, deliverable, busy, hasTarget, submit}) {
+// Save and save-and-deliver of an answer, to a picture review and to a question alike. `saveWords` names what is saved.
+export function reviewSaveButtons({button, keys, saveWords = $t('save_review'), unsaved, deliverable, busy, hasTarget, submit}) {
   function face(node, icon, label, shortcut) {
-    node.replaceChildren(hubIcon(icon), el('span', '', label));
-    $prop(node, 'title', shortcut ? $live(() => `${label} (${shortcut})`) : label);
+    $prop(setIconLabel(node, icon, label), 'title', shortcut ? $live(() => `${label} (${shortcut})`) : label);
   }
   const save = () => { if (!busy() && unsaved()) submit(false, true); };
   const saveButton = button('', save, 'icon-label');
@@ -104,7 +103,7 @@ export function reviewSaveButtons({el, button, keys, unsaved, deliverable, busy,
     const dirty = unsaved(), working = busy();
     if (saveButton.dataset.unsaved !== String(dirty)) {
       saveButton.dataset.unsaved = dirty;
-      face(saveButton, dirty ? 'save' : 'saved', dirty ? $t('save_review') : $t('review_is_saved'), dirty ? keys : '');
+      face(saveButton, dirty ? 'save' : 'saved', dirty ? saveWords : $t('review_is_saved'), dirty ? keys : '');
       saveButton.classList.toggle('primary', dirty);
     }
     saveButton.disabled = working || !dirty;

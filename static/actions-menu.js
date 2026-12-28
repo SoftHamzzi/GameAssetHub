@@ -99,6 +99,14 @@ export function setIconButton(button, name, label, title = label) {
   return button;
 }
 
+export function setIconLabel(button, name, label) {
+  const words = document.createElement('span');
+  $text(words, label);
+  button.classList.add('icon-label');
+  button.replaceChildren(hubIcon(name), words);
+  return button;
+}
+
 export function makeActions(definitions, {getContext, getModal, closeModal, items, notify}) {
   const actions = new Map(definitions.map(def => [def.id, def]));
   const dialog = document.getElementById('shortcut-help');

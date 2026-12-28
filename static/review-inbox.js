@@ -59,7 +59,7 @@ function listEntries(items) {
 
 // The requests that wait for an answer or for delivery. Choosing one is what the rest of the screen shows.
 export function makeReviewQueue({
-  api, reading, jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, drafts, onChoose, onEmpty, ask, route, deliver,
+  part, word, api, reading, jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, drafts, onChoose, onEmpty, ask, route, deliver,
   showRecord, sendable, isOpen, mayChoose, onCounts, feedback, showCopyPreview, hideCopyPreview, isWorking, setWorking, syncControls, statuses,
 }) {
   const list = $('inbox-cards'), count = $('inbox-count'), retry = $('inbox-retry');
@@ -128,7 +128,7 @@ export function makeReviewQueue({
       const result = await api('/api/review-inbox/dismiss', jsonPost({asset_ids: ids}));
       onDismissed(ids);
       onCounts(result);
-      feedback($t('removed_from_the_review_queue', {p1: row.name}));
+      feedback($t(word('removed_from_the_review_queue', 'removed_question'), {p1: row.name}));
       if (isOpen()) await loadList();
       return true;
     } catch (error) {
@@ -147,7 +147,7 @@ export function makeReviewQueue({
       actions.push(setIconButton(button('', () => markDelivered(guards), 'quiet'), 'check', $t('mark_as_delivered')));
     }
     if (row.members.some(item => item.request_active)) {
-      actions.push(setIconButton(button('', () => dismissItem(row), 'quiet'), 'close', $t('remove_from_the_review_queue', {p1: row.name})));
+      actions.push(setIconButton(button('', () => dismissItem(row), 'quiet'), 'close', $t(word('remove_from_the_review_queue', 'remove_question'), {p1: row.name})));
     }
     const answer = row.question ? () => questionAnswer(choice, row.note) : () => decisionText(row.status, choice.options ?? [], choice.picked ?? [], statuses);
     const state = row.group ? $t('questions_answered', {p1: row.group.answered, p2: row.group.count})
@@ -168,9 +168,9 @@ export function makeReviewQueue({
   async function loadList({answered = false} = {}) {
     const request = ++listRequest;
     const current = () => request === listRequest && isOpen();
-    if (!list.children.length && !reading.trying()) $text(count, $t('loading_review_queue'));
+    if (!list.children.length && !reading.trying()) $text(count, $t(word('loading_review_queue', 'loading_questions')));
     try {
-      const since = performance.now(), data = await api('/api/review-queue', {signal: AbortSignal.timeout(10000)});
+      const since = performance.now(), data = await api('/api/review-queue' + part, {signal: AbortSignal.timeout(10000)});
       if (!current()) return;
       reading.settle();
       retry.hidden = true;
@@ -196,7 +196,7 @@ export function makeReviewQueue({
       if (next) { if (first || kept || mayChoose()) choose(next, first?.group && wantedId); }
       else if (!chosen || !drafts.writing(chosen)) {
         chosen = shownStamp = offeredAfter = null; offer(null);
-        onEmpty(answered ? $t('all_requests_answered') : $t('no_reviews_or_deliveries'));
+        onEmpty(answered ? $t('all_requests_answered') : $t(word('no_reviews_or_deliveries', 'no_questions_waiting')));
       }
       if (answered && kept) offeredAfter = chosen;
       if (offeredAfter) offer(after);
@@ -211,7 +211,7 @@ export function makeReviewQueue({
     } catch {
       if (!current()) return;
       const misses = await reading.missed(() => loadList({answered}));
-      if (current()) listTrouble(misses, {list, count, retry}, $t('review_queue_load_failed'));
+      if (current()) listTrouble(misses, {list, count, retry}, $t(word('review_queue_load_failed', 'questions_load_failed')));
     }
   }
 
@@ -219,11 +219,11 @@ export function makeReviewQueue({
     if (isWorking() || !ready.length) return;
     const ways = route(ready);
     setWorking(true); syncControls();
-    feedback($t('delivering_reviews'));
+    feedback($t(word('delivering_reviews', 'delivering_answers')));
     const guards = Object.fromEntries(ready.map(row => [row.asset_id, row.round_state.guard]));
     try {
       await beforeSend();
-      const {result, text, failed} = await deliver(guards, ways, sent => $t('delivered_to_reviews', {p1: sent.target_label,
+      const {result, text, failed} = await deliver(guards, ways, sent => $t(word('delivered_to_reviews', 'answers_sent_to'), {p1: sent.target_label,
         p2: sent.sent_count, p3: sent.inbox_waiting_count ? $t('unchecked_items_kept', {p1: sent.inbox_waiting_count}) : ''}));
       if (result?.sent_count || result?.mode === 'unknown') clearCopy();
       feedback(text, failed);

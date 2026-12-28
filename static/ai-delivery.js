@@ -41,13 +41,16 @@ function rememberedTarget(choices, remembered, standing) {
 }
 
 /* The review mode: while it is on, the screen shows the requests, one of them on the stage, and its answer.
-   `review` is what the page does for it: enter, leave(restore), show(row), empty(message), selected. */
+   `review` is what the page does for it: enter, leave(restore), show(row), empty(message), selected.
+   `questionsOnly` is the page of the questions in words: its lists hold only those, and it is never left. */
 export function makeAIDelivery({
-  api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review,
+  questionsOnly, api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review,
   beforeSend, countsChanged, openReviewPicture, currentPicture, drafts, onDismissed, onDelivered, onControls, mayChoose,
 }) {
   // Until the library has opened its first file, a review opened on top would be closed again by it.
   let ready = false;
+  const part = questionsOnly ? '?of=questions' : '', word = (review, question) => questionsOnly ? question : review;
+  if (questionsOnly) $text($('ai-tab-inbox'), $t('questions_to_answer'));
   const select = $('ai-target'), main = $('pending');
   const cards = $('pending-cards'), sentAnswer = $('review-sent'), preview = $('pending-preview');
   const deliveryCount = $('pending-count'), deliveryRetry = $('delivery-retry');
@@ -275,7 +278,7 @@ export function makeAIDelivery({
       await beforeSend();
       if (save) saved = await save();
       if (andSend) {
-        feedback($t('delivering_saved_review'), false, line());
+        feedback($t(word('delivering_saved_review', 'delivering_answers')), false, line());
         asked = true;
         const {result, text, failed} = await deliver(guards(saved), ways, sent);
         outcome = saved?.warning ? joined([text, message(saved.warning)], '\n') : text;
@@ -310,7 +313,7 @@ export function makeAIDelivery({
   }
 
   const queue = makeReviewQueue({
-    api, reading: connection.reader(), jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, drafts, statuses,
+    part, word, api, reading: connection.reader(), jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, drafts, statuses,
     ask, route, deliver, showRecord, sendable,
     isOpen: () => mode === 'inbox', mayChoose,
     onChoose(row, first) { showing(true); address(); review.show(row, first); },
@@ -525,7 +528,7 @@ export function makeAIDelivery({
     // A repeated check leaves the reason for it on show.
     if (!missedChecks && !reading.targets.trying()) connectionMessage($t('checking_ai_connection'), 'checking');
     try {
-      const data = await api('/api/ai/status', {signal: AbortSignal.timeout(10000)});
+      const data = await api('/api/ai/status' + part, {signal: AbortSignal.timeout(10000)});
       if (request !== targetRequest) return;
       reading.targets.settle();
       setCounts(data, expected); renderTargets(data);
@@ -639,7 +642,7 @@ export function makeAIDelivery({
     shownDrafts.painted = next;
     const isOwn = draft => draft.requested_at === row.requested_at;
     const note = draft => draftNote({el}, $t(isOwn(draft) ? 'your_draft' : 'draft_last_time'), draft,
-      button($t('draft_delete'), () => drafts.remove(row.asset_id, draft)));
+      setIconButton(button('', () => drafts.remove(row.asset_id, draft), 'quiet'), 'trash', $t('draft_delete')));
     const notes = left.filter(isOwn).map(note), before = left.filter(draft => !isOwn(draft)).map(note);
     if (before.length) {
       const fold = el('details', 'question-fold'), texts = el('div', 'question-cases');
@@ -692,7 +695,7 @@ export function makeAIDelivery({
     listedLate = JSON.stringify(late);
     if (!cards.children.length && !reading.deliveries.trying()) $text(deliveryCount, $t('loading_delivery_history'));
     try {
-      const since = performance.now(), data = await api('/api/review-deliveries', {signal: AbortSignal.timeout(10000)});
+      const since = performance.now(), data = await api('/api/review-deliveries' + part, {signal: AbortSignal.timeout(10000)});
       if (!current()) return;
       reading.deliveries.settle();
       deliveryRetry.hidden = true;
@@ -715,7 +718,7 @@ export function makeAIDelivery({
         return;
       }
       if (rows.length) { if (mayChoose()) showDelivery(rows[0]); }
-      else { showing(false); review.empty($t('no_delivered_reviews')); }
+      else { showing(false); review.empty($t(word('no_delivered_reviews', 'no_delivered_answers'))); }
     } catch {
       if (!current()) return;
       const misses = await reading.deliveries.missed(loadDeliveries);
@@ -760,7 +763,7 @@ export function makeAIDelivery({
     const guards = row ? {[row.asset_id]: row.guard} : late, ways = route(row ? [row] : lateRows());
     if (working || !Object.keys(guards).length) return;
     working = true; controls();
-    feedback($t('resending_review'));
+    feedback($t(word('resending_review', 'delivering_answers')));
     try {
       await beforeSend();
       const {result, text, failed} = await deliver(guards, ways, sent => row ? $t('review_sent_again_to', {p1: sent.target_label})

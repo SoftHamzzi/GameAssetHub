@@ -8,7 +8,7 @@ import {newName, phone, showEnd, touch} from './touch.js';
 const $ = id => document.getElementById(id);
 const root = document.documentElement, workspace = $('workspace');
 
-export function makeMobile({browser, delivery, reviewing}) {
+export function makeMobile({browser, delivery, reviewing, questionsOnly}) {
   const nav = $('touch-nav'), title = $('touch-title'), back = $('touch-back');
   if (touch.matches) {
     // Within reach of the thumb: where deliveries go stays with the requests, and the view switch with the search.
@@ -17,7 +17,7 @@ export function makeMobile({browser, delivery, reviewing}) {
   }
   // A reload keeps the panel it was on.
   const before = touch.matches && history.state?.screen ? history.state : null;
-  let screen = before?.screen ?? 'files', detail = Boolean(before?.detail && phone.matches), applying = false, caption = '';
+  let screen = before?.screen ?? (questionsOnly ? 'review' : 'files'), detail = Boolean(before?.detail && phone.matches), applying = false, caption = '';
   if (before?.sheet) history.replaceState({...before, sheet: undefined}, '', location.href);
   setIconButton(back, 'arrowLeft', $t('back'));
   for (const [node, icon] of [[nav.children[0], 'inbox'], [nav.children[1], 'grid'], [nav.children[2], 'folder']]) node.prepend(hubIcon(icon));
@@ -111,10 +111,11 @@ export function makeMobile({browser, delivery, reviewing}) {
      and leaves the focus. Neither is a covered page alone: coming back from another app the two heights change one by one. */
   function makeRoom() {
     const {height, scale, offsetTop} = visualViewport, field = document.activeElement;
-    const covered = touch.matches && scale < 1.05 && field?.matches('textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file])') ?
-      Math.round(innerHeight - height - offsetTop) : 0;
+    const writes = touch.matches && scale < 1.05 && field?.matches('textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file])');
+    const covered = writes ? Math.round(innerHeight - height - offsetTop) : 0;
     root.style.setProperty('--keyboard', `${covered > 120 ? covered : 0}px`);
-    if (root.toggleAttribute('data-typing', covered > 120)) field.scrollIntoView({block: 'nearest'});
+    // In a frame the page around it makes the room, and this one only gets smaller.
+    if (root.toggleAttribute('data-typing', covered > 120) || writes && window !== parent) field.scrollIntoView({block: 'nearest'});
   }
   visualViewport.addEventListener('resize', makeRoom);
   for (const change of ['resize', 'pageshow', 'focusin', 'focusout']) window.addEventListener(change, () => requestAnimationFrame(makeRoom));
@@ -132,10 +133,14 @@ export function makeMobile({browser, delivery, reviewing}) {
        the requests that wait, if there are any. */
     arrive({file, folder, request}) {
       if (before || !touch.matches) return;
+      // A page without folders has written no step yet that Back could return to.
+      if (!history.state?.screen) record(false);
       if (request) go('review', true);
       else if (file) go('files', true);
       else if (!folder && screen === 'files' && !$('touch-badge').hidden) $('pending').click();
     },
+    // The page around this one named a request in the address, which already is a step of the browser's history.
+    named() { screen = 'review'; detail = phone.matches; paint(); record(false); },
     // On a phone the open file is a panel of its own.
     openFile: () => go('files', true),
     // Whether something chosen by the page alone may load: on a phone only what is on screen does.

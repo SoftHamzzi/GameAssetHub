@@ -5048,7 +5048,7 @@ class PreviewBrowser(HTTPFixture):
 
     def open_question(self, name, page=None):
         page = page or self.page
-        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=question%3A{name}')
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/?of=questions#inbox=question%3A{name}')
         return page.locator('#question-panel')
 
     def record(self, name):
@@ -5112,7 +5112,7 @@ class PreviewBrowser(HTTPFixture):
         expect(form.get_by_role('img', name='AI 추천')).to_have_count(1)
         expect(form).not_to_contain_text('추천')
         expect(self.page.locator('#stage-surface')).to_be_hidden()
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('kept')
         self.assertEqual([pane for pane, _ in self.pasted()], ['21'])
         self.assertIn('추천 그대로', self.pasted()[0][1])
@@ -5124,14 +5124,14 @@ class PreviewBrowser(HTTPFixture):
         expect(none).not_to_be_checked()
         none.check()
         words.fill('고치지 않는 쪽이 좋아요')
-        form.get_by_role('button', name='저장만').click()
+        form.get_by_role('button', name='답 저장').click()
         self.until(lambda: self.record('none')['round_state']['deliverable'])
         choice = self.record('none')['choice']
         self.assertEqual((choice['picked'], choice['other_checked'], self.record('none')['notes']), ([], True, '고치지 않는 쪽이 좋아요'))
         self.assertEqual(len(self.pasted()), 1)
         # The saved answer stays on show and can still be sent.
         expect(self.page.locator('#inbox-cards [data-asset="question:none"]')).to_have_attribute('data-state', 'saved')
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('none')
 
         form = self.open_question('several')
@@ -5141,7 +5141,7 @@ class PreviewBrowser(HTTPFixture):
         expect(form.get_by_role('checkbox', checked=True)).to_have_count(1)
         for name in ('한 단계', '세 단계'):
             form.get_by_role('checkbox', name=name).check()
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('several')
         self.assertEqual(self.record('several')['choice']['picked'], ['A', 'B'])
         self.assertEqual(self.errors, [])
@@ -5217,7 +5217,7 @@ class PreviewBrowser(HTTPFixture):
         expect(asked).to_have_count(0)
         self.assertEqual(self.errors, [])
 
-    def test_questions_asked_together_open_one_after_the_other_and_go_out_at_once(self):
+    def test_questions_asked_together_open_one_after_the_other_and_go_out_at_once_when_the_user_says(self):
         from playwright.sync_api import expect
 
         names = ('clock', 'sign', 'chair')
@@ -5229,13 +5229,16 @@ class PreviewBrowser(HTTPFixture):
             expect(now.locator('summary>strong')).to_have_text(f'{name}?')
             if name == 'sign':
                 now.get_by_role('radio', name='세 단계').check()
-            now.get_by_role('button', name='답하고 다음').click()
+            now.get_by_role('button', name='답 저장').click()
         expect(now.locator('summary>strong')).to_have_text('chair?')
         expect(form.locator('.question-row').nth(1).locator('>summary')).to_contain_text('답함: 세 단계')
         self.assertEqual(self.pasted(), [])
         self.page.reload()
         expect(now.locator('summary>strong')).to_have_text('chair?')
-        now.get_by_role('button', name='답 보내기').click()
+        now.get_by_role('button', name='답 저장').click()
+        expect(progress).to_have_text('3개 중 3개 답함')
+        self.assertEqual(self.pasted(), [])
+        form.get_by_role('button', name='저장한 답 3개 전달').click()
         self.delivered('chair')
         (pane, prompt), = self.pasted()
         self.assertEqual((pane, [f'question:{name}' in prompt for name in names]), ('21', [True] * 3))
@@ -5243,13 +5246,52 @@ class PreviewBrowser(HTTPFixture):
 
         form = self.ask(*[question(f'{name}-2', question=f'{name}?') for name in names], group_title='로비의 작은 것 셋')
         now = form.locator('.question-row[open]')
-        now.get_by_role('button', name='답하고 다음').click()
-        form.get_by_role('button', name='여기까지만 보내기').click()
+        now.get_by_role('button', name='답 저장').click()
+        form.get_by_role('button', name='저장한 답 1개 전달').click()
         self.delivered('clock-2')
         self.assertIn('question:clock-2', self.pasted()[0][1])
         expect(form.locator('.question-progress')).to_have_text('3개 중 1개 답함')
         expect(now.locator('summary>strong')).to_have_text('sign?')
         self.assertEqual([self.record(f'{name}-2')['round_state']['state'] for name in names], ['sent', 'waiting', 'waiting'])
+        self.assertEqual(self.errors, [])
+
+    def test_several_saved_answers_go_out_with_one_press_and_the_buttons_are_icons_with_names(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Pictured')
+        form = self.ask(question('door', question='문은요?'), question('wall', question='벽은요?'))
+        rows, send_all = self.page.locator('#inbox-cards .queue-row'), self.page.locator('#inbox-send')
+        expect(rows).to_have_count(2)
+        expect(self.page.locator('#inbox-cards')).not_to_contain_text('Pictured')
+        save, send = form.locator('.actions button').nth(0), form.locator('.actions button').nth(1)
+        for node, name in ((save, '답 저장'), (send, '저장하고 바로 전달')):
+            expect(node).to_have_accessible_name(name)
+            expect(node.locator('svg')).to_have_count(1)
+            self.assertIn(name, node.get_attribute('title'))
+        save.click()
+        # A saved answer can still be changed.
+        expect(save).to_have_accessible_name('저장됨')
+        form.get_by_role('radio', name='세 단계').check()
+        expect(save).to_have_accessible_name('답 저장')
+        save.click()
+        self.until(lambda: self.record('door')['choice'].get('picked') == ['B'])
+        self.open_question('wall').get_by_role('button', name='답 저장').click()
+        self.until(lambda: self.record('wall')['round_state']['deliverable'])
+        self.assertEqual(self.pasted(), [])
+        send_all.click()
+        self.delivered('wall')
+        self.assertEqual([(pane, sorted(names)) for pane, names in self.answers()], [('21', ['door', 'wall'])])
+        self.page.locator('#ai-tab-delivery').click()
+        expect(self.page.locator('#pending-cards .queue-row')).to_have_count(2)
+        # The other page has the picture and nothing else. An address of a question leads from there to its own page.
+        self.server.hub.ask_questions([question('lamp')], requester_id='21')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text('Pictured')
+        self.page.goto('about:blank')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?theme=light#inbox=question%3Alamp')
+        expect(form.locator('.question-title')).to_have_text('수리는 몇 단계로 할까요?')
+        self.assertIn('?theme=light&of=questions#', self.page.url)
         self.assertEqual(self.errors, [])
 
     def test_an_answer_goes_to_another_session_only_when_the_user_picks_it(self):
@@ -5258,7 +5300,7 @@ class PreviewBrowser(HTTPFixture):
         form = self.ask(question('gone'), pane='99')
         target = form.get_by_role('combobox', name='답을 보낼 AI 대화')
         expect(form).to_contain_text('물어본 대화가 닫혔어요')
-        send = form.get_by_role('button', name='답 보내기')
+        send = form.get_by_role('button', name='저장하고 바로 전달')
         send.click()
         expect(form.get_by_role('status')).to_contain_text('질문한 AI 대화가 닫혀 있습니다')
         self.assertEqual((self.pasted(), self.record('gone')['round_state']['state']), ([], 'unsent'))
@@ -5272,12 +5314,12 @@ class PreviewBrowser(HTTPFixture):
 
         form = self.ask(question('again'), pane='99')
         form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('again')
         self.server.hub.ask_questions([question('again', question='한 번 더 물어요', replaces=1)], requester_id='21')
         self.page.locator('#inbox-cards .queue-open').click(timeout=15000)
         expect(form.locator('.question-title')).to_have_text('한 번 더 물어요')
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('again')
         self.assertEqual([pane for pane, _ in self.pasted()], ['26', '21'])
 
@@ -5287,8 +5329,8 @@ class PreviewBrowser(HTTPFixture):
         form = self.ask(question('first'), question('second'), pane='99', group_title='둘')
         labels = {target['id']: target['label'] for target in self.get('/api/ai/status')['targets']}
         form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
-        form.locator('.question-row[open]').get_by_role('button', name='답하고 다음').click()
-        form.get_by_role('button', name='여기까지만 보내기').click()
+        form.locator('.question-row[open]').get_by_role('button', name='답 저장').click()
+        form.get_by_role('button', name='저장한 답 1개 전달').click()
         self.delivered('first')
         self.server.hub.ask_questions([question('first', question='다시 물어요', replaces=1)], requester_id='21')
         line = form.locator('.question-target-line')
@@ -5296,9 +5338,10 @@ class PreviewBrowser(HTTPFixture):
         expect(line).to_contain_text(labels['26'])
         again, second = form.locator('.question-row').nth(0), form.locator('.question-row').nth(1)
         again.locator('>summary').click()
-        again.get_by_role('button', name='답하고 다음').click()
+        again.get_by_role('button', name='답 저장').click()
         # The answer opens the other one.
-        second.get_by_role('button', name='답 보내기').click()
+        second.get_by_role('button', name='답 저장').click()
+        form.get_by_role('button', name='저장한 답 2개 전달').click()
         # One delivery for each session, one after the other.
         for name in ('first', 'second'):
             self.delivered(name)
@@ -5310,8 +5353,8 @@ class PreviewBrowser(HTTPFixture):
 
         form = self.ask(question('gone-one'), question('here'), group_title='둘')
         labels = {target['id']: target['label'] for target in self.get('/api/ai/status')['targets']}
-        form.locator('.question-row[open]').get_by_role('button', name='답하고 다음').click()
-        form.get_by_role('button', name='여기까지만 보내기').click()
+        form.locator('.question-row[open]').get_by_role('button', name='답 저장').click()
+        form.get_by_role('button', name='저장한 답 1개 전달').click()
         self.delivered('gone-one')
         self.server.hub.ask_questions([question('gone-one', question='다시 물어요', replaces=1)], requester_id='99')
         line = form.locator('.question-target-line')
@@ -5321,8 +5364,9 @@ class PreviewBrowser(HTTPFixture):
         for label in (labels['21'], labels['26']):
             expect(line).to_contain_text(label)
         now = form.locator('.question-row[open]')
-        now.get_by_role('button', name='답하고 다음').click()
-        now.get_by_role('button', name='답 보내기').click()
+        for _ in range(2):
+            now.get_by_role('button', name='답 저장').click()
+        form.get_by_role('button', name='저장한 답 2개 전달').click()
         for name in ('here', 'gone-one'):
             self.delivered(name)
         self.assertEqual(self.answers()[1:], [('26', ['gone-one']), ('21', ['here'])])
@@ -5337,11 +5381,11 @@ class PreviewBrowser(HTTPFixture):
         phone = context.new_page()
         self.open_question('both', phone).get_by_role('textbox').fill('폰에서 쓰다 만 글')
         self.until(lambda: self.drafts('both'))
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('both')
         for page in (self.page, phone):
             page.goto('about:blank')
-            page.goto(f'http://127.0.0.1:{self.server.server_port}/#delivered')
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/?of=questions#delivered')
             expect(page.locator('.sent-answer-head strong')).to_have_text('수리는 몇 단계로 할까요?')
             expect(page.locator('.sent-answer')).to_contain_text('폰에서 쓰다 만 글')
             expect(page.locator('#pending-cards .queue-row')).to_contain_text('수리는 몇 단계로 할까요?')
@@ -5351,11 +5395,11 @@ class PreviewBrowser(HTTPFixture):
         self.page.goto('about:blank')
         form = self.open_question('both')
         expect(form.get_by_role('region', name='지난번에 쓰던 글')).to_contain_text('폰에서 쓰다 만 글')
-        form.get_by_role('button', name='답 보내기').click()
+        form.get_by_role('button', name='저장하고 바로 전달').click()
         self.until(lambda: self.record('both')['round_state']['round'] == 2)
         self.delivered('both')
         self.page.goto('about:blank')
-        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#delivered')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/?of=questions#delivered')
         expect(self.page.locator('.sent-answer-head strong')).to_have_text('한 번 더 물어요')
         self.page.locator('.sent-answer summary', has_text='지난번에 쓰던 글').click()
         expect(self.page.locator('.sent-answer').get_by_text('폰에서 쓰다 만 글')).to_be_visible()
@@ -8657,7 +8701,7 @@ class QuestionTests(HTTPFixture):
         return self.request('/api/ai/send', 'POST', dict(review_versions=versions) | body, expected=expected)[0]
 
     def rows(self, scope='queue'):
-        path, query = ('/api/review-queue', {}) if scope == 'queue' else ('/api/review-inbox', dict(scope=scope))
+        path, query = ('/api/review-queue', dict(of='questions')) if scope == 'queue' else ('/api/review-inbox', dict(scope=scope, of='questions'))
         return {row['asset_id'].removeprefix('question:'): row for row in self.get(path, **query)['items']}
 
     def pasted(self):
@@ -8703,6 +8747,31 @@ class QuestionTests(HTTPFixture):
         # Only an answer counts: one that was taken back is not answered.
         self.server.hub.withdraw_question('repair-cost', '필요 없음')
         self.assertEqual(self.rows()['repair-place']['question']['group']['answered'], 1)
+
+    def test_the_asset_inbox_and_its_counts_have_no_questions(self):
+        self.hub.request_reviews([dict(asset_id=self.alpha, summary='그림', question='이대로 갈까요?')], requester_id='21')
+        self.ask('steps', 'cost')
+        self.answer('steps', picked=['A'])
+        for path in ('/api/review-queue', '/api/review-inbox', '/api/catalog/signature', '/api/ai/status', '/api/reviews', '/api/review-deliveries'):
+            with self.subTest(path):
+                assets, questions = self.get(path), self.get(path, of='questions')
+                self.assertEqual([(found['inbox_waiting_count'], found['inbox_sendable_count']) for found in (assets, questions)], [(1, 0), (1, 1)])
+                self.request(f'{path}?of=other', expected=400)
+        self.assertEqual([row['asset_id'] for row in self.get('/api/review-queue')['items']], [self.alpha])
+        self.assertEqual(set(self.rows()), {'steps', 'cost'})
+        self.assertEqual(len(self.get('/api/review-queue', of='all')['items']), 3)
+        self.assertEqual(self.get('/api/notifications/waiting'), {'waiting': 1})
+
+    def test_saved_answers_of_different_calls_arrive_as_one_delivery(self):
+        self.ask('steps')
+        self.ask('cost')
+        for name in ('steps', 'cost'):
+            self.answer(name, picked=['A'])
+        self.assertEqual(self.pasted(), [])
+        sent = self.send('steps', 'cost')
+        self.assertEqual((sent['sent_count'], sent['inbox_sendable_count']), (2, 0))
+        (pane, prompt), = self.pasted()
+        self.assertEqual((pane, all(f'질문 이름: question:{name}' in prompt for name in ('steps', 'cost'))), ('21', True))
 
     def test_every_way_to_answer_says_what_the_user_did_and_never_asks_to_be_shown_again(self):
         ways = {

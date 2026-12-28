@@ -844,14 +844,15 @@ class TouchTests(PhoneCase, HTTPFixture):
             for index in (1, 2)], requester_id='21', group_title='Turntable')
         self.server.hub.ask_questions([{'id': 'alone', 'category': 'Sound', 'question': 'Any sound?', 'summary': 'None yet.',
                                         'options': [{'key': 'a', 'label': 'Yes'}, {'key': 'b', 'label': 'No'}], 'recommended': 'a'}], requester_id='21')
+        asked = f'{APP_PATH}?of=questions'
         for size in SIZES:
             with self.subTest(size=size):
-                page = self.open(size=size)
+                page = self.open(asked, size)
                 page.locator('.queue-open', has_text='Turntable').tap()
                 page.locator('.question-row[open] .question-fold summary').first.tap()
                 self.fits(page, size)
                 self.assertTrue(page.locator('.question-row[open]').get_by_role('radio', name='By hand').is_checked())
-                page = self.open(size=size)
+                page = self.open(asked, size)
                 page.locator('.queue-open', has_text='Any sound?').tap()
                 page.locator('.question-title', has_text='Any sound?').wait_for()
                 self.fits(page, f'{size}, one question')
@@ -860,18 +861,18 @@ class TouchTests(PhoneCase, HTTPFixture):
         hub, alone = self.server.hub, 'question:alone'
         hub.save_review({'project': hub.identity, 'asset_id': alone, 'picked': ['b'], 'base_requested_at': hub.reviews()[alone]['review_request']['requested_at'], 'base_updated_at': None})
         hub.ai_send({'review_versions': {alone: self.get('/api/review', id=alone)['round_state']['guard']}, 'mark_sent': True})
-        page = self.open()
+        page = self.open(asked)
         page.locator('#ai-tab-delivery').tap()
         page.locator('#pending-cards .queue-open', has_text='Any sound?').tap()
         page.locator('.sent-answer-head strong', has_text='Any sound?').wait_for()
         self.assertEqual((page.locator('#touch-title').inner_text(), self.problems), ('Sound', []))
-        page = self.open()
+        page = self.open(asked)
         page.locator('.queue-open', has_text='Turntable').tap()
-        page.locator('.question-row[open]').get_by_role('button', name='Answer and next').tap()
+        page.locator('.question-row[open]').get_by_role('button', name='Save answer').tap()
         page.locator('.question-row[open]', has_text='(2)').get_by_role('textbox').fill('Only with two hands.')
         again = page.context.new_page()
         page.close()
-        again.goto(f'http://{NAME}{APP_PATH}')
+        again.goto(f'http://{NAME}{asked}')
         again.locator('.queue-open', has_text='Turntable').tap()
         self.until(again, "document.querySelector('.question-row[open] textarea')?.value === 'Only with two hands.'")
 

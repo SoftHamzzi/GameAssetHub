@@ -28,6 +28,9 @@ import {makeConnection} from './connection.js';
 const $ = id => document.getElementById(id);
 // The address can start this page in another look, for a page that shows the hub in a frame. It is never saved.
 const start = new URLSearchParams(location.search), startHash = location.hash;
+// The page of the questions in words, which GameDevHub shows: the review screen without the library around it.
+const questionsOnly = start.get('of') === 'questions';
+document.documentElement.toggleAttribute('data-questions', questionsOnly);
 await initLanguage(preference, start.get('lang'));
 const stageNames = {concept: $t('concept'), tripo: $t('ai_generation'), blender: 'Blender', render: $t('render'), audio: $t('audio'), engine: $t('engine_integration')};
 const statuses = {unreviewed: $t('unreviewed'), approved: $t('approved'), changes: $t('changes_requested'), hold: $t('on_hold')};
@@ -504,16 +507,12 @@ const reviewMode = {
   async show(row, first) {
     requestRead?.abort();
     if (row.question) {
-      const shown = workspace.dataset.kind === 'question' && questions.shows(row.key);
-      workspace.dataset.kind = 'question';
-      audio.pause();
+      selectedId = row.asset_id;
       mobile.caption(categoriesOf(row) || row.name);
-      if (!shown) { $('review-strip').replaceChildren(); showEntry(null, null, browser.current(), row.asset_id); }
       // A sent answer is on its own card.
       if (!aiDelivery.delivered()) { aiDelivery.ensureTargets(); await questions.show(row, first); }
       return;
     }
-    leaveQuestion();
     const {signal} = requestRead = new AbortController(), path = row.request_files[0]?.path ?? row.preview_file;
     audio.pause();
     mobile.caption(row.name ?? row.path.split('/').at(-1));
@@ -526,16 +525,15 @@ const reviewMode = {
     if (!signal.aborted) await showEntry(file ?? null, null, browser.current(), row.asset_id);
   },
   empty(text) {
-    leaveQuestion();
     $text($('review-empty'), text);
-    $('review-strip').replaceChildren();
     mobile.emptied();
+    if (questionsOnly) { selectedId = null; questions.leave(); return; }
+    $('review-strip').replaceChildren();
     return showEntry(null, null, browser.current(), null);
   },
   async leave(restore) {
     const before = reviewing;
     reviewing = null;
-    leaveQuestion();
     delete workspace.dataset.mode; delete workspace.dataset.review;
     mobile.left();
     layout(before.sides);
@@ -551,7 +549,6 @@ const reviewMode = {
   },
 };
 
-function leaveQuestion() { delete workspace.dataset.kind; questions.leave(); }
 async function openQuestionPicture(files, path) {
   try {
     const read = await Promise.all(files.map(file => readPicture(file.path)));
@@ -862,7 +859,7 @@ async function takeOverOldDrafts() {
 const questions = makeQuestions({el, button, api, fileURL, drafts, delivery: () => aiDelivery, write: queueReviewWrite,
   busy: () => Boolean(reviewWrite), openPicture: openQuestionPicture});
 let unsentReviews = 0;
-const aiDelivery = makeAIDelivery({api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
+const aiDelivery = makeAIDelivery({questionsOnly, api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
   beforeSend: () => reviewWrite, drafts,
   onDismissed(ids) { for (const id of ids) { drafts.leave(id); attachmentsAtSave.delete(id); } },
   onDelivered(arrived) {
@@ -878,7 +875,7 @@ const aiDelivery = makeAIDelivery({api, connection, jsonPost, el, button, presse
   },
   openReviewPicture, currentPicture,
 });
-const mobile = makeMobile({browser, delivery: aiDelivery, reviewing: () => Boolean(reviewing)});
+const mobile = makeMobile({browser, delivery: aiDelivery, reviewing: () => Boolean(reviewing), questionsOnly});
 makePhoneSetup({el, button, api, jsonPost, copy});
 makeNotifications({el, button, api, jsonPost, preference, reading: connection.reader(), openInbox() {
   $('settings-menu').hidePopover();
@@ -897,7 +894,7 @@ async function refreshReviewStates() {
       repaintInspector();
     }
   }
-  await browser.reread({choose: false});
+  if (!questionsOnly) await browser.reread({choose: false});
 }
 
 function protectsInspector() {
@@ -963,6 +960,18 @@ async function readCatalog(manual = false) {
     if (ticket === catalogSeq) catalogReading = $('refresh').disabled = $('disk-change').disabled = false;
   }
 }
+async function openQuestions() {
+  try {
+    const {project, title} = await api('/api/config');
+    catalogRead.settle();
+    $prop(document, 'title', title || 'GameAssetHub');
+    drafts.start(project);
+    opened = true;
+    aiDelivery.ready();
+    applyDeepLink(startHash);
+    mobile.arrive({request: /^#inbox=./.test(startHash)});
+  } catch { await catalogRead.missed(openQuestions); }
+}
 // The answer form follows the preference log, also when another window switches it. A form with a save on its way waits,
 // and an answer the server gave before this window's own switch (`tasteRevision`) counts for nothing.
 function setAsksReason(enabled) {
@@ -972,11 +981,11 @@ function setAsksReason(enabled) {
 }
 let reviewDiskRevision;
 async function pollDisk() {
-  if (document.hidden || polling || catalogReading || !signature) return;
+  if (document.hidden || polling || catalogReading || !opened) return;
   const ticket = catalogSeq, reviewRevision = aiDelivery.revision(), taste = tasteRevision;
   polling = true;
   try {
-    const result = await api('/api/catalog/signature');
+    const result = await api(`/api/catalog/signature${questionsOnly ? '?of=questions' : ''}`);
     if (ticket !== catalogSeq || document.hidden) return;
     aiDelivery.setCounts(result, reviewRevision);
     if (taste === tasteRevision) setAsksReason(result.taste_enabled);
@@ -1294,7 +1303,7 @@ function reviewSection(data) {
       return saved;
     });
   }
-  submits = reviewSaveButtons({el, button, keys: 'Ctrl+Enter', unsaved: () => waiting() || unsaved(),
+  submits = reviewSaveButtons({button, keys: 'Ctrl+Enter', unsaved: () => waiting() || unsaved(),
     deliverable: () => Boolean(data.review.round_state?.deliverable),
     busy: () => aiDelivery.working(),
     hasTarget: () => aiDelivery.hasTarget(),
@@ -1713,18 +1722,25 @@ document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || !reviewing || event.defaultPrevented || event.isComposing || activeModal() ||
       document.querySelector(':popover-open') || document.fullscreenElement) return;
   if (event.target.matches('textarea, select, input:not([type=checkbox], [type=range])')) event.target.blur();
-  else if (!aiDelivery.working()) aiDelivery.close();
+  else if (!questionsOnly && !aiDelivery.working()) aiDelivery.close();
 });
 function applyDeepLink(hash) {
   const queryAsset = new URLSearchParams(location.search).get('asset');
-  if (hash === '#delivered') {
+  const request = /^#inbox=./.test(hash) ? decodeURIComponent(hash.slice('#inbox='.length)) : null;
+  // Each kind has its own page, also for an address from before they were two.
+  if (request && request.startsWith('question:') !== questionsOnly) {
+    if (questionsOnly) start.delete('of'); else start.set('of', 'questions');
+    location.replace(`${location.pathname}?${start}${hash}`);
+  } else if (hash === '#delivered') {
     aiDelivery.open('delivery');
+  } else if (questionsOnly) {
+    aiDelivery.open('inbox', request);
   } else if (hash === '#notifications') {
     history.replaceState(history.state, '', location.pathname + location.search);
     $('settings-menu').showPopover();
     $('notify-on').closest('section').scrollIntoView();
   } else if (/^#inbox(?:=|$)/.test(hash)) {
-    aiDelivery.open('inbox', decodeURIComponent(hash.slice('#inbox='.length)));
+    aiDelivery.open('inbox', request);
   } else if (hash.startsWith('#asset=')) {
     const id = decodeURIComponent(hash.slice('#asset='.length));
     if (id && assetById.has(id)) jumpToAsset(id);
@@ -1733,7 +1749,11 @@ function applyDeepLink(hash) {
   } else aiDelivery.close();
 }
 // A step through the app's own history says itself what to show.
-window.addEventListener('hashchange', () => { if (!history.state?.screen) applyDeepLink(location.hash); });
+window.addEventListener('hashchange', () => {
+  if (history.state?.screen) return;
+  applyDeepLink(location.hash);
+  if (questionsOnly && touch.matches && /^#inbox=./.test(location.hash)) mobile.named();
+});
 for (const [icon, selectors] of Object.entries({
   settings: '#hub-settings',
   refresh: '#refresh, #disk-change, #ai-refresh',
@@ -1771,5 +1791,6 @@ makeUpdates({api, jsonPost, notify, dirty: () => Boolean(
   drafts.pending() || reviewWrite || batchWriting.size || uploadActive || aiDelivery.working() ||
   $('image-studio').open || $('batch-tag').value.trim()
 )});
-renderFilters(); readCatalog();
+renderFilters();
+if (questionsOnly) openQuestions(); else readCatalog();
 plugins.refresh().catch(error => notify(errorText(error), true));

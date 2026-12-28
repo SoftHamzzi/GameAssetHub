@@ -9,6 +9,7 @@
    he deleted it, or because he went on writing in it, and then its text is in a draft of this page. A new round, a withdrawn
    question or another device takes nothing out. What a form, a list or the delivery history shows is a view on this store. */
 import {t as $t, attr as $attr} from './i18n.js';
+import {setIconButton, setIconLabel} from './actions-menu.js';
 
 const prefix = 'asset-hub-draft:', pause = 1000;
 const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -231,11 +232,11 @@ export function draftNotes({el, button}, drafts, id, {insert, chosen} = {}) {
     if (next === shown) return;
     shown = next;
     box.replaceChildren(...rest.map(draft => draft.live && chosen ? draftNote({el}, $t('draft_elsewhere'), draft,
-      button($t('draft_keep_mine'), () => { drafts.remove(id, draft); paint(); chosen(false); }),
-      button($t('draft_take_other'), () => { drafts.adopt(id, draft); paint(); chosen(true); }))
+      setIconLabel(button('', () => { drafts.remove(id, draft); paint(); chosen(false); }), 'check', $t('draft_keep_mine')),
+      setIconLabel(button('', () => { drafts.adopt(id, draft); paint(); chosen(true); }), 'swap', $t('draft_take_other')))
       : draftNote({el}, $t('draft_last_time'), draft,
-        ...insert && draftWords(draft) ? [button($t('draft_insert'), () => { insert(draft); paint(); })] : [],
-        button($t('draft_delete'), () => { drafts.remove(id, draft); paint(); }))));
+        ...insert && draftWords(draft) ? [setIconLabel(button('', () => { insert(draft); paint(); }), 'add', $t('draft_insert'))] : [],
+        setIconButton(button('', () => { drafts.remove(id, draft); paint(); }, 'quiet'), 'trash', $t('draft_delete')))));
     box.hidden = !rest.length;
   }
   paint();

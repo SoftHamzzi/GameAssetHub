@@ -1,10 +1,11 @@
 /* The answer screen of a question in words, and of several that were asked together. It takes the place of the stage and
    the answer column. The question comes first; what only some readers want is folded.
 
-   Together means: one is open at a time, an answer opens the next one, and the last answer sends them all. */
+   Together means: one is open at a time, and an answer opens the next one. Every answer is saved, changed and sent as one to
+   a picture review is. Several saved ones go out together, from the bar at the end or from the list. */
 import {t as $t, text as $text, prop as $prop, attr as $attr, dateFormat} from './i18n.js';
-import {hubIcon} from './actions-menu.js';
-import {optionRecommendation, requestFileLabel} from './review-round.js';
+import {setIconButton, setIconLabel} from './actions-menu.js';
+import {optionRecommendation, requestFileLabel, reviewSaveButtons} from './review-round.js';
 import {questionAnswer} from './review-result.js';
 import {draftNote, draftNotes, draftWords} from './review-drafts.js';
 
@@ -97,9 +98,9 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     const why = el('section', 'draft-note');
     why.append(el('strong', '', $t('question_withdrawn')));
     if (row.question.withdrawn_reason) why.append(el('p', '', row.question.withdrawn_reason));
-    actions.append(button($t('delete_question'), async () => {
+    actions.append(setIconButton(button('', async () => {
       if (await delivery().dismiss({...row, members: [row]})) drafts.remove(id, ...left);
-    }));
+    }, 'quiet'), 'trash', $t('delete_question')));
     node.append(...heading(row, grouped), why, ...left.map(draft => draftNote({el}, $t('your_draft'), draft)), actions);
     return {row, id, node, waiting: false, unsent: false, dirty: () => false};
   }
@@ -187,52 +188,46 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     parts.push(cases(question.cases), pictures(row.request_files), notes.node, choices, wordsBox, about(row, review));
     node.append(...parts.filter(Boolean));
     item.focus = () => (options.length ? choices : wordsBox).querySelector('input, textarea').focus();
-    if (grouped) {
-      item.press = button('', () => answerOne(item), 'primary');
-      const actions = el('div', 'actions'); actions.append(item.press); node.append(actions);
-    }
+    item.buttons = reviewSaveButtons({button, keys: 'Ctrl+Enter', saveWords: $t('save_answer'), unsaved: () => item.waiting || item.dirty(),
+      deliverable: () => item.unsent, busy: working, hasTarget: () => true, submit: (andSend, dirty) => answer(item, andSend, dirty)});
+    item.actions = el('div', 'actions');
+    item.actions.append(item.buttons.saveButton, item.buttons.sendButton);
+    if (grouped) node.append(item.actions);
     return item;
   }
 
-  const others = item => screen.items.filter(other => other.waiting && other !== item);
+  const working = () => busy() || delivery().working();
 
   function say(text, error = false) {
     if (screen) { screen.said = {text, error}; paint(); }
   }
 
-  // The bar at the end: what is sent, what became of the draft, and where it goes.
+  // The buttons, and the bar at the end: what became of the draft, and where the answers go.
   function paint() {
     // Without a bar there is nothing left to answer.
-    if (!screen?.send) return;
-    const {items, send, save, status, entry} = screen, working = busy() || delivery().working();
+    if (!screen?.status) return;
+    const {items, send, status, entry} = screen;
     const current = entry.group ? items.find(item => item.id === opened.get(entry.key)) : items[0];
-    if (entry.group) {
-      const answered = items.filter(item => item.unsent), waiting = items.some(item => item.waiting);
-      send.hidden = !answered.length;
-      send.disabled = working;
-      send.classList.toggle('primary', !waiting);
-      $text(send.lastChild, waiting ? $t('send_so_far') : $t('send_answer'));
-      for (const item of items) {
-        if (!item.press) continue;
-        item.press.hidden = !item.waiting && !item.dirty();
-        item.press.disabled = working;
-        item.press.id = item === current ? 'save-review' : '';
-        $text(item.press, !item.waiting ? $t('save_edited_answer') : others(item).length ? $t('answer_and_next') : $t('send_answer'));
-      }
-    } else {
-      send.disabled = working || !current.waiting && !current.unsent && !current.dirty();
-      save.hidden = !current.waiting && !current.dirty();
-      save.disabled = working || save.hidden;
+    for (const item of items) {
+      if (!item.buttons) continue;
+      item.buttons.paint();
+      item.buttons.saveButton.id = item === current ? 'save-review' : '';
+    }
+    if (send) {
+      const saved = items.filter(item => item.unsent).length;
+      send.hidden = !saved;
+      send.disabled = working();
+      send.classList.toggle('primary', !items.some(item => item.waiting));
+      $text(send.lastChild, $t('send_saved_answers', {p1: saved}));
     }
     const draft = current && drafts.now(current.id), said = screen.said;
     status.dataset.error = Boolean(said?.error);
-    $text(status, said ? said.text : draft && !drafts.rest(current.id).some(({live}) => live) ? $t(drafts.state(current.id))
-      : entry.group && items.some(item => item.waiting) ? $t('sent_together') : '');
+    $text(status, said ? said.text : draft && !drafts.rest(current.id).some(({live}) => live) ? $t(drafts.state(current.id)) : '');
   }
 
   // Saves the forms in `save`, then sends the answers in `send`. `next` opens after that.
   async function submit({save = [], send = [], next = null}) {
-    if (busy() || delivery().working()) return;
+    if (working()) return;
     const on = screen, empty = save.find(item => item.empty());
     if (empty) { say($t('answer_the_question_first'), true); empty.focus(); return; }
     on.said = null;
@@ -249,27 +244,29 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
       line: () => $('review-save-status') ?? undefined}) ?? {};
     if (screen?.entry.key === on.entry.key && text && (failed || !send.length && !next)) say(text, failed);
   }
-  function answerOne(item) {
-    if (!item.waiting) { submit({save: [item]}); return; }
-    const rest = others(item), at = screen.items.indexOf(item);
-    if (rest.length) submit({save: [item], next: rest.find(other => screen.items.indexOf(other) > at) ?? rest[0]});
-    else submit({save: [item, ...edited(item)], send: [item, ...screen.items.filter(other => other.unsent)]});
+  function answer(item, andSend, dirty) {
+    const {items} = screen, at = items.indexOf(item), open = items.filter(other => other.waiting && other !== item);
+    submit({save: dirty ? [item] : [], send: andSend ? [item] : [],
+      next: item.waiting ? open.find(other => items.indexOf(other) > at) ?? open[0] : null});
   }
-  const edited = item => screen.items.filter(other => other !== item && other.unsent && other.dirty());
 
   function bar(entry, items) {
-    const node = el('div', 'question-send'), actions = el('div', 'actions'), foot = el('div', 'question-foot');
-    const send = button('', () => entry.group ? submit({save: edited(), send: items.filter(item => item.unsent)})
-      : submit({save: items[0].waiting || items[0].dirty() ? items : [], send: items}), 'icon-label primary');
-    const save = button($t('save_only'), () => submit({save: items}), 'quiet');
+    const node = el('div', 'question-send'), foot = el('div', 'question-foot');
     const status = el('p', 'section-info');
     status.id = 'review-save-status'; status.role = 'status';
-    send.append(hubIcon('send'), el('span', '', $t('send_answer')));
-    actions.append(send);
-    if (!entry.group) { save.id = 'save-review'; actions.append(save); }
+    let send = null, {actions} = items[0];
+    if (entry.group) {
+      // Every saved answer of the group. One that was changed since goes out as it stands now.
+      send = setIconLabel(button('', () => {
+        const saved = items.filter(item => item.unsent);
+        submit({save: saved.filter(item => item.dirty()), send: saved});
+      }), 'send', '');
+      actions = el('div', 'actions');
+      actions.append(send);
+    }
     foot.append(status, delivery().destinationPicker(items.map(item => item.row)));
     node.append(actions, foot);
-    return {node, send, save, status};
+    return {node, send, status};
   }
 
   function build(entry, reviews) {

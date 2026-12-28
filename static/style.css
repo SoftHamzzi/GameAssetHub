@@ -257,11 +257,14 @@ body:has(.workspace[data-mode=review]) :is(.chrome-sub,.breadcrumb,.chrome-main>
 /* The strip under the stage already lists the files of the request on show. */
 [data-mode=review] :is(.review-editor,.sent-answer)>.review-request>.request-pictures {display:none}
 .review-empty {grid-row:1/-1;place-self:center;color:var(--muted)}
-/* A question has no file to look at, so its answer takes the place of the stage as well. */
-.workspace[data-kind=question]>:is(.center,.right-divider),[data-kind=question] .inspector>.ai-connection {display:none}
-.workspace[data-kind=question]>.inspector {grid-column:3/-1;background:var(--bg)}
-[data-kind=question] .inspector-pane {scrollbar-gutter:stable both-edges}
-[data-kind=question] :is(#question-panel,.sent-answer,.review-next) {width:min(720px,100%);margin-inline:auto}
+/* The page of the questions in words has no library, and only a lost connection shows at its top. A question has no file to
+   look at, so its answer takes the place of the stage as well. */
+[data-questions]:not([data-detail]) :is(.chrome>:not(#connection),.chrome:not(:has(>#connection:not([hidden])))),
+[data-questions] :is(#pending-close,#touch-nav,.workspace:not([data-mode=review])>*,
+  .workspace:not([data-review=empty])>:is(.center,.right-divider),[data-review=empty]>:is(.inspector,.right-divider),.ai-connection) {display:none}
+[data-questions] .workspace>:is(.inspector,.center) {grid-column:3/-1;background:var(--bg)}
+[data-questions] .inspector-pane {scrollbar-gutter:stable both-edges}
+[data-questions] :is(#question-panel,.sent-answer,.review-next) {width:min(720px,100%);margin-inline:auto}
 .question-form,.question-item {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;overflow-wrap:anywhere}
 .question-form {padding-top:26px;font-size:14px;word-break:keep-all}
 .question-form>.question-category {margin-bottom:-16px}
@@ -774,7 +777,7 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
   [data-mode=review] .inspector-pane {flex:none;overflow:visible}
   [data-mode=review] .review-submit {bottom:0}
   [data-review=empty]>.inspector {display:none}
-  .workspace[data-kind=question] .question-send {bottom:0}
+  [data-questions] .question-send {bottom:0}
 }
 @media(prefers-reduced-motion:no-preference) {button,.button{transition:background-color .14s,border-color .14s}}
 
