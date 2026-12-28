@@ -2162,12 +2162,12 @@ class Hub:
         return dict(ok=True, sent_count=0, queued_count=0, target_label=None, prompt='', review_versions={}, mode=mode,
                     **page_counts(self.reviews(), ids))
 
-    def ai_send(self, data):
+    def ai_send(self, data, part='assets'):
         """`review_versions` holds the guard of each answer (see `round_state`): the page names what the user was looking at,
         so a request that comes late, or twice, does nothing. Without it the hub picks the unsent answers itself.
-        Then `of` says of which page they are: `assets` unless it is given.
+        Then `part` says of which page they are.
         Without `target_id` the answer to a question goes to the session that asked it (see `send_questions`)."""
-        args = {'of', 'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
+        args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
         unsent_only = data.get('unsent_only', status in ('pending', 'actionable'))
@@ -2177,7 +2177,7 @@ class Hub:
                 or ('target_id' in data and (not isinstance(target_id, str) or not 0 < len(target_id) <= 128))
                 or ('asset_ids' in data and (not isinstance(ids, list) or not ids
                                             or any(not isinstance(item, str) for item in ids)))
-                or ('review_versions' in data and (data.keys() & {'of', 'status', 'asset_ids', 'unsent_only', 'dry_run'}
+                or ('review_versions' in data and (data.keys() & {'status', 'asset_ids', 'unsent_only', 'dry_run'}
                                                    or not isinstance(guards, dict) or not guards
                                                    or any(not isinstance(guard, str) for guard in guards.values())))
                 or (mark_sent and (guards is None or target_id is not None))):
@@ -2195,7 +2195,7 @@ class Hub:
                 if len(rows) < len(guards):
                     return self.nothing_sent('changed', guards)
             else:
-                chosen = reviews if ids else part_of(reviews, data.get('of', 'assets'))
+                chosen = reviews if ids else part_of(reviews, part)
                 rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=chosen, include_choice=True)
                         if row['round_state'] and row['round_state']['deliverable']]
             draft = self.delivery_draft(rows, reviews, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'), copied=dry_run)
@@ -2820,7 +2820,7 @@ class Handler(BaseHTTPRequestHandler):
                                    X_Asset_Hub_Inbox_Delivered_Count=str(counts['inbox_delivered_count']),
                                    X_Asset_Hub_Badge_Count=str(counts['badge_count']))
                 elif path == '/api/ai/send':
-                    self.send_json(200, hub.ai_send(self.read_body()))
+                    self.send_json(200, hub.ai_send(self.read_body(), part))
                 elif path == '/api/review-inbox':
                     body = self.read_body()
                     items = body.get('items')

@@ -8730,7 +8730,7 @@ class QuestionTests(HTTPFixture):
 
         self.answer('repair-steps', picked=['A'], used_precheck=True)
         self.assertEqual([name for name, row in self.rows().items() if row['round_state']['deliverable']], ['repair-steps'])
-        sent = self.request('/api/ai/send', 'POST', dict(status='actionable', of='questions'))[0]
+        sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable'))[0]
         self.assertEqual((sent['mode'], sent['sent_count'], sent['deliveries'][0]['requester_id']), ('tern', 1, '21'))
         (pane, prompt), = self.pasted()
         self.assertEqual(pane, '21')
@@ -8772,6 +8772,8 @@ class QuestionTests(HTTPFixture):
         sent = self.request('/api/ai/send', 'POST', dict(status='actionable', target_id='21'))[0]
         self.assertEqual((sent['sent_count'], list(sent['review_versions'])), (1, [self.alpha]))
         self.assertEqual(self.review('steps')['round_state']['state'], 'unsent')
+        sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable', target_id='21'))[0]
+        self.assertEqual(list(sent['review_versions']), ['question:steps'])
 
     def test_saved_answers_of_different_calls_arrive_as_one_delivery(self):
         self.ask('steps')
@@ -8924,7 +8926,7 @@ class QuestionTests(HTTPFixture):
                 self.ask(*names, pane=asker)
                 for name in names:
                     self.answer(name, notes='글' * 4000)
-                sent = self.request('/api/ai/send', 'POST', dict(status='actionable', of='questions') | chosen)[0]
+                sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable') | chosen)[0]
                 self.assertEqual(sent['sent_count'], 8)
                 found = [match for block, prompt in self.pasted() if block == pane
                          for match in re.findall(r'질문 이름: question:(\S+)\n.*전달 번호: 1\n', prompt)]
@@ -9008,7 +9010,7 @@ class QuestionTests(HTTPFixture):
         for name in ('first', 'second', 'gone', 'nobody'):
             self.answer(name, picked=['B'])
         self.post_review(dict(asset_id=self.alpha, status='approved'))
-        sent = self.request('/api/ai/send', 'POST', dict(status='actionable', of='all'))[0]
+        sent = self.request('/api/ai/send?of=all', 'POST', dict(status='actionable'))[0]
         self.assertEqual((sent['mode'], sent['sent_count'], sent['queued_count']), ('split', 3, 5))
         self.assertEqual({row['asset_ids'][0]: (row['mode'], (row['problem'] or {}).get('id')) for row in sent['deliveries']},
                          {'question:first': ('tern', None), 'question:second': ('tern', None), self.alpha: ('tern', None),
