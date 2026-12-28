@@ -162,10 +162,10 @@ Filter to what is in the engine and copy its path. Unreal, Unity, Godot or your 
 
 ### Review notifications
 
-A phone, tablet or browser can show a notification when an AI asks for a review or asks a question, even while the hub's page is closed. It is off until you turn it on, on each device separately.
+A phone, tablet or browser can show a notification when an AI asks for a review, even while the hub's page is closed. It is off until you turn it on, on each device separately.
 
 1. Open the hub on that device. On an iPhone or iPad (16.4 or later) open it from the home screen; Safari tabs cannot receive notifications.
-2. In **Settings → App and phone**, turn on **Notify this device about requests** and allow it when the browser asks.
+2. In **Settings → App and phone**, turn on **Notify this device of review requests** and allow it when the browser asks.
 3. Press **Send a test notification**.
 
 - On Android, install the hub with the browser's **Install app** to get its notifications under its own name and icon. A plain home screen shortcut, which has a small Chrome mark on its icon, and browsers other than Chrome and Samsung Internet still show the browser's icon.
@@ -268,7 +268,7 @@ The hub matches supported engine files by exact source-file stem, ignoring case,
 
 ### Show the hub inside another local page
 
-By default no page may show the hub in a frame. To put it in a dashboard on the same computer, name the dashboard's address in `hub_config.json` as `"embed_origins": ["http://127.0.0.1:4174"]`, or start the hub with `--embed-origin http://127.0.0.1:4174` (repeat it for more pages; it replaces the config list). Only `http://127.0.0.1:<port>` and `http://localhost:<port>` are accepted. The dashboard can show the hub but cannot call it. Add `allow="clipboard-write"` to its `<iframe>` so that the hub's copy buttons work there.
+By default no page may show the hub in a frame. To put it in a dashboard on the same computer, name the dashboard's address in `hub_config.json` as `"embed_origins": ["http://127.0.0.1:4174"]`, or start the hub with `--embed-origin http://127.0.0.1:4174` (repeat it for more pages; it replaces the config list). Only `http://127.0.0.1:<port>` and `http://localhost:<port>` are accepted. The dashboard can show the hub but cannot call it. With phone access on, the dashboard may show it on your other devices too, under this computer's own `.ts.net` name and no other. Add `allow="clipboard-write"` to its `<iframe>` so that the hub's copy buttons work there.
 
 The address can set how that page starts: `lang` (`ko`, `en`, `ja`, `zh`), `theme` (`cyberpunk`, `dark`, `forest`, `gray`, `light`, `midnight`, `mint-gum`, `pastel`, `vampire`), and `folders=0` and `details=0` to close the side columns, as in `http://127.0.0.1:8765/?lang=en&theme=dark&folders=0&details=0`. This holds for one page load and does not change your saved settings.
 
@@ -323,18 +323,18 @@ For local automation, `GET /api/ai/status` lists available targets and queue cou
 
 ### Questions in words
 
-An AI can also ask you to decide something that is not about one asset, such as a rule or a price. It calls the MCP tool `ask_questions`, and the question appears in the review queue beside the picture reviews.
+An AI can also ask you to decide something that is not about one asset, such as a rule or a price. It calls the MCP tool `ask_questions`, and you answer it in [GameDevHub](https://github.com/SoftHamzzi/GameDevHub) 2.0 or later, on its first page and its **Questions** page. This hub keeps the questions and the answers, but does not show them among its reviews: its queue, its counts and its notifications are about assets only.
+
+Without GameDevHub, open the page of the questions here: `http://127.0.0.1:8765/assethub/?of=questions`.
 
 - **What you see.** The title, a few sentences, and options with one line for and one against each. The AI's recommendation is picked beforehand. How other games solved it, who asked and the earlier rounds are folded.
-- **Your answer.** Pick an option, write your own answer, or both. **None of these fits** is always there. **Send answer** saves and sends; **Save only** keeps it for later.
-- **Several at once.** Questions asked together are one entry with one question unfolded. **Answer and next** goes on, the last answer sends them all, and **Send what is answered** does not wait for the rest.
+- **Your answer.** Pick an option, write your own answer, or both. **None of these fits** is always there. **Save answer** keeps it: you can change it, save more of them and send them all at once with **Send to AI**. **Save and send now** sends this one right away.
+- **Asked together.** Questions asked together are one entry with one question unfolded. Saving an answer opens the next one, and **Send saved answers** does not wait for the rest.
 - **Where it goes.** Back to the AI session that asked, which the page names. If that session is closed or unknown, the answer stays saved and you choose.
 - **What you have not sent.** Your text is kept while you type, in this browser and in the hub, for questions and picture reviews alike, and you can go on with it on another device. When the AI asks again, it is shown as **What you were writing last time**. No AI gets to read it.
 - **Taken back.** A question the AI no longer needs leaves the list. If you had begun an answer, it stays, marked **Withdrawn by the AI**, until you delete it.
 
-[GameDevHub](https://github.com/SoftHamzzi/GameDevHub) 1.3 and later shows waiting questions on its first page.
-
-The AI needs the tools of version 1.5. After updating the hub, **start your AI sessions again**: a session that was open before has no `ask_questions`. If you use a language you added yourself, [fill in the new texts](#add-a-language).
+The AI needs the tools of version 1.6. After updating the hub, **start your AI sessions again**: a session that was open before has no `ask_questions`. If you use a language you added yourself, [fill in the new texts](#add-a-language).
 
 ### Connect over MCP
 
