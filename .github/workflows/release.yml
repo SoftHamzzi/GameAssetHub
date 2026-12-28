@@ -19,6 +19,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      # The browser tests are skipped here: they need Python Playwright, which the runners do not have.
+      # Run the suite on a PC with ASSETHUB_BROWSER_TESTS=1 before the tag is pushed (see CONTRIBUTING.md).
       - run: python -B -m unittest test_asset_hub test_phone test_notifications
 
   publish:

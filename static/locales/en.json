@@ -34,6 +34,8 @@
   "review_json_copied": "Review JSON copied.",
   "choose_an_ai_session": "Choose an AI session",
   "recommended": " (recommended)",
+  "session_being_checked": " (still checking)",
+  "chosen_ai_is_gone": "The AI you chose is not there any more. Choose where to send it.",
   "selected": "Selected",
   "not_selected": "Not selected",
   "other_selected": "Other (selected){p1}",

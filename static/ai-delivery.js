@@ -27,17 +27,15 @@ function targetIdentity(target) {
   return JSON.stringify([target.provider, cwd, target.session, target.tab, program]);
 }
 
-function rememberedTarget(choices, remembered) {
-  if (!remembered) return;
-  let match;
-  let ambiguous = false;
-  for (const target of choices) {
-    if (!target.can_send || targetIdentity(target) !== remembered.identity) continue;
-    if (target.id === remembered.id) return target;
-    if (match) ambiguous = true;
-    match = target;
-  }
-  return ambiguous ? undefined : match;
+// While Tern has not said what runs in a session, now or when it was chosen, only its id is known. The same terminal may
+// run another AI by now, so that is enough only while the choice stands on this page.
+const byIdAlone = (target, remembered) => target.id === remembered.id && (target.unknown || !remembered.identity);
+
+function rememberedTarget(choices, remembered, standing) {
+  const pane = standing && choices.find(target => byIdAlone(target, remembered));
+  if (pane) return pane;
+  const same = choices.filter(target => !target.unknown && targetIdentity(target) === remembered.identity);
+  return same.find(target => target.id === remembered.id) ?? (same.length === 1 ? same[0] : undefined);
 }
 
 /* The review mode: while it is on, the screen shows the requests, one of them on the stage, and its answer.
@@ -86,6 +84,8 @@ export function makeAIDelivery({
   let revision = 0, deliveryRequest = 0, targetRequest = 0, targetsChecked = 0;
   let working = false, configs = {}, client = 'omp';
   let choices = [], recommendedId = null, shownTargets = null, remembered = null;
+  // The destination on this page is the user's own choice. From then on nothing else takes its place by itself.
+  let standing = false;
   // Checks in a row in which Tern left something open, and the wait for the next one.
   let missedChecks = 0, retryTimer;
   const reading = {deliveries: connection.reader(), targets: connection.reader()};
@@ -237,7 +237,7 @@ export function makeAIDelivery({
     main.disabled = working || !ready;
     select.disabled = working || !choices.length;
     for (const item of [overdueSend, ...cards.querySelectorAll('.queue-send')]) item.disabled = working || !select.value;
-    for (const item of cards.querySelectorAll('.queue-mark')) item.disabled = working;
+    for (const item of [...modeTabs.children, ...cards.querySelectorAll('.queue-mark')]) item.disabled = working;
     queue.updateControls();
     onControls();
   }
@@ -327,36 +327,61 @@ export function makeAIDelivery({
     $text(message, text);
   }
 
-  // What Tern did not say is no news: such a session stays as it was last seen, and so does the choice.
+  function remember(target) {
+    remembered = {id: target.id, identity: target.unknown ? null : targetIdentity(target)};
+    preference(targetPreference, JSON.stringify(remembered));
+  }
+
+  function paintChoice(target) {
+    $('ai-connection-dot').dataset.status = target && !target.unknown ? 'approved' : 'unreviewed';
+  }
+
+  // Where a review goes: the user's own choice, or the recommended session as long as there is none. Undefined while
+  // that choice is gone, or while it is open whether the session that was once chosen is still the same AI.
+  function destination(next, partial) {
+    const own = remembered && rememberedTarget(next, remembered, standing);
+    if (standing) return own;
+    const shown = partial && next.find(target => target.id === select.value);
+    if (shown) return shown;
+    if (remembered && next.some(target => byIdAlone(target, remembered))) return;
+    standing = Boolean(own);
+    return own ?? next.find(target => target.id === recommendedId);
+  }
+
+  // What Tern did not say is no news: a session stays as it was last seen, and so does the choice. One it left out of its
+  // answer is marked as still being checked, also when it was never seen: it may be the very session the user looks for.
   function renderTargets(data) {
     const closed = data.tern === 'closed', late = closed || data.tern === 'unanswered', known = new Map(choices.map(target => [target.id, target]));
-    const unknown = data.targets.filter(target => target.unknown);
+    const partial = late || data.targets.some(target => target.unknown);
     const next = [
       ...(late ? choices.filter(target => target.provider === 'tern') : []),
-      ...data.targets.map(target => target.unknown ? known.get(target.id) : target).filter(target => target?.can_send),
+      ...data.targets.map(target => target.unknown ? {...target, ...known.get(target.id), unknown: true} : target)
+        .filter(target => target.can_send || target.unknown),
     ];
     if (!late) recommendedId = data.recommended_id;
-    const chosen = select.value, recommended = next.find(target => target.id === recommendedId);
+    const selected = destination(next, partial), gone = standing && !selected, before = select.value;
     const shown = JSON.stringify([next, recommendedId]);
     // An open list of sessions would close if it were filled again.
     if (shown !== shownTargets) {
       select.replaceChildren($option('', $t('choose_an_ai_session')), ...next.map(target => {
         const context = [target.session, target.tab].filter(Boolean).join(' / ');
-        const option = $option(target.id, $live(() => `${target.label}${context ? ` · ${context}` : ''}${target === recommended ? $t('recommended') : ''}`));
+        const option = $option(target.id, $live(() => `${target.label}${context ? ` · ${context}` : ''}${
+          target.unknown ? $t('session_being_checked') : target.id === recommendedId ? $t('recommended') : ''}`));
         $prop(option, 'title', target.cwd); return option;
       }));
       shownTargets = shown;
     }
     choices = next;
-    const partial = late || Boolean(unknown.length);
-    const choiceUnknown = unknown.some(target => target.id === remembered?.id);
-    select.value = partial && next.some(target => target.id === chosen) ? chosen
-      : (rememberedTarget(next, remembered) ?? (choiceUnknown ? null : recommended))?.id ?? '';
-    if (late || (partial && !next.length) || choiceUnknown || unknown.some(target => known.has(target.id))) {
+    select.value = selected?.id ?? '';
+    // Tern has now told what the user chose, so the choice can be found again under another id.
+    if (standing && selected && !selected.unknown && !remembered.identity) remember(selected);
+    if (gone && before && !mode) notify($t('chosen_ai_is_gone'), true);
+    if (gone && next.length) connectionMessage($t('chosen_ai_is_gone'), 'gone');
+    else if (partial) {
       connectionMessage(closed ? $t('tern_is_closed') : $t('ai_check_is_taking_long'), 'late');
     } else if (next.length) connectionMessage('');
     else connectionMessage(data.tern === 'missing' ? $t('tern_is_not_installed') : $t('no_ai_connected_copy'), 'none');
-    $('ai-connection-dot').dataset.status = select.value ? 'approved' : 'unreviewed';
+    paintChoice(selected);
     if (partial) checkAgain();
     else missedChecks = 0;
   }
@@ -604,11 +629,10 @@ export function makeAIDelivery({
   deliveryRetry.onclick = loadDeliveries;
   select.onchange = () => {
     const target = choices.find(item => item.id === select.value);
-    if (target) {
-      remembered = {id: target.id, identity: targetIdentity(target)};
-      preference(targetPreference, JSON.stringify(remembered));
-    }
-    $('ai-connection-dot').dataset.status = target ? 'approved' : 'unreviewed';
+    if (target) remember(target);
+    standing = Boolean(target);
+    if ($('ai-connection-message').dataset.kind === 'gone') connectionMessage('');
+    paintChoice(target);
     controls();
   };
   controls();

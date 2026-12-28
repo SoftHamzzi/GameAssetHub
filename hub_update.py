@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -28,6 +29,7 @@ REPO = 'SoftHamzzi/GameAssetHub'
 LATEST = f'https://api.github.com/repos/{REPO}/releases/latest'
 ARCHIVE = 'GameAssetHub.zip'
 CHECKSUM = ARCHIVE + '.sha256'
+PORT_LIMIT = 60  # Seconds.
 RELEASE_MARKER = '.assethub-release'
 MAX_ARCHIVE = 64 * 1024 * 1024
 CHECK_INTERVAL = 6 * 60 * 60
@@ -736,13 +738,42 @@ def healthy(port, expected):
         client.close()
 
 
+def take_alone(listener):
+    """The port this socket gets belongs to nobody else, so call it before the bind."""
+    if os.name == 'nt':
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:  # Elsewhere this only skips the wait for connections that have ended.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+def await_port(port):
+    """Wait until the port of the worker that ended can be taken again.
+
+    Windows may keep it while a connection of that worker is still open, such as a large download. A port that is still
+    taken after PORT_LIMIT is left to the next worker, which stops and names it.
+    """
+    end = time.monotonic() + PORT_LIMIT
+    while True:
+        with socket.socket() as probe:
+            take_alone(probe)
+            try:
+                probe.bind(('127.0.0.1', port))
+                return
+            except OSError:
+                if time.monotonic() >= end:
+                    return
+        time.sleep(0.1)
+
+
 def start_worker(program, args, ipc, port, updates_enabled):
+    """Start a hub and wait until it answers. A port is given when it takes the place of a worker that ended."""
+    if port is not None:
+        await_port(port)
     (ipc / 'ready.json').unlink(missing_ok=True)
     (ipc / 'install.json').unlink(missing_ok=True)
     env = os.environ.copy()
     env['ASSETHUB_SUPERVISED'] = str(ipc)
     env['ASSETHUB_UPDATES_DISABLED'] = '0' if updates_enabled else '1'
-    env['ASSETHUB_FIXED_PORT'] = '0' if port is None else '1'
     # Keep updated imports fresh even when two shipped files have identical timestamp and length.
     env['PYTHONPYCACHEPREFIX'] = str(ipc / 'pycache')
     command = [sys.executable, '-B', str(program / 'server.py'), *args]

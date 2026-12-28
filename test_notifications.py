@@ -33,7 +33,7 @@ from hub_config import Notifier, OpensslSigner, push_origin
 from hub_i18n import LOCALES
 from mcp_server import Tools
 from server import APP_PATH, Hub
-from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, fixture, headless_edge
+from test_asset_hub import ALPHA, BETA, HERE, HTTPFixture, fixture, headless_edge
 from test_phone import AFAR, NAME, PHONE, SIDEWAYS, SIZES, TARGETS, PhoneCase
 
 NODE, OPENSSL = shutil.which('node'), shutil.which('openssl')
@@ -188,7 +188,7 @@ class NotifyCase(PhoneCase, HTTPFixture):
         self.hub = self.server.hub
         self.hub.keep_phone(None, None)
         self.hub.phone_door.known = None
-        (self.root / STORE).unlink(missing_ok=True)
+        self.clear_reviews()
         shutil.rmtree(self.hub.notifier.folder, ignore_errors=True)
         self.start()
         self.alpha, self.beta = ({asset.folder_ref: asset.id for asset in self.hub.catalog().assets.values()}[ref] for ref in (ALPHA, BETA))

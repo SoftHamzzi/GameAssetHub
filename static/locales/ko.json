@@ -34,6 +34,8 @@
   "review_json_copied": "리뷰 JSON을 복사했어요.",
   "choose_an_ai_session": "전달할 AI 선택",
   "recommended": " (추천)",
+  "session_being_checked": " (확인 중)",
+  "chosen_ai_is_gone": "고른 AI가 더는 없어요. 보낼 AI를 다시 골라 주세요.",
   "selected": "선택",
   "not_selected": "미선택",
   "other_selected": "기타 (선택){p1}",

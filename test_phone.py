@@ -29,7 +29,7 @@ import zlib
 import hub_config
 from hub_config import PhoneError, phone_addresses, phone_state, project_identity
 from hub_i18n import LOCALES
-from server import APP_PATH, FROM_AFAR, create_server
+from server import APP_PATH, FROM_AFAR, MAX_REQUESTS, create_server
 from test_asset_hub import ALPHA, BETA, HERE, STORE, HTTPFixture, effect_recording, fixture, headless_edge, png
 
 NAME = 'my-pc.example.ts.net'
@@ -249,9 +249,9 @@ class PhonePageTests(PhoneCase, HTTPFixture):
         def ask(port):
             questions.append(port)
             asked.set()
-            time.sleep(.3)
+            time.sleep(2)
             raise PhoneError('no answer')
-        with patch.object(hub_config, 'phone_addresses', ask), patch.object(hub_config.PhoneDoor, 'DENIED', .25):
+        with patch.object(hub_config, 'phone_addresses', ask), patch.object(hub_config.PhoneDoor, 'DENIED', 1.8):
             answers = []
             waiting = [Thread(target=lambda: answers.append(door.private('https://pc.example.ts.net', 8765))) for _ in range(6)]
             for thread in waiting:
@@ -299,7 +299,7 @@ class PhonePageTests(PhoneCase, HTTPFixture):
             def ask(project, expected, turn=False):
                 nonlocal port
                 (place / project).mkdir(exist_ok=True)
-                self.server = create_server(place / project, port, config, exact_port=True)
+                self.server = create_server(place / project, port, config)
                 port = self.server.server_port
                 thread = Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
                 thread.start()
@@ -435,6 +435,11 @@ class SlowLineTests(PhoneCase, HTTPFixture):
         self.assertEqual((answers, sorted(made)), ([b'small'] * 3, ['Ready.png', 'Slow.png']))
 
     def test_too_many_open_connections_are_turned_away(self):
+        # A connection of an earlier test that ends now would free a place that it never took.
+        room = self.server.room
+        for _ in range(MAX_REQUESTS):
+            self.assertTrue(room.acquire(timeout=30))
+        room.release(MAX_REQUESTS)
         with patch.object(self.server, 'room', BoundedSemaphore(2)):
             held = [socket.create_connection(('127.0.0.1', self.server.server_port)) for _ in range(2)]
             for line in held:
@@ -639,7 +644,7 @@ class TouchTests(PhoneCase, HTTPFixture):
         hub = self.server.hub
         self.tailscale.write(serve=proxied((443, f'http://127.0.0.1:{self.server.server_port}')))
         hub.phone(self.server.server_port, True)
-        (self.root / STORE).unlink(missing_ok=True)
+        self.clear_reviews()
         assets = {asset.folder_ref: asset.id for asset in hub.catalog().assets.values()}
         self.lantern, self.door = assets[ALPHA], assets[BETA]
         hub.request_reviews([

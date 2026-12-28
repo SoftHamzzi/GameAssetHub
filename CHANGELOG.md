@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.3] - 2026-12-27
+
+- **No AI session is missing from the list without a word.** When Tern was too busy to say what runs in one of your terminals, that session was left out while the others were listed, and nothing told you why. It is now in the list, marked **still checking**, and the page says that Tern has not answered yet. You can choose it and send: the hub asks Tern again first, waits longer for the answer, and sends nothing into a terminal without an AI. A session that was listed before gets the same mark while Tern is silent about it, and the one you chose stays chosen. After a reload, the AI you chose before comes back once Tern confirms that it is still the same one. Once Tern answers, the mark goes away by itself, and a terminal without an AI leaves the list.
+- **Review queue** and **Delivery history** can no longer be pressed for nothing. A press while a delivery was still being finished was ignored, also right after the page had told you to look in the history. Both tabs are now dimmed for that moment.
+- **A refused upload says why.** When the hub turned down a larger picture or file, for example because the original had changed or was gone, its answer often got lost on Windows, and the page could not tell you the reason. It now arrives. Only an upload of more than 64 MB, or one that takes more than five seconds, can still miss it. As before, nothing of a refused upload is saved.
+- **An answer never goes to an AI you did not choose.** When the AI you had chosen was gone, the page switched to the recommended one by itself. It now leaves the choice open and says so.
+- **Two hubs no longer share one port.** On Windows a second hub could start on a port that another hub was already serving, and you could end up in the wrong one. It now stops and names the port. It also no longer moves to a nearby port by itself: to run a second hub, give it its own number with `--port`.
+
 ## [1.4.2] - 2026-12-25
 
 - **A slow Tern no longer looks like no AI.** While Tern is busy, your AI list and the session you picked stay, and you can still send. The page says that the check is taking long and repeats it by itself until Tern answers. It now tells apart a slow Tern, a closed Tern, a hub that does not answer, Tern not being installed, and no open AI session.

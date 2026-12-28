@@ -7,7 +7,6 @@ from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
-import errno
 import gzip
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 from threading import BoundedSemaphore, Lock, RLock, Thread
+import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
@@ -38,7 +38,7 @@ from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES
 from hub_config import (Notifier, PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off,
                         phone_on, phone_state, project_identity)
 from hub_i18n import LOCALES, msg, said
-from hub_update import (CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, show_on_screen, supervise, update_issue,
+from hub_update import (CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, show_on_screen, supervise, take_alone, update_issue,
                         version, write_object)
 from image_headers import PNG_COLORS, image_header
 from index_cache import IndexCache, MISS
@@ -131,6 +131,9 @@ CHUNK = 256 * 1024
 MAX_UPLOAD = 2 * 1024**3
 MAX_IMAGE = 40 * 1024**2
 MAX_TEXT = 256 * 1024
+# How much of a refused request is still taken in, and for how many seconds. More than the largest picture.
+DISCARD_BYTES = 64 * 1024**2
+DISCARD_SECONDS = 5
 BLEND_PREVIEW_TIMEOUT = 30
 RESERVED = re.compile(r'(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])')
 TARGETS = {'root': '', 'concept': 'Concept', 'work': 'Work', 'render': 'Renders', 'export': 'Export', 'audio': 'Import'}
@@ -2074,10 +2077,40 @@ class Hub:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'GameAssetHub/1'
+    refused = False
 
     def setup(self):
         self.request.settimeout(20)
         super().setup()
+
+    def send_response(self, code, message=None):
+        self.refused = code >= 400
+        super().send_response(code, message)
+
+    def finish(self):
+        # Every connection ends here, after its reply and outside every lock.
+        super().finish()
+        headers = getattr(self, 'headers', None)  # Missing when the request could not even be read.
+        if self.refused and headers and (headers.get('Content-Length', '0') != '0' or 'Transfer-Encoding' in headers):
+            self.discard_body()
+
+    def discard_body(self):
+        """Take in what is still coming of a refused request, and keep none of it.
+
+        A connection closed with something unread is reset, and then the sender may never see why it was refused. That can
+        still happen to a body larger than DISCARD_BYTES or slower than DISCARD_SECONDS.
+        """
+        until, left, scrap = time.monotonic() + DISCARD_SECONDS, DISCARD_BYTES, bytearray(CHUNK)
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            while left > 0 and (wait := until - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                taken = self.connection.recv_into(scrap)
+                if not taken:
+                    return
+                left -= taken
+        except OSError:  # The sender is gone, or the time is up.
+            pass
 
     def log_request(self, code='-', size='-'):
         if isinstance(code, int) and code >= 500:
@@ -2441,9 +2474,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not busy.acquire(blocking=False):
                         raise HubError(409, msg('a_duplicate_check_is_already_in_progress'))
                     try:
-                        self.send_json(200, hub.file_tools.duplicates(hub.catalog(physical='file_paths' in data), data))
+                        report = hub.file_tools.duplicates(hub.catalog(physical='file_paths' in data), data)
                     finally:
                         busy.release()
+                    self.send_json(200, report)
                 elif path == '/api/upload':
                     if self.headers.get_content_type() != 'application/octet-stream':
                         raise HubError(415, msg('a_binary_file_request_is_required'))
@@ -2651,6 +2685,12 @@ def small_picture(path, info, width):
 class HubServer(ThreadingHTTPServer):
     # A page load opens many connections at once; past the default of 5 waiting ones Windows refuses the rest.
     request_queue_size = 64
+    # On Windows this would let a second hub take a port that is being served.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        take_alone(self.socket)
+        super().server_bind()
 
     def __init__(self, *args):
         self.small_lock = Lock()
@@ -2703,20 +2743,16 @@ class HubServer(ThreadingHTTPServer):
 
 
 def create_server(repo, port=8765, config=None, *, config_path=None, state_override=None, title_override=None,
-                  exact_port=False, plugins=True):
+                  plugins=True):
     hub = Hub(Paths(repo, config), config_path, state_override=state_override, title_override=title_override,
               plugins=plugins)
-    stop = min(port + (1 if exact_port else 32), 65536) if port else 1
-    for candidate in range(port, stop):
-        try:
-            server = HubServer(('127.0.0.1', candidate), Handler)
-        except OSError as exc:
-            if exc.errno != errno.EADDRINUSE and getattr(exc, 'winerror', None) != 10048:
-                raise
-        else:
-            server.hub = hub
-            return server
-    raise OSError('사용 가능한 루프백 포트를 찾을 수 없습니다.')
+    try:
+        server = HubServer(('127.0.0.1', port), Handler)
+    except OSError as exc:
+        raise OSError(f'Port {port} cannot be used. Another hub or program may already be using it. '
+                      f'Stop that one, or start this hub with --port and another number. ({exc})') from exc
+    server.hub = hub
+    return server
 
 
 def supervisor_pipe():
@@ -2739,7 +2775,7 @@ def supervisor_pipe():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dir', type=Path, help='Browse one directory without loading a config file')
-    parser.add_argument('--port', type=int, default=8765, help='Starting port (0: choose an ephemeral port)')
+    parser.add_argument('--port', type=int, default=8765, help='Port to use (0: choose an ephemeral port)')
     parser.add_argument('--no-browser', action='store_true', help='Do not open the browser')
     parser.add_argument('--repo-root', type=Path, help='Override the project root for configured paths')
     parser.add_argument('--config', type=Path, help='Load this config file instead of discovering it')
@@ -2794,8 +2830,7 @@ def main():
             return supervise(launch, paths.state_dir, protected, not args.no_browser)
         lifeline = supervisor_pipe()
         server = create_server(repo, args.port, config, config_path=config_path, state_override=args.state_dir,
-                               title_override=args.title, exact_port=os.environ.get('ASSETHUB_FIXED_PORT') == '1',
-                               plugins=not args.no_plugins)
+                               title_override=args.title, plugins=not args.no_plugins)
     except (HubError, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'GameAssetHub: {exc}\n')
     restart = False

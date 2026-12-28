@@ -34,6 +34,8 @@
   "review_json_copied": "已复制审核 JSON。",
   "choose_an_ai_session": "选择接收交付的 AI",
   "recommended": "（推荐）",
+  "session_being_checked": "（正在检查）",
+  "chosen_ai_is_gone": "你选择的 AI 已不在。请重新选择交付对象。",
   "selected": "已选",
   "not_selected": "未选",
   "other_selected": "其他（已选）{p1}",

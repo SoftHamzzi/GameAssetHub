@@ -779,7 +779,7 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);
 .ai-connection>label {display:flex;align-items:center;gap:5px}
 .ai-connection>select {justify-self:end;width:min(100%,390px);text-overflow:ellipsis}
 .ai-connection>p {grid-column:1/-1;color:var(--muted);font-size:11px}
-.ai-connection>p[data-kind=late] {color:var(--hold)}
+.ai-connection>p:is([data-kind=late],[data-kind=gone]) {color:var(--hold)}
 .ai-list-status {display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px;padding:0 12px;color:var(--muted)}
 .ai-list-status [data-error=true],.ai-connection>p[data-kind=error],.ai-action-result[data-error=true] {color:var(--danger)}
 .ai-action-result:empty {display:none}

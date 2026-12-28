@@ -34,6 +34,8 @@
   "review_json_copied": "レビューの JSON をコピーしました。",
   "choose_an_ai_session": "受け渡し先の AI を選択",
   "recommended": "（おすすめ）",
+  "session_being_checked": "（確認中）",
+  "chosen_ai_is_gone": "選んだ AI が見つからなくなりました。受け渡し先をもう一度選んでください。",
   "selected": "選択済み",
   "not_selected": "未選択",
   "other_selected": "その他（選択済み）{p1}",
