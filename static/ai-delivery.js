@@ -97,7 +97,8 @@ export function makeAIDelivery({
   let missedChecks = 0, retryTimer;
   // Whether Tern has named every open session, so that one it did not name is closed.
   let allNamed = false;
-  // The sessions the user picked for answers to questions, each for one round: asked again, it may come from another one.
+  // The sessions the user picked, each for one round of a question, as the next one may come from another session, or for
+  // one answer that is sent again.
   const picked = new Map(), destinations = new Set();
   const reading = {deliveries: connection.reader(), targets: connection.reader()};
   try { remembered = JSON.parse(preference(targetPreference) ?? 'null'); }
@@ -127,17 +128,22 @@ export function makeAIDelivery({
 
   // The AI session a delivery goes to. The hub asks Tern about it again before it sends.
   const currentTarget = () => select.value;
-  const placeOf = ({asset_id: id, round, round_state: state}) => `${id} ${round ?? state.round}`;
+  // The guard ends with the state: a confirmation changes nothing about where the answer goes, another delivery does.
+  const placeOf = ({asset_id: id, round, round_state: state, resend: again, guard}) =>
+    `${id} ${again ? guard.slice(0, guard.lastIndexOf('/')) : round ?? state.round}`;
 
   /* Where one answer goes. This is the only place that decides it: what the page shows about it and what it sends both
-     come from here. `to` is '' when it has nowhere to go, and null when the page does not know who asked, so the hub
-     looks that up. `lost` says why the user has to choose. */
+     come from here. `to` is '' when it has nowhere to go, and null when the hub looks it up: the page does not know who
+     asked, or the answer goes again to the session that got it last. `home` is the session it goes to unless the user
+     picks another one. `lost` says why the user has to choose. */
   function recipient(row) {
-    if (!isQuestion(row.asset_id)) return {to: currentTarget(), lost: null};
-    const own = picked.get(placeOf(row)), {requester_id: requester = null, asker} = row.question ?? {}, to = own?.id ?? requester;
-    const target = choices.find(choice => choice.id === to);
-    return {to, own: Boolean(own) && to !== requester, asker, label: target?.label ?? own?.label,
-      lost: !to ? 'asker_unknown' : target || !allNamed ? null : own ? 'chosen_ai_is_gone' : 'asker_closed'};
+    const {resend: again} = row;
+    if (!again && !isQuestion(row.asset_id)) return {to: currentTarget(), lost: null};
+    const own = picked.get(placeOf(row)), home = (again ? row.target?.id : row.question?.requester_id) ?? null, to = own?.id ?? home;
+    const target = choices.find(choice => choice.id === to), moved = Boolean(own) && to !== home;
+    return {to: again && !moved ? null : to, own: moved, home, name: again ? row.target?.label : row.question?.asker, label: target?.label ?? own?.label,
+      lost: !to ? again ? 'receiver_unknown' : 'asker_unknown' : target || !allNamed ? null
+        : own ? 'chosen_ai_is_gone' : again ? 'receiver_closed' : 'asker_closed'};
   }
   // The answers by where they go, each way with the names of its `ids`.
   function route(rows) {
@@ -150,8 +156,9 @@ export function makeAIDelivery({
   }
   const sendable = rows => rows.some(row => recipient(row).to !== '');
 
-  /* Where the answers to these questions go: one quiet line that opens the list of sessions. The list is open by itself
-     when nobody is there to answer. `rows` were asked together; one that was asked again may still go its own way. */
+  /* Where these answers go: one quiet line that opens the list of sessions. The list is open by itself when nobody is
+     there to take them. `rows` are questions that were asked together, of which one that was asked again may still go its
+     own way, or one answer that can be sent again. */
   function destinationPicker(rows) {
     const node = el('div', 'question-target');
     const list = el('select'), line = button('', () => { list.hidden = false; list.focus(); }, 'question-target-line');
@@ -167,22 +174,22 @@ export function makeAIDelivery({
       paint();
     };
     function paint() {
-      const ways = route(rows), split = ways.length > 1, [{own, to}] = ways, {requester_id: requester, asker} = rows[0].question;
+      const ways = route(rows), split = ways.length > 1, [{own, to}] = ways, {home: first, name} = recipient(rows[0]);
       const lost = ways.filter(way => way.lost), going = ways.filter(way => !way.lost);
-      const home = requester && (own || !lost.length);
+      const home = first && (own || !lost.length);
       const next = JSON.stringify([choices.map(({id, label, session, tab}) => [id, label, session, tab]), home, split]);
       if (next !== shown) {
         shown = next;
         list.replaceChildren(
-          $option('', !home ? $t('choose_an_ai_session') : asker && !split ? $t('the_session_that_asked', {p1: asker}) : $t('the_ai_that_asked')),
-          ...choices.filter(target => split || target.id !== requester).map(target =>
+          $option('', !home ? $t('choose_an_ai_session') : rows[0].resend ? $t('the_last_receiver', {p1: name}) : name && !split ? $t('the_session_that_asked', {p1: name}) : $t('the_ai_that_asked')),
+          ...choices.filter(target => split || target.id !== first).map(target =>
             $option(target.id, [target.label, target.session, target.tab].filter(Boolean).join(' · '))));
       }
       // With several of them none is the picked one, so each can be picked for all. One that is gone is not in the list.
       if (split || own && lost.length) list.selectedIndex = -1; else list.value = own ? to : '';
       if (lost.length) list.hidden = false;
       node.toggleAttribute('data-lost', lost.length > 0);
-      const named = way => (split || way.own ? way.label : null) ?? way.asker;
+      const named = way => (split || way.own ? way.label : null) ?? way.name;
       const parts = [...new Set(lost.map(way => way.lost))].map(key => $t(key));
       if (going.length) {
         parts.push(!split && !named(going[0]) ? $t('goes_to_asker') : $t('goes_to', {p1: going.map(way => named(way) ?? $t('the_ai_that_asked')).join(', ')}));
@@ -342,8 +349,8 @@ export function makeAIDelivery({
     if (mode === 'delivery' && !working && JSON.stringify(late) !== listedLate) loadDeliveries();
   }
 
-  // An answer that is late is only known by its guard, which begins with its round.
-  const lateRows = () => Object.entries(late).map(([id, guard]) => ({asset_id: id, round: guard.split('/')[0]}));
+  // An answer that is late is only known by its guard.
+  const lateRows = () => Object.entries(late).map(([id, guard]) => ({asset_id: id, resend: true, guard}));
 
   function controls() {
     main.disabled = working || !ready;
@@ -566,6 +573,12 @@ export function makeAIDelivery({
     return box;
   }
 
+  function resendTarget(row) {
+    const node = destinationPicker([row]);
+    node.dataset.place = placeOf(row);
+    return node;
+  }
+
   function reviewCard(row) {
     const card = el('article', 'sent-answer'), head = el('div', 'sent-answer-head');
     const state = el('span', 'handoff-status');
@@ -588,7 +601,7 @@ export function makeAIDelivery({
       if (row.note) card.append(el('p', 'handoff-notes', row.note));
       card.append(notes);
       if (row.request_summary) card.append(el('p', 'question-body', row.request_summary));
-      if (row.resend) card.append(destinationPicker([row]));
+      if (row.resend) card.append(resendTarget(row));
       return card;
     }
     const view = requestPictures({el, button, fileURL, current: currentPicture,
@@ -629,6 +642,7 @@ export function makeAIDelivery({
       card.append(list);
     }
     card.append(notes);
+    if (row.resend) card.append(resendTarget(row));
     return card;
   }
 
@@ -715,6 +729,11 @@ export function makeAIDelivery({
         sentAnswer.querySelector('.delivery-receipts').replaceWith(receipts(shown));
         const time = sentAnswer.querySelector('.sent-answer-head time');
         time.dateTime = shown.sent_at; $text(time, deliveryTime.format(new Date(shown.sent_at)));
+        const target = sentAnswer.querySelector('.question-target');
+        if (target?.dataset.place !== (shown.resend ? placeOf(shown) : undefined)) {
+          target?.remove();
+          if (shown.resend) sentAnswer.firstElementChild.append(resendTarget(shown));
+        }
         return;
       }
       if (rows.length) { if (mayChoose()) showDelivery(rows[0]); }

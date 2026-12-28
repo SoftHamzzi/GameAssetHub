@@ -147,18 +147,28 @@ class PhonePageTests(PhoneCase, HTTPFixture):
         dashboard = 'http://127.0.0.1:4174'
         self.tailscale.write(serve=proxied((8443, self.here), (443, dashboard), (9443, 'http://127.0.0.1:5000')))
         self.turn(True)
-        doors = {4174: hub_config.PhoneDoor()}
-        with patch.object(self.server.hub.paths, 'embed_origins', [dashboard]), patch.object(self.server.hub, 'dashboard_doors', doors):
+        doors = {4174: hub_config.DashboardDoor()}
+        with patch.multiple(hub_config.DashboardDoor, TRUST=.3, DENIED=.3), patch.object(self.server.hub.paths, 'embed_origins', [dashboard]), patch.object(self.server.hub, 'dashboard_doors', doors):
             afar = {**AFAR, 'Host': f'{NAME}:8443'}
             frame = {'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe'}
             policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
             self.assertTrue(policy.endswith(f'frame-ancestors {dashboard} https://{NAME}'), policy)
             policy = self.request(APP_PATH, headers=frame)[1]['Content-Security-Policy']
             self.assertTrue(policy.endswith(f'frame-ancestors {dashboard}'), policy)
-            self.tailscale.write(serve={**proxied((8443, self.here), (443, dashboard)), 'AllowFunnel': {f'{NAME}:443': True}})
-            doors[4174].known = None
-            policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
-            self.assertTrue(policy.endswith(f'frame-ancestors {dashboard}'), 'a dashboard open to the internet does not count')
+            named = proxied((8443, self.here), (443, dashboard))
+            # BUG: an address that led to another program by now, or that nobody could look up, counted on for minutes.
+            for why, now in (('another program has the address', dict(serve=proxied((8443, self.here), (443, 'http://127.0.0.1:5000')))),
+                             ('nobody says where it leads', dict(serve=named, silent=True)),
+                             ('it is open to the internet', dict(serve={**named, 'AllowFunnel': {f'{NAME}:443': True}}))):
+                with self.subTest(why):
+                    self.tailscale.write(serve=named)
+                    time.sleep(.35)
+                    policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
+                    self.assertTrue(policy.endswith(f'frame-ancestors {dashboard} https://{NAME}'), policy)
+                    self.tailscale.write(**now)
+                    time.sleep(.35)
+                    policy = self.request(APP_PATH, headers={**afar, **frame})[1]['Content-Security-Policy']
+                    self.assertTrue(policy.endswith(f'frame-ancestors {dashboard}'), policy)
 
     def test_turning_on_and_off_touches_only_the_address_it_made(self):
         theirs = proxied((443, 'http://127.0.0.1:3000'))

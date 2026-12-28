@@ -36,7 +36,7 @@ from batch_tools import FileTools, Organization, checked_location, checked_path,
 from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
                      relative_parts, visible_ref)
-from hub_config import (Notifier, PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off,
+from hub_config import (DashboardDoor, Notifier, PhoneDoor, PhoneError, cli_overrides, forwarded, from_own_device, mcp_snippets, phone_off,
                         phone_on, phone_state, project_identity)
 from hub_i18n import LOCALES, msg, said
 from hub_update import (CORE, UPDATE_EXIT, UpdateError, UpdateState, UpdateWorker, program_file, show_on_screen, supervise, take_alone, update_issue,
@@ -918,7 +918,7 @@ class Hub:
         self.inventory_lock = Lock()
         self.phone_lock = Lock()
         self.phone_door = PhoneDoor()
-        self.dashboard_doors = {urlsplit(origin).port: PhoneDoor() for origin in self.paths.embed_origins}
+        self.dashboard_doors = {urlsplit(origin).port: DashboardDoor() for origin in self.paths.embed_origins}
         self.notifier = Notifier(paths.state_dir / 'notifications', paths.state_dir / REVIEW_FILE, self.request_times, self.phone_approval)
         self.identity = project_identity(paths.repo, config_path, paths.state_dir if state_override is not None else None)
         self.inventory_pending = None
@@ -2166,7 +2166,8 @@ class Hub:
         """`review_versions` holds the guard of each answer (see `round_state`): the page names what the user was looking at,
         so a request that comes late, or twice, does nothing. Without it the hub picks the unsent answers itself.
         Then `part` says of which page they are.
-        Without `target_id` the answer to a question goes to the session that asked it (see `send_questions`)."""
+        Without `target_id` the answer to a question goes to the session that asked it, and one that was sent before to the
+        session that got it (see `send_apart`)."""
         args = {'target_id', 'status', 'unsent_only', 'asset_ids', 'dry_run', 'mark_sent', 'review_versions'}
         target_id, status = data.get('target_id'), data.get('status', 'pending')
         dry_run, mark_sent = data.get('dry_run', False), data.get('mark_sent', False)
@@ -2201,49 +2202,60 @@ class Hub:
             draft = self.delivery_draft(rows, reviews, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'), copied=dry_run)
             if dry_run or not rows:
                 return dict(draft, mode='dry_run' if dry_run else 'empty')
-            if any(row.get('question') for row in rows):
-                return self.send_questions(rows, reviews, target_id, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'))
+            if any(row.get('question') for row in rows) or target_id is None and any(not row['round_state']['deliverable'] for row in rows):
+                return self.send_apart(rows, reviews, target_id, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'))
             # These answers and no others go to the session that is confirmed for them.
             target = self.bridge.confirm(target_id, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
             return self.deliver(draft, target) if target else dict(draft, mode='no_target')
         finally:
             self.dispatch_lock.release()
 
-    def send_questions(self, rows, reviews, target_id, *, waiting):
-        """Send answers of which some are to questions. All go to `target_id`: the page names it, also when it is the session
-        that asked. Without it each goes to the one that asked, in one delivery for each session, and picture reviews go to
-        theirs as always. An answer whose session is closed, or was never known, stays unsent: the user chooses another one.
+    def send_apart(self, rows, reviews, target_id, *, waiting):
+        """Send answers that need not have the same way. All go to `target_id` when the page names one. Without it, one that
+        was sent before goes to the receiver of its last delivery, one to a question to the session that asked, each in one
+        delivery for each session, and picture reviews go to theirs as always. An answer whose session is closed, or was
+        never known, stays where it is: the user chooses another one.
         Answers to one session that are too long for one delivery go in several.
 
         `deliveries` in the reply says what became of each. A single one that is refused is an error, as in `ai_send`.
         """
-        groups, closed = {}, 'the_ai_that_asked_is_gone'
-        asked = target_id and all(row.get('question') and row['question']['requester_id'] == target_id for row in rows)
+        def way(row):
+            if target_id is not None:
+                return 'chosen', target_id
+            if not row['round_state']['deliverable']:
+                return 'receiver', (last_sent(reviews[row['asset_id']]).get('target') or {}).get('id')
+            return ('asker', row['question']['requester_id']) if row.get('question') else ('reviews', None)
+
+        groups = {}
+        gone = dict(asker='the_ai_that_asked_is_gone', receiver='the_last_receiver_is_gone')
+        if target_id and all(row.get('question') and row['question']['requester_id'] == target_id for row in rows):
+            gone['chosen'] = gone['asker']
         for row in rows:
-            asker = (True, row['question']['requester_id']) if row.get('question') else (False, None)
-            groups.setdefault(asker if target_id is None else (True, None), []).append(row)
+            groups.setdefault(way(row), []).append(row)
         replies, work = [], list(groups.items())
         while work:
             place, answers = work.pop(0)
-            questions, asker = place
+            kind, session = place
             draft = self.delivery_draft(answers, reviews, waiting=waiting)
             try:
-                if target_id is not None:
-                    target = self.bridge.confirm(target_id, **({'gone': closed} if asked else {}))
-                elif not questions:
+                if kind == 'reviews':
                     target = self.bridge.confirm(None, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
+                elif session:
+                    target = self.bridge.confirm(session, **({'gone': gone[kind]} if kind in gone else {}))
+                elif kind == 'receiver':
+                    raise HubError(409, msg('the_last_receiver_is_unknown'))
                 else:
-                    target = self.bridge.confirm(asker, gone=closed) if asker else None
+                    target = None
                 reply = self.deliver(draft, target) if target else dict(draft, mode='no_target')
             except HubError as exc:
-                if exc.status == 413 and questions and len(answers) > 1:
+                if exc.status == 413 and kind != 'reviews' and len(answers) > 1:
                     half = len(answers) // 2
                     work[:0] = (place, answers[:half]), (place, answers[half:])
                     continue
                 if not replies and not work:
                     raise
                 reply = dict(draft, mode='refused', problem=exc.message)
-            replies.append(dict(reply, asset_ids=[row['asset_id'] for row in answers], requester_id=asker))
+            replies.append(dict(reply, asset_ids=[row['asset_id'] for row in answers], requester_id=session if kind == 'asker' else None))
         deliveries = [{key: reply.get(key) for key in ('asset_ids', 'requester_id', 'mode', 'sent_count', 'target_label', 'problem')}
                       for reply in replies]
         if len(replies) == 1:

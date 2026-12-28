@@ -5323,6 +5323,55 @@ class PreviewBrowser(HTTPFixture):
         self.delivered('again')
         self.assertEqual([pane for pane, _ in self.pasted()], ['26', '21'])
 
+    def test_another_page_sends_an_answer_again_to_the_one_that_got_it(self):
+        # BUG: a page that did not know of the user's choice in another one sent the answer to the session that asked.
+        from playwright.sync_api import expect
+
+        form = self.ask(question('lost'))
+        labels = {target['id']: target['label'] for target in self.get('/api/ai/status')['targets']}
+        form.locator('.question-target-line').click()
+        form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
+        form.get_by_role('button', name='저장하고 바로 전달').click()
+        self.delivered('lost')
+        self.queue_pictures('Lost')
+        self.post_review(dict(asset_id='Props/Lost', status='approved'))
+        self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
+        panes = lambda: [pane for pane, _ in self.pasted()]
+        self.assertEqual(panes(), ['26', '21'])
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        other, address = context.new_page(), f'http://127.0.0.1:{self.server.server_port}/'
+        with patch('review_rounds.RECEIPT_LIMIT', timedelta(0)):
+            def again(page, count):
+                page.get_by_role('button', name='모두 다시 전달').click()
+                self.until(lambda: len(panes()) == count)
+                expect(page.locator('#pending-feedback')).to_contain_text('다시 전달했어요')
+
+            other.goto(address + '?of=questions#delivered')
+            line, target = other.locator('.sent-answer .question-target-line'), other.locator('.sent-answer').get_by_role('combobox', name='답을 보낼 AI 대화')
+            expect(line).to_contain_text(labels['26'])
+            again(other, 3)
+            # The user picks the one that asked. A confirmation leaves the choice alone, and the first page follows it too.
+            line.click()
+            target.select_option('21')
+            info = self.record('lost')['round_state']
+            self.server.hub.acknowledge_review('question:lost', info['round'], info['answered_at'], 'received', '읽었어요', 2)
+            expect(other.locator('.sent-answer .delivery-receipt:not([data-other])')).to_contain_text('읽었어요', timeout=20_000)
+            expect(line).to_contain_text(labels['21'])
+            other.locator('#pending-cards').get_by_role('button', name='다시 전달').click()
+            self.until(lambda: len(panes()) == 4)
+            self.page.goto(address + '?of=questions#delivered')
+            again(self.page, 5)
+            self.assertEqual(panes()[2:], ['26', '21', '21'])
+            # The session chosen for new reviews says nothing about one that was sent before.
+            other.goto('about:blank')
+            other.goto(address + '#delivered')
+            other.locator('#ai-target').select_option('26')
+            expect(line).to_contain_text(labels['21'])
+            again(other, 6)
+            self.assertEqual(panes()[5:], ['21'])
+        self.assertEqual(self.errors, [])
+
     def test_a_group_that_goes_to_two_sessions_names_both(self):
         from playwright.sync_api import expect
 
@@ -8774,6 +8823,29 @@ class QuestionTests(HTTPFixture):
         self.assertEqual(self.review('steps')['round_state']['state'], 'unsent')
         sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable', target_id='21'))[0]
         self.assertEqual(list(sent['review_versions']), ['question:steps'])
+
+    def test_an_answer_sent_again_goes_to_the_one_that_got_it_last(self):
+        # BUG: an answer the user had sent to another session went to the one that asked when it was sent again.
+        self.hub.request_reviews([dict(asset_id=self.alpha, summary='그림', question='이대로 갈까요?')], requester_id='26')
+        self.post_review(dict(asset_id=self.alpha, status='approved', base_requested_at=self.get('/api/review', id=self.alpha)['review_request']['requested_at'], base_updated_at=None))
+        self.request('/api/ai/send', 'POST', dict(status='actionable', target_id='21'))
+        self.ask('steps', 'cost')
+        self.answer('steps', picked=['A'])
+        self.send('steps', target_id='26')
+        guards = lambda: {name: self.get('/api/review', id=name)['round_state']['guard'] for name in (self.alpha, 'question:steps')}
+        again = self.request('/api/ai/send', 'POST', dict(review_versions=guards()))[0]
+        self.assertEqual((again['sent_count'], [pane for pane, _ in self.pasted()]), (2, ['21', '26', '26', '21']))
+        self.send('steps', target_id='21')
+        self.send('steps')
+        self.assertEqual([pane for pane, _ in self.pasted()][4:], ['21', '21'])
+        # Nobody knows where one went that was copied by hand, so only the user can say where it goes.
+        self.answer('cost', picked=['A'])
+        self.send('cost', mark_sent=True)
+        self.assertEqual(self.send('cost', expected=409)['error']['id'], 'the_last_receiver_is_unknown')
+        self.send('cost', target_id='26')
+        self.tern.document = dict(sessions=[], detached=[])
+        self.assertEqual(self.send('cost', expected=409)['error']['id'], 'the_last_receiver_is_gone')
+        self.assertEqual([pane for pane, _ in self.pasted()][6:], ['26'])
 
     def test_saved_answers_of_different_calls_arrive_as_one_delivery(self):
         self.ask('steps')

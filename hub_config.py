@@ -311,6 +311,12 @@ class PhoneDoor:
         return private
 
 
+class DashboardDoor(PhoneDoor):
+    """The private addresses of a dashboard that may show the hub. Another program can get one of them at any time, so an
+    answer that is no longer fresh does not count: whoever comes then waits for the next one."""
+    TRUST = PhoneDoor.FRESH
+
+
 # Notifications (Web Push, RFC 8030 and RFC 8292). A push carries no content, so the service in between learns nothing
 # about the project: the device wakes up and asks this hub itself.
 PUSH_HOST = re.compile(r'fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com'
