@@ -33,11 +33,11 @@ function targetIdentity(target) {
 // run another AI by now, so that is enough only while the choice stands on this page.
 const byIdAlone = (target, remembered) => target.id === remembered.id && (target.unknown || !remembered.identity);
 
+// A session proven to run the same AI comes before a terminal of which only the id is the same: Tern may have moved it.
 function rememberedTarget(choices, remembered, standing) {
-  const pane = standing && choices.find(target => byIdAlone(target, remembered));
-  if (pane) return pane;
   const same = choices.filter(target => !target.unknown && targetIdentity(target) === remembered.identity);
-  return same.find(target => target.id === remembered.id) ?? (same.length === 1 ? same[0] : undefined);
+  const proven = same.find(target => target.id === remembered.id) ?? (same.length === 1 ? same[0] : undefined);
+  return proven ?? (standing ? choices.find(target => byIdAlone(target, remembered)) : undefined);
 }
 
 /* The review mode: while it is on, the screen shows the requests, one of them on the stage, and its answer.
@@ -88,6 +88,8 @@ export function makeAIDelivery({
   let choices = [], recommendedId = null, shownTargets = null, remembered = null;
   // The destination on this page is the user's own choice. From then on nothing else takes its place by itself.
   let standing = false;
+  // The page had to ask what runs in the remembered session. From then on only a proof or the user picks a destination.
+  let asked = false;
   // Checks in a row in which Tern left something open, and the wait for the next one.
   let missedChecks = 0, retryTimer;
   // Whether Tern has named every open session, so that one it did not name is closed.
@@ -447,6 +449,8 @@ export function makeAIDelivery({
     $('ai-connection-dot').dataset.status = target && !target.unknown ? 'approved' : 'unreviewed';
   }
 
+  const inQuestion = next => Boolean(remembered) && next.some(target => byIdAlone(target, remembered));
+
   // Where a review goes: the user's own choice, or the recommended session as long as there is none. Undefined while
   // that choice is gone, or while it is open whether the session that was once chosen is still the same AI.
   function destination(next, partial) {
@@ -454,9 +458,10 @@ export function makeAIDelivery({
     if (standing) return own;
     const shown = partial && next.find(target => target.id === select.value);
     if (shown) return shown;
-    if (remembered && next.some(target => byIdAlone(target, remembered))) return;
     standing = Boolean(own);
-    return own ?? next.find(target => target.id === recommendedId);
+    if (own) return own;
+    asked ||= inQuestion(next);
+    return asked ? undefined : next.find(target => target.id === recommendedId);
   }
 
   // What Tern did not say is no news: a session stays as it was last seen, and so does the choice. One it left out of its
@@ -470,7 +475,8 @@ export function makeAIDelivery({
         .filter(target => target.can_send || target.unknown),
     ];
     if (!late) recommendedId = data.recommended_id;
-    const selected = destination(next, partial), gone = standing && !selected, before = select.value;
+    const selected = destination(next, partial), before = select.value;
+    const gone = !selected && (standing || asked && !inQuestion(next));
     const shown = JSON.stringify([next, recommendedId]);
     // An open list of sessions would close if it were filled again.
     if (shown !== shownTargets) {
@@ -484,8 +490,8 @@ export function makeAIDelivery({
     }
     choices = next; allNamed = !partial && data.tern !== 'missing';
     select.value = selected?.id ?? '';
-    // Tern has now told what the user chose, so the choice can be found again under another id.
-    if (standing && selected && !selected.unknown && !remembered.identity) remember(selected);
+    // Tern has now told what the user chose, or moved it, so the choice can be found again under another id.
+    if (standing && selected && !selected.unknown && (!remembered.identity || remembered.id !== selected.id)) remember(selected);
     if (gone && before && !mode) notify($t('chosen_ai_is_gone'), true);
     if (gone && next.length) connectionMessage($t('chosen_ai_is_gone'), 'gone');
     else if (partial) {

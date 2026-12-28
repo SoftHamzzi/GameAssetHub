@@ -4266,7 +4266,7 @@ class PreviewBrowser(HTTPFixture):
             expect(target).to_have_value('21')
             target.select_option('22')
             page.locator('.review-buttons').get_by_role('button', name='승인', exact=True).click()
-            for now, value in ((mine, '22'), (other, '21')):
+            for now in (mine, other):
                 targets.return_value = 'answered', [LOCAL_AI, silent]
                 page.reload()
                 expect(target.locator('option[value="22"]')).to_contain_text('(확인 중)')
@@ -4274,7 +4274,41 @@ class PreviewBrowser(HTTPFixture):
                 expect(send).to_be_disabled()
                 targets.return_value = 'answered', [LOCAL_AI, now]
                 page.locator('#ai-refresh').click()
-                expect(target).to_have_value(value)
+                if now is mine:
+                    expect(target).to_have_value('22')
+                    continue
+                # Another AI runs there now: neither that one nor the recommended one is taken, also at the next check.
+                for _ in range(2):
+                    expect(page.locator('#ai-connection-message')).to_contain_text('고른 AI가 더는 없어요')
+                    expect(target).to_have_value('')
+                    expect(send).to_be_disabled()
+                    page.locator('#ai-refresh').click()
+                target.select_option('21')
+                expect(send).to_be_enabled()
+        self.assertEqual(self.errors, [])
+
+    def test_a_chosen_ai_that_moved_is_followed_and_its_old_terminal_is_not(self):
+        # BUG: the chosen AI had moved to another terminal, and the page kept the old one while Tern was still checking it.
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Moved')
+        mine = dict(LOCAL_AI, id='22', label='My AI', tab='Mine', program='omp', recommended=False)
+        silent, other = dict(mine, program='pwsh', can_send=False, unknown=True), dict(mine, label='Other AI', program='claude')
+        moved, page, target = dict(mine, id='30'), self.page, self.page.locator('#ai-target')
+        with patch.object(AIBridge, 'targets', return_value=('answered', [LOCAL_AI, mine])) as targets:
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+            expect(target).to_have_value('21')
+            target.select_option('22')
+            for old in (silent, other):
+                targets.return_value = 'answered', [LOCAL_AI, old, moved]
+                page.locator('#ai-refresh').click()
+                expect(target.locator('option[value="22"]')).to_contain_text('(확인 중)' if old is silent else 'Other AI')
+                expect(target).to_have_value('30')
+            # The new place is what the page remembers, so it holds while Tern is silent about it.
+            targets.return_value = 'answered', [LOCAL_AI, other, dict(silent, id='30')]
+            page.locator('#ai-refresh').click()
+            expect(target.locator('option[value="30"]')).to_contain_text('(확인 중)')
+            expect(target).to_have_value('30')
         self.assertEqual(self.errors, [])
 
     def test_a_chosen_ai_that_is_ruled_out_is_not_replaced_by_the_recommended_one(self):
@@ -8744,6 +8778,10 @@ class QuestionTests(HTTPFixture):
         for project in ('another-project', None):
             refused = self.answer('steps', 409, project=project, picked=['A'], drafts={'pc': 3, 'phone': 1})
             self.assertEqual(refused['error']['id'], 'this_page_belongs_to_another_project')
+        # Nor does one that leaves the name out, as scripts for older hubs do.
+        for path, body in (('/api/review', dict(picked=['A'], drafts={'pc': 3, 'phone': 1})), ('/api/review/draft', dict(gone={'pc': 3, 'phone': 1}))):
+            at = self.round('steps') if path == '/api/review' else dict(asset_id='question:steps')
+            self.request(path, 'POST', at | body, expected=409)
         self.assertEqual((len(self.drafts('steps')), self.review('steps').get('updated_at')), (2, None))
         # Written on since the page with the answer saw it.
         self.draft(first, 'phone', '더 쓴 글', seq=2)
