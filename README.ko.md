@@ -260,7 +260,7 @@ Unity는 `Assets` 폴더, Godot은 `project.godot`이 있는 폴더나 그 하�
 
 ### 다른 로컬 페이지 안에서 허브 보기
 
-기본값에서는 어떤 페이지도 허브를 프레임 안에 띄울 수 없습니다. 같은 컴퓨터의 대시보드에 넣으려면 `hub_config.json`에 `"embed_origins": ["http://127.0.0.1:4174"]`처럼 대시보드 주소를 적거나, `--embed-origin http://127.0.0.1:4174`로 시작하세요. 여러 번 쓸 수 있으며 설정 파일의 목록을 대신합니다. `http://127.0.0.1:<포트>`와 `http://localhost:<포트>`만 받습니다. 대시보드는 허브를 보여 줄 뿐 호출할 수는 없습니다. 휴대폰 연결을 켜 두었다면 내 다른 기기의 대시보드 안에서도 보이는데, 이 PC의 `.ts.net` 이름일 때만 됩니다. 허브의 복사 버튼을 쓰려면 대시보드의 `<iframe>`에 `allow="clipboard-write"`를 넣으세요.
+기본값에서는 어떤 페이지도 허브를 프레임 안에 띄울 수 없습니다. 같은 컴퓨터의 대시보드에 넣으려면 `hub_config.json`에 `"embed_origins": ["http://127.0.0.1:4174"]`처럼 대시보드 주소를 적거나, `--embed-origin http://127.0.0.1:4174`로 시작하세요. 여러 번 쓸 수 있으며 설정 파일의 목록을 대신합니다. `http://127.0.0.1:<포트>`와 `http://localhost:<포트>`만 받습니다. 대시보드는 허브를 보여 줄 뿐 호출할 수는 없습니다. 휴대폰 연결을 켜 두었다면 내 다른 기기의 대시보드 안에서도 보이는데, 대시보드의 비공개 주소에서만 됩니다. 허브의 복사 버튼을 쓰려면 대시보드의 `<iframe>`에 `allow="clipboard-write"`를 넣으세요.
 
 주소로 시작 모습을 정할 수 있습니다. `lang`(`ko`, `en`, `ja`, `zh`), `theme`(`cyberpunk`, `dark`, `forest`, `gray`, `light`, `midnight`, `mint-gum`, `pastel`, `vampire`), 옆 칸을 닫는 `folders=0`과 `details=0`을 씁니다. 예: `http://127.0.0.1:8765/?lang=ko&theme=dark&folders=0&details=0`. 페이지를 한 번 열 때만 적용되며 저장된 설정은 바뀌지 않습니다.
 
