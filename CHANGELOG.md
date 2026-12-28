@@ -1,12 +1,26 @@
 # Changelog
 
-## [1.4.3] - 2026-12-27
+## [1.5.0] - 2026-12-28
 
+- **An AI can ask you a question in words.** It no longer needs an asset: a question has a title, a few sentences, options with what speaks for and against each, and the AI's recommendation, which is picked beforehand. It can add how other games solved it, with a link to the source, and pictures of your project. It appears in **Reviews → Review queue** beside the picture reviews. You pick an option, write your own answer, or both. [How it works](README.md#questions-in-words).
+- **Questions asked together stay together.** They open as one list with one question unfolded. **Answer and next** goes to the next one, the last answer sends them all, and **Send what is answered** sends what you have so far.
+- **An answer goes back to the AI session that asked.** Answers for several sessions are sent to each one separately. When the session that asked is closed, the answer stays saved, nothing goes to another AI by itself, and you choose where to send it.
+- **What you are writing is not lost.** Unsaved answers, to questions and to picture reviews, are kept while you type: in the browser at once, and in the hub when you pause. They are still there after you reload, close the tab or restart the hub, and you can go on with them on another device. When the AI asks again, your text is shown as **What you were writing last time**, and goes in only when you press **Insert here**. When you wrote in two places, the page asks which text to keep. AI sessions never get to read a draft.
+- **The page says when another project's hub has its address.** A page that stayed open no longer saves an answer into the project that is open there now. It says so and keeps what you wrote.
+- Notifications now also tell you about questions, and the switch is called **Notify this device about requests**. A device that had it on keeps it on.
 - **No AI session is missing from the list without a word.** When Tern was too busy to say what runs in one of your terminals, that session was left out while the others were listed, and nothing told you why. It is now in the list, marked **still checking**, and the page says that Tern has not answered yet. You can choose it and send: the hub asks Tern again first, waits longer for the answer, and sends nothing into a terminal without an AI. A session that was listed before gets the same mark while Tern is silent about it, and the one you chose stays chosen. After a reload, the AI you chose before comes back once Tern confirms that it is still the same one. Once Tern answers, the mark goes away by itself, and a terminal without an AI leaves the list.
 - **Review queue** and **Delivery history** can no longer be pressed for nothing. A press while a delivery was still being finished was ignored, also right after the page had told you to look in the history. Both tabs are now dimmed for that moment.
 - **A refused upload says why.** When the hub turned down a larger picture or file, for example because the original had changed or was gone, its answer often got lost on Windows, and the page could not tell you the reason. It now arrives. Only an upload of more than 64 MB, or one that takes more than five seconds, can still miss it. As before, nothing of a refused upload is saved.
-- **An answer never goes to an AI you did not choose.** When the AI you had chosen was gone, the page switched to the recommended one by itself. It now leaves the choice open and says so.
+- **An answer never goes to an AI you did not choose.** When the AI you had chosen was gone, the page switched to the recommended one by itself. It now leaves the choice open and says so. An AI that moved to another terminal stays chosen, and the terminal it left is not taken for it when another AI runs there.
 - **Two hubs no longer share one port.** On Windows a second hub could start on a port that another hub was already serving, and you could end up in the wrong one. It now stops and names the port. It also no longer moves to a nearby port by itself: to run a second hub, give it its own number with `--port`.
+- For AI clients: the new tools `ask_questions` and `withdraw_question`. `get_asset_review` and `acknowledge_review` take `question:ID`. `update_review_status` refuses a question, because only you can answer it.
+- For your own scripts: `POST /api/review`, `POST /api/reviews/batch` and `POST /api/plugins/tags` now need `project`, the value that `GET /api/config` returns. Without it, or with that of another project, the change is refused with 409.
+
+**When you update:**
+
+- Restart the hub, then **start your AI sessions again**. A session that was open before runs the old tools and cannot ask questions.
+- If you added a language yourself, press **Export entries to update** in **Settings → Display** and fill in the new texts. Until then the hub uses your system language.
+- Saved reviews need no change. If you go back to 1.4 later, questions are listed there, but they cannot be answered.
 
 ## [1.4.2] - 2026-12-25
 

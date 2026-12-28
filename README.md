@@ -95,7 +95,7 @@ Arrows, shapes and text on the picture or on a 3D view, saved as a review attach
 
 ### Answer what the AI asks
 
-The AI asks over MCP with options to pick from. You answer on one screen.
+The AI asks over MCP with options to pick from, about a picture or [in words](#questions-in-words). You answer on one screen.
 
 ![Three requests on the left, the robot concept with both colour versions in the middle, the answer form on the right](docs/screenshots/review-inbox.png)
 
@@ -162,10 +162,10 @@ Filter to what is in the engine and copy its path. Unreal, Unity, Godot or your 
 
 ### Review notifications
 
-A phone, tablet or browser can show a notification when an AI asks for a review, even while the hub's page is closed. It is off until you turn it on, on each device separately.
+A phone, tablet or browser can show a notification when an AI asks for a review or asks a question, even while the hub's page is closed. It is off until you turn it on, on each device separately.
 
 1. Open the hub on that device. On an iPhone or iPad (16.4 or later) open it from the home screen; Safari tabs cannot receive notifications.
-2. In **Settings → App and phone**, turn on **Notify this device of review requests** and allow it when the browser asks.
+2. In **Settings → App and phone**, turn on **Notify this device about requests** and allow it when the browser asks.
 3. Press **Send a test notification**.
 
 - On Android, install the hub with the browser's **Install app** to get its notifications under its own name and icon. A plain home screen shortcut, which has a small Chrome mark on its icon, and browsers other than Chrome and Samsung Internet still show the browser's icon.
@@ -321,6 +321,21 @@ For local automation, `GET /api/review-inbox?scope=all|waiting|reviewed` lists r
 
 For local automation, `GET /api/ai/status` lists available targets and queue counts; `tern` is `answered`, `unanswered` (Tern was too slow or failed, so an empty list says nothing), `closed` (Tern says that it is not running) or `missing` (not installed), and a target with `unknown: true` is a shell Tern did not describe in time; `GET /api/reviews` lists queue entries. `POST /api/ai/send` accepts `target_id`, `status`, `unsent_only`, `asset_ids` and `dry_run`. A dry run returns the prompt and `review_versions` without sending anything; after manual delivery, post `{"mark_sent":true,"review_versions":...}` to mark only those versions. To send exactly the answers you have seen, also for the second time, post `{"target_id":...,"review_versions":...}` instead of a `status`. The value of an asset is the `guard` in its `round_state`. Every attempt to send changes it, so posting the same request twice sends nothing twice: `mode` is then `changed`, and nothing goes out either when only one of the answers has changed. When nobody can tell whether a delivery arrived, `mode` is `unknown` and `problem` says why. The answers **Send all again** takes are listed with their guards in `overdue`. `GET /api/ai/mcp-config` returns the same snippets as the dialog. Mutating requests need `X-Asset-Hub: 1`, like other hub API writes.
 
+### Questions in words
+
+An AI can also ask you to decide something that is not about one asset, such as a rule or a price. It calls the MCP tool `ask_questions`, and the question appears in the review queue beside the picture reviews.
+
+- **What you see.** The title, a few sentences, and options with one line for and one against each. The AI's recommendation is picked beforehand. How other games solved it, who asked and the earlier rounds are folded.
+- **Your answer.** Pick an option, write your own answer, or both. **None of these fits** is always there. **Send answer** saves and sends; **Save only** keeps it for later.
+- **Several at once.** Questions asked together are one entry with one question unfolded. **Answer and next** goes on, the last answer sends them all, and **Send what is answered** does not wait for the rest.
+- **Where it goes.** Back to the AI session that asked, which the page names. If that session is closed or unknown, the answer stays saved and you choose.
+- **What you have not sent.** Your text is kept while you type, in this browser and in the hub, for questions and picture reviews alike, and you can go on with it on another device. When the AI asks again, it is shown as **What you were writing last time**. No AI gets to read it.
+- **Taken back.** A question the AI no longer needs leaves the list. If you had begun an answer, it stays, marked **Withdrawn by the AI**, until you delete it.
+
+[GameDevHub](https://github.com/SoftHamzzi/GameDevHub) 1.3 and later shows waiting questions on its first page.
+
+The AI needs the tools of version 1.5. After updating the hub, **start your AI sessions again**: a session that was open before has no `ask_questions`. If you use a language you added yourself, [fill in the new texts](#add-a-language).
+
 ### Connect over MCP
 
 Open the **Settings** gear to the left of **Reviews**, expand **MCP connection settings**, and copy the snippet for your client. The same gear lets you view or copy machine-readable JSON. Merge the snippet into your client's MCP configuration and reload the client:
@@ -340,7 +355,7 @@ python -B mcp_server.py --config path/to/hub_config.json --print-config claude
 
 Use `omp`, `claude`, `codex`, `cursor`, or `generic` (the default). For Codex, use the dialog's native TOML snippet if editing `config.toml` directly. The MCP process uses Python 3.11+ with no packages to install. It accepts standard newline-delimited JSON and `Content-Length`-framed stdio on MCP `2024-11-05` or `2025-03-26`. Config lookup is `--config`, then `GAMEASSETHUB_CONFIG`, then `hub_config.json` under `--root` or beside the script. Pass `--root` if the web server uses `--repo-root`; the generated snippets preserve the web server's active project and state settings.
 
-The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `acknowledge_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
+The `game-asset-hub` tools are `list_pending_reviews`, `get_asset_review`, `update_review_status`, `request_asset_review`, `ask_questions`, `withdraw_question`, `acknowledge_review`, `list_assets`, and `get_hub_status`. The MCP process and web hub share the catalog and review store. Only grant access to a client you trust to read local asset metadata and update reviews.
 
 Do not ask for a reason unless `get_hub_status` returns `config.taste_enabled` as `true`: otherwise the answer form has no place for one.
 
@@ -364,6 +379,39 @@ In `summary`, `question`, or an option `label`, write `[[image:PROJECT/RELATIVE/
   "options": [{"key": "A", "label": "Keep the bracket"}, {"key": "B", "label": "Thicken the bracket"}]
 }
 ```
+
+`ask_questions` asks for a decision in words. It takes 1–8 `questions`, and an optional `group_title` and `asker` (the name of the session, so that the user knows who asks). All questions of one call are stored, or none. A text that is too long is refused, never cut.
+
+```json
+{
+  "group_title": "Shop rules",
+  "asker": "Shop session",
+  "questions": [{
+    "id": "repair-fee",
+    "category": "Shop",
+    "question": "What does a repair cost?",
+    "summary": "A broken cart can be repaired at the shop. The price decides whether players repair or buy a new one.",
+    "options": [
+      {"key": "A", "label": "A fixed price", "good": "Easy to remember", "bad": "Cheap carts are never repaired"},
+      {"key": "B", "label": "A share of the cart's price", "good": "Fair for every cart", "bad": "Has to be looked up"}
+    ],
+    "recommended": "B"
+  }]
+}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `id` | Lasting name: lowercase letters, digits, `-` and `_`, up to 48 characters. The answer comes back as `question:ID` |
+| `category`, `question`, `summary` | Subject (12 characters), title (40) and text (400) |
+| `options` | 2–6 of `{key, label, good, bad}`, 60 characters each; `good` and `bad` are optional. Leave out "none of these" and "other": the form has them |
+| `recommended` | The key you recommend. Required, and picked beforehand |
+| `multiple` | `true` when several options can be picked; `recommended` can then be a list |
+| `cases` | Up to 3 other games: `{game, does, fails, url}`, 100 characters each, `url` only with `https` |
+| `files` | Up to 8 pictures of the project, in the same form as in `request_asset_review` |
+| `replaces` | Only to ask again under an ID that was used before: the number of its current round |
+
+The answer arrives like a review. Read it with `get_asset_review` and confirm it with `acknowledge_review`, both with `question:ID` as `asset_id_or_path`. In the delivered text, words the user wrote stand before the option that was picked. `used_precheck: true` means that the recommendation was sent as it stood, which says less than a choice of the user's own. `withdraw_question` takes `question_id` and a one-line `reason`; use it when a question needs no answer any more. A question the user has answered cannot be withdrawn, and it can be asked again only after the answer was sent. While it waits, only the session that asked can replace it. `update_review_status` cannot answer it.
 
 The inspector, inbox, and asset badge show the same round number and state: waiting, saved but unsent, sent but not confirmed yet, received, handled, or corrected and ready to resend. Sending preserves a read-only copy. Use **Edit answer** to reopen the editor; edits do not change what was already sent. A new request closes the previous round and keeps it in history; a round the AI had not finished by then reads **Closed by a new request**.
 
