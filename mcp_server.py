@@ -10,11 +10,12 @@ import sys
 from ai_bridge import BLOCK_ID
 from catalog import BROWSE_KINDS, IMAGE_SOURCES, LEGACY_LIBRARIES, REVIEW_RANK, HubError, Paths, read_json, relative_parts
 from hub_config import CLIENTS, HOME, TOOL_NAME, cli_overrides, mcp_config
-from hub_i18n import korean
+from hub_i18n import korean, msg
 from hub_update import version
 from review_rounds import public_review, unconfirmed_answers
-from server import (Hub, MAX_CAPTION, MAX_DESCRIPTION, MAX_REQUEST_FILES, OPTION_KEY, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
-                    STATUSES, TASTE_LOG, choice_for, review_counts, review_fields, taste_folder)
+from server import (Hub, MAX_CAPTION, MAX_DESCRIPTION, MAX_QUESTION_CASES, MAX_QUESTION_FILES, MAX_QUESTION_OPTIONS, MAX_QUESTIONS,
+                    MAX_REQUEST_FILES, OPTION_KEY, QUESTION_ID, QUESTION_LIMITS, REQUEST_CHOICE_FIELDS, REQUEST_FILE_FIELDS,
+                    STATUSES, TASTE_LOG, choice_for, names_question, review_counts, review_fields, taste_folder)
 
 VERSIONS = ('2025-03-26', '2024-11-05')
 REVIEW_STATUSES = list(STATUSES)
@@ -39,6 +40,8 @@ def tool(name, description, properties=None, required=()):
 
 
 ASSET_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-relative folder/file, or absolute local path.')
+REVIEW_REF = string(minLength=1, maxLength=4096, description='Asset ID, project-relative folder/file, absolute local path, or question:ID '
+                                                             'for a question asked with ask_questions.')
 REQUEST_FIELDS = {
     'summary': string(default='', maxLength=1000, description='Short AI note explaining what to inspect.'),
     'file': {'type': ['string', 'null'], 'maxLength': 4096, 'default': None,
@@ -70,6 +73,35 @@ REQUEST_FIELDS = {
                     'items': string(pattern=f'^{OPTION_KEY.pattern}$'),
                     'description': 'Recommended option keys, preselected and marked in the editor. A single key or null is also accepted.'},
 }
+
+
+def question_line(name, description, *, required=True):
+    return string(minLength=int(required), maxLength=QUESTION_LIMITS[name], description=description, **({} if required else {'default': ''}))
+
+
+QUESTION_ITEM = dict(type='object', additionalProperties=False, required=['id', 'category', 'question', 'summary', 'options', 'recommended'], properties={
+    'id': string(pattern=f'^{QUESTION_ID.pattern}$', description='Lasting name of this question. Its answer comes back as question:ID.'),
+    'category': question_line('category', 'What part of the project it is about, in a word or two.'),
+    'question': question_line('question', 'The title: what to decide, on one line.'),
+    'summary': question_line('summary', 'What happens and why it has to be decided now. Line breaks are kept.'),
+    'options': dict(type='array', minItems=2, maxItems=MAX_QUESTION_OPTIONS,
+                    description='The form always offers "none of these" and a field for words, so leave them out.',
+                    items=dict(type='object', required=['key', 'label'], additionalProperties=False, properties=dict(
+                        key=string(pattern=f'^{OPTION_KEY.pattern}$'), label=question_line('label', 'What is picked.'),
+                        good=question_line('good', 'What speaks for it.', required=False),
+                        bad=question_line('bad', 'What speaks against it.', required=False)))),
+    'recommended': {'type': ['array', 'string'], 'minItems': 1, 'maxItems': MAX_QUESTION_OPTIONS, 'items': string(pattern=f'^{OPTION_KEY.pattern}$'),
+                    'description': 'The option you recommend. It is picked beforehand. More than one only with multiple.'},
+    'multiple': dict(boolean(False), description='Whether several options can be picked together.'),
+    'cases': dict(type='array', maxItems=MAX_QUESTION_CASES, description='How other games solve it.',
+                  items=dict(type='object', required=['game', 'does', 'fails'], additionalProperties=False, properties=dict(
+                      game=question_line('game', 'The game.'), does=question_line('does', 'What it does.'),
+                      fails=question_line('fails', 'Where that does not work well.'),
+                      url=question_line('url', 'Source, an https address.', required=False)))),
+    'files': {**REQUEST_FIELDS['files'], 'maxItems': MAX_QUESTION_FILES,
+              'description': 'Pictures of this project that show what is asked, as project-relative paths.'},
+    'replaces': dict(type='integer', minimum=1, description='Only to ask again under an ID that was used before: the current round of that question.'),
+})
 UNCONFIRMED = ('unconfirmed_answers in the result lists answers the reviewer already sent whose text may never have reached an AI. '
                'For each one that belongs to your work, read it with get_asset_review, call acknowledge_review with its round, '
                'answer_version and delivery, then act on it.')
@@ -80,13 +112,13 @@ TOOLS = [
         'include_attachments': boolean(True), 'unsent_only': boolean(False),
     }),
     tool('get_asset_review', 'Read asset metadata, linked game engine paths, current review round and delivery state, sent copy, history, and local attachments.',
-         {'asset_id_or_path': ASSET_REF}, ('asset_id_or_path',)),
-    tool('update_review_status', 'Set a review status and optionally replace or append its note.', {
+         {'asset_id_or_path': REVIEW_REF}, ('asset_id_or_path',)),
+    tool('update_review_status', 'Set a review status and optionally replace or append its note. Only the user answers a question from ask_questions.', {
         'asset_id_or_path': ASSET_REF, 'status': string(enum=REVIEW_STATUSES),
         'note': {'type': ['string', 'null'], 'maxLength': 12000, 'default': None}, 'append_note': boolean(False),
     }, ('asset_id_or_path', 'status')),
     tool('acknowledge_review', 'Confirm the exact delivered answer using the round and answer version in the delivery prompt. Give a one-line Korean progress note when received, or a result when handled.', {
-        'asset_id_or_path': ASSET_REF,
+        'asset_id_or_path': REVIEW_REF,
         'round': dict(type='integer', minimum=1, description='판 number in the delivery prompt.'),
         'answer_version': string(minLength=1, maxLength=64, description='Exact 답변 버전 in the prompt or round_state.answered_at.'),
         'state': string(enum=['received', 'handled']),
@@ -108,6 +140,17 @@ TOOLS = [
                   'items': dict(type='object', properties={'asset_id_or_path': ASSET_REF, **REQUEST_FIELDS},
                                 required=['asset_id_or_path'], additionalProperties=False)},
     }),
+    tool('ask_questions', 'Ask the user to decide something that is not about one asset. All questions of one call are stored together, or none '
+         'of them. Each is answered by itself, and its answer comes to the session that asked as soon as the user sends it. A text that is '
+         'too long is refused, never cut. ' + UNCONFIRMED, {
+        'questions': dict(type='array', minItems=1, maxItems=MAX_QUESTIONS, items=QUESTION_ITEM),
+        'group_title': question_line('group_title', 'What the questions of this call have in common.', required=False),
+        'asker': question_line('asker', 'Name of this session or its work, so that the user knows who asks.', required=False),
+    }, ('questions',)),
+    tool('withdraw_question', 'Take back a question that needs no answer any more. One the user has answered cannot be taken back.', {
+        'question_id': string(minLength=1, maxLength=64, description='The ID it was asked with.'),
+        'reason': question_line('reason', 'One line for the user: why it needs no answer.'),
+    }, ('question_id', 'reason')),
     tool('list_assets', 'Search the catalog by folder, file kind, name, path, or review tag.', {
         'folder': string(default='', maxLength=4096), 'kind': string(default='', maxLength=64),
         'query': string(default='', maxLength=512), 'sort': string(enum=SORTS, default='mtime-desc'),
@@ -173,6 +216,15 @@ class Tools:
             raise HubError(404 if not matches else 409, 'Use an asset ID or a path that identifies exactly one asset.')
         return matches[0]
 
+    def review_id(self, ref):
+        return ref if names_question(ref) else self.asset_id(self.catalog(), ref)
+
+    @staticmethod
+    def requester():
+        # The stdio MCP process inherits the originating Tern pane from its client.
+        pane = os.environ.get('TERN_PANE', '')
+        return pane if BLOCK_ID.fullmatch(pane) else None
+
     def list_pending_reviews(self, status='changes', include_attachments=True, unsent_only=False):
         catalog, reviews = self.catalog(), self.hub.reviews()
         return dict(reviews=self.hub.review_rows(status, include_attachments, unsent_only,
@@ -180,6 +232,11 @@ class Tools:
                     unconfirmed_answers=unconfirmed_answers(reviews))
 
     def get_asset_review(self, asset_id_or_path):
+        if names_question(asset_id_or_path):
+            record = self.hub.reviews().get(asset_id_or_path)
+            if record is None:
+                raise HubError(404, msg('question_not_found'))
+            return dict(asset=None, review=self.review(record), attachments=[])
         catalog = self.catalog()
         asset_id = self.asset_id(catalog, asset_id_or_path)
         record = self.hub.reviews().get(asset_id, {})
@@ -188,7 +245,7 @@ class Tools:
         return dict(asset=asset, review=self.review(record), attachments=self.hub.review_attachments(record))
 
     def update_review_status(self, asset_id_or_path, status, note=None, append_note=False):
-        asset_id = self.asset_id(self.catalog(), asset_id_or_path)
+        asset_id = self.review_id(asset_id_or_path)
         record, warning = self.hub.update_review_status(asset_id, status, note, append_note)
         result = dict(asset_id=asset_id, review=self.review(record), attachments=self.hub.review_attachments(record))
         if warning:
@@ -196,7 +253,7 @@ class Tools:
         return result
 
     def acknowledge_review(self, asset_id_or_path, round, answer_version, state, note, delivery=None):
-        asset_id = self.asset_id(self.catalog(), asset_id_or_path)
+        asset_id = self.review_id(asset_id_or_path)
         record = self.hub.acknowledge_review(asset_id, round, answer_version, state, note, delivery)
         return dict(asset_id=asset_id, round_state=record['round_state'])
 
@@ -213,11 +270,16 @@ class Tools:
             aid = self.asset_id(catalog, entry['asset_id_or_path'])
             normalized.append(dict(asset_id=aid, summary=entry.get('summary', ''),
                                    **{key: entry[key] for key in (*REQUEST_FILE_FIELDS, *REQUEST_CHOICE_FIELDS) if key in entry}))
-        # The stdio MCP process inherits the originating Tern pane from its client.
-        pane = os.environ.get('TERN_PANE', '')
-        result = self.hub.request_reviews(normalized, resolve_ref=self.relative_ref,
-                                          requester_id=pane if BLOCK_ID.fullmatch(pane) else None)
+        result = self.hub.request_reviews(normalized, resolve_ref=self.relative_ref, requester_id=self.requester())
         return {**result, 'unconfirmed_answers': unconfirmed_answers(self.hub.reviews()), 'inbox_hash': '#inbox'}
+
+    def ask_questions(self, questions, group_title='', asker=''):
+        result = self.hub.ask_questions(questions, group_title=group_title, asker=asker, resolve_ref=self.relative_ref,
+                                        requester_id=self.requester())
+        return {**result, 'unconfirmed_answers': unconfirmed_answers(self.hub.reviews()), 'inbox_hash': '#inbox'}
+
+    def withdraw_question(self, question_id, reason):
+        return self.hub.withdraw_question(question_id, reason)
 
     def review(self, record):
         result = {**public_review(record), **review_fields(record), 'note': record.get('notes', ''),

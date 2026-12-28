@@ -188,6 +188,19 @@ class PhonePageTests(PhoneCase, HTTPFixture):
                         {**AFAR, 'X-Forwarded-For': ''}, {**AFAR, 'Tailscale-Funnel-Request': '?1'}):
             self.request('/api/assets', headers=headers, expected=403)
 
+    def test_a_phone_drafts_and_answers_a_question_but_asks_none(self):
+        asked = dict(id='steps', category='A', question='B?', summary='C', recommended='A', options=[dict(key='A', label='D'), dict(key='B', label='E')])
+        row, = self.server.hub.ask_questions([asked])['queued']
+        self.tailscale.write(serve=proxied((443, self.here)))
+        self.turn(True)
+        at = dict(asset_id='question:steps', base_requested_at=row['requested_at'], base_updated_at=None)
+        saved = self.request('/api/review/draft', 'POST', dict(at, version='1', draft=dict(notes='F')), AFAR)[0]
+        self.assertTrue(saved['saved'])
+        self.request('/api/review-inbox', 'POST', dict(questions=[{**asked, 'id': 'more'}]), AFAR, expected=403)
+        self.request('/api/review', 'POST', dict(at, picked=['A'], drafts=['1']), AFAR)
+        record = self.request('/api/review?id=question:steps', headers=AFAR)[0]
+        self.assertEqual((record['round_state']['state'], 'draft' in record), ('unsent', False))
+
     def test_an_address_opened_to_the_internet_is_refused_and_never_offered(self):
         self.tailscale.write(serve=proxied((443, self.here)))
         self.turn(True)

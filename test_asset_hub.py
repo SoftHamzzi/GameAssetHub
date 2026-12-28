@@ -2312,9 +2312,9 @@ class Localization(unittest.TestCase):
         # Existing AI payload text, human-readable log output, and one tokenizer
         # example are not interface strings. Scope each exception to its owner.
         allowed = {
-            'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'build_prompt'}),
+            'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'question_lines', 'build_prompt'}),
             'mcp_server.py': (r"""\s*'(?:round|answer_version)':\s.*description=""", set()),
-            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sending|unknown|sent|acknowledged|handled|closed|corrected)':""", {'answer_options', 'decision', 'note_label'}),
+            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sending|unknown|sent|acknowledged|handled|closed|corrected|withdrawn)':""", {'answer_options', 'decision', 'note_label'}),
             'server.py': (r'\s*raise OSError\(', {'taste_markdown', 'review_handoff'}),
             'review-round.js': (r'\s*// Korean particles may follow', set()),
         }
@@ -6899,7 +6899,8 @@ class MCPServer(unittest.TestCase):
                 self.assertEqual(responses['ping']['result'], {})
                 tools = {tool['name']: tool['inputSchema'] for tool in responses[2]['result']['tools']}
                 self.assertEqual(set(tools), {'list_pending_reviews', 'get_asset_review', 'list_assets',
-                                              'get_hub_status', 'update_review_status', 'request_asset_review', 'acknowledge_review'})
+                                              'get_hub_status', 'update_review_status', 'request_asset_review', 'acknowledge_review',
+                                              'ask_questions', 'withdraw_question'})
                 self.assertEqual(tools['update_review_status']['required'], ['asset_id_or_path', 'status'])
                 row, = mcp_result(responses[3])['reviews']
                 self.assertEqual((row['asset_id'], row['path'], row['status'], row['note'], row['tags'], row['sent_at']),
@@ -7955,6 +7956,319 @@ class TernDelivery(HTTPFixture):
         del reviews[self.beta]['sent_copy']['target']
         store.write_text(json.dumps(reviews), encoding='utf-8')
         self.assertEqual((late(), self.delivery(self.beta)['target'], self.delivery(self.beta)['receipt']['state']), (0, None, 'sent'))
+
+
+def question(name, **fields):
+    return dict(id=name, category='차고', question='수리는 몇 단계로 할까요?', summary='첫 줄입니다.\n둘째 줄입니다.', options=[
+        dict(key='A', label='한 단계', good='빠릅니다', bad='단순합니다'), dict(key='B', label='세 단계')], recommended='A') | fields
+
+
+class QuestionTests(HTTPFixture):
+    """Questions in words: asked over MCP, answered and drafted over HTTP, sent to the session that asked."""
+    alpha, picture = 'Props/Alpha', f'{ALPHA}/Look.png'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        fixture(cls.root, f'{ALPHA}/Alpha.obj')
+        fixture(cls.root, cls.picture, png((10, 20, 30)))
+        fixture(cls.root, 'Outside.png', png((10, 20, 30)))
+        config = fixture(cls.root, 'hub_config.json', FIXTURE_CONFIG)
+        cls.command = [sys.executable, '-B', str(HERE / 'mcp_server.py'), '--config', str(config)]
+
+    def setUp(self):
+        self.clear_reviews()
+        self.hub = self.server.hub
+        self.tern = FakeTern(tern_fixture(self.root))
+        for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', self.tern.run),
+                     patch('ai_bridge.windows_processes', return_value={})):
+            fake.start()
+            self.addCleanup(fake.stop)
+
+    def ask(self, *questions, pane='21', **fields):
+        return self.hub.ask_questions([question(entry) if isinstance(entry, str) else entry for entry in questions],
+                                      requester_id=pane, **fields)['queued']
+
+    def review(self, name):
+        return self.get('/api/review', id=f'question:{name}')
+
+    def round(self, name):
+        """What the page sends back with an answer or a draft, to say what it was written for."""
+        record = self.review(name)
+        return dict(asset_id=f'question:{name}', base_requested_at=record['review_request']['requested_at'],
+                    base_updated_at=record.get('updated_at'))
+
+    def answer(self, name, expected=200, **fields):
+        return self.request('/api/review', 'POST', self.round(name) | fields, expected=expected)[0]
+
+    def draft(self, at, version, notes, expected=200, **fields):
+        return self.request('/api/review/draft', 'POST', {**at, 'version': version, 'draft': dict(notes=notes), **fields},
+                            expected=expected)[0]
+
+    def send(self, *names, expected=200, **body):
+        versions = {f'question:{name}': self.review(name)['round_state']['guard'] for name in names}
+        return self.request('/api/ai/send', 'POST', dict(review_versions=versions) | body, expected=expected)[0]
+
+    def rows(self, scope='queue'):
+        path, query = ('/api/review-queue', {}) if scope == 'queue' else ('/api/review-inbox', dict(scope=scope))
+        return {row['asset_id'].removeprefix('question:'): row for row in self.get(path, **query)['items']}
+
+    def pasted(self):
+        """Every delivery so far: the block it went to, and its text."""
+        return [(call[1], call[3]) for call in self.tern.calls if call[0] == 'send' and call[2] == 'paste']
+
+    def test_one_of_three_questions_is_answered_sent_and_confirmed_alone(self):
+        replies = mcp_exchange(self.command, [mcp_call(
+            1, 'ask_questions', group_title='차고 규칙', asker='차고 담당', questions=[
+                question('repair-steps', files=[dict(path=self.picture, caption='지금 화면')],
+                         cases=[dict(game='어느 게임', does='세 단계', fails='지루함', url='https://example.com/a?b=1')]),
+                question('repair-cost', question='값은 얼마로 할까요?'), question('repair-place')])],
+            env=dict(os.environ, TERN_PANE='21'))
+        self.assertEqual([row['asset_id'] for row in mcp_result(replies[0])['queued']],
+                         ['question:repair-steps', 'question:repair-cost', 'question:repair-place'])
+        row = self.rows()['repair-steps']
+        self.assertEqual((row['name'], row['category'], row['path'], row['inbox_state'], row['has_draft'], row['preview_file'],
+                          row['preview_kind']),
+                         ('수리는 몇 단계로 할까요?', '차고', 'question:repair-steps', 'waiting', False, self.picture, 'image'))
+        self.assertEqual((row['question']['requester_id'], row['question']['asker'], row['question']['cases'][0]['url']),
+                         ('21', '차고 담당', 'https://example.com/a?b=1'))
+        group = row['question']['group']
+        self.assertEqual((group['title'], group['index'], group['count']), ('차고 규칙', 1, 3))
+        self.assertEqual(self.rows()['repair-place']['question']['group'], {**group, 'index': 3})
+
+        self.answer('repair-steps', picked=['A'], used_precheck=True)
+        self.assertEqual([name for name, row in self.rows().items() if row['round_state']['deliverable']], ['repair-steps'])
+        sent = self.request('/api/ai/send', 'POST', dict(status='actionable'))[0]
+        self.assertEqual((sent['mode'], sent['sent_count'], sent['deliveries'][0]['requester_id']), ('tern', 1, '21'))
+        (pane, prompt), = self.pasted()
+        self.assertEqual(pane, '21')
+        for text in ('질문 이름: question:repair-steps', '첫 줄입니다.', '둘째 줄입니다.', 'A 한 단계 (선택, 추천 그대로)', 'B 세 단계 (미선택)',
+                     '「차고 규칙」 3개 중 1번째', '물은 대화: 차고 담당', '함께 물은 질문 가운데 2개는 아직'):
+            self.assertIn(text, prompt)
+        self.assertNotIn('repair-cost', prompt)
+        info = self.review('repair-steps')['round_state']
+        mcp_result(mcp_exchange(self.command, [mcp_call(
+            1, 'acknowledge_review', asset_id_or_path='question:repair-steps', round=info['round'], answer_version=info['answered_at'],
+            delivery=int(re.search(r'전달 번호: (\d+)', prompt)[1]), state='handled', note='반영했습니다')])[0])
+        self.assertEqual([self.review(name)['round_state']['state'] for name in ('repair-steps', 'repair-cost', 'repair-place')],
+                         ['handled', 'waiting', 'waiting'])
+
+    def test_every_way_to_answer_says_what_the_user_did_and_never_asks_to_be_shown_again(self):
+        ways = {
+            'kept': (dict(picked=['A'], used_precheck=True), 'kept', '추천 그대로, 적은 말 없음'),
+            'noted': (dict(picked=['A'], used_precheck=True, notes='소리는 빼 주세요'), 'kept_with_note', '추천 그대로, 적은 말 있음'),
+            'pressed': (dict(picked=['A']), 'chosen', '추천과 같은 보기를 직접 고름'),
+            'other-pick': (dict(picked=['B']), 'chosen', '추천과 다르게 직접 고름'),
+            'none-fits': (dict(other_checked=True), 'chosen', '이 중에 없다고 답함'),
+            'words': (dict(notes='둘을 섞어 주세요'), 'chosen', '보기를 고르지 않고 글로 답함'),
+        }
+        for name, (answer, kind, verdict) in ways.items():
+            with self.subTest(name):
+                self.ask(name)
+                record = self.answer(name, **answer)
+                self.assertEqual(record['status'], 'approved')
+                self.assertEqual(self.rows()[name]['choice']['answer_kind'], kind)
+                self.send(name)
+                prompt = self.pasted()[-1][1]
+                self.assertIn(f'결정: 정함 ({verdict})', prompt)
+                for text in ('고쳐서', '다시 보여', '수정요청'):
+                    self.assertNotIn(text, prompt)
+                if note := answer.get('notes'):
+                    self.assertLess(prompt.index(note), prompt.index('물은 내용'))
+        self.ask(question('several', multiple=True, recommended=['A', 'B']))
+        self.answer('several', picked=['B', 'A'])
+        self.assertEqual(self.rows()['several']['choice']['picked'], ['A', 'B'])
+        self.ask('refused')
+        for wrong in ({}, dict(notes=' '), dict(picked=['A', 'B']), dict(picked=['C']), dict(picked=['B'], used_precheck=True),
+                      dict(picked=['A'], other_checked=True), dict(notes='글' * 4001), dict(picked=['A'], status='changes')):
+            self.answer('refused', expected=400, **wrong)
+        self.answer('refused', expected=409, picked=['A'], base_requested_at='2026-01-01T00:00:00Z')
+
+    def test_a_draft_outlives_a_restart_a_new_round_and_a_withdrawal_and_no_ai_reads_it(self):
+        secret = '아직 보내지 않은 글'
+        self.ask('steps')
+        at = self.round('steps')
+        self.assertTrue(self.draft(at, 'pc-1', secret)['saved'])
+        restarted = create_server(self.root, 0, FIXTURE_CONFIG)
+        restarted.server_close()
+        self.assertEqual(restarted.hub.reviews()['question:steps']['draft']['answer'], dict(notes=secret))
+        self.assertEqual((self.review('steps')['draft']['version'], self.rows()['steps']['has_draft']), ('pc-1', True))
+        self.assertEqual(self.review('steps')['round_state']['state'], 'waiting')
+
+        self.ask(question('steps', replaces=1))
+        # What was typed until the page heard of the new round.
+        late = self.draft(at, 'pc-2', secret + ' 끝', seen=['pc-1'])
+        self.assertEqual((late['saved'], late['round'], late['closed']), (True, 1, True))
+        record = self.review('steps')
+        self.assertNotIn('draft', record)
+        self.assertEqual((record['last_draft']['round'], record['last_draft']['answer']), (1, dict(notes=secret + ' 끝')))
+
+        self.draft(self.round('steps'), 'pc-3', secret)
+        self.hub.withdraw_question('steps', '다른 결정으로 풀렸습니다')
+        row = self.rows()['steps']
+        self.assertEqual((row['inbox_state'], row['round_state']['state'], row['question']['withdrawn_reason'], row['has_draft']),
+                         ('withdrawn', 'withdrawn', '다른 결정으로 풀렸습니다', True))
+        self.assertEqual(self.review('steps')['draft']['answer'], dict(notes=secret))
+        self.answer('steps', expected=409, picked=['A'])
+        for reply in mcp_exchange(self.command, [mcp_call(1, 'get_asset_review', asset_id_or_path='question:steps'),
+                                                 mcp_call(2, 'list_pending_reviews', status='all'), mcp_call(3, 'get_hub_status')]):
+            self.assertNotIn('아직 보내지', json.dumps(mcp_result(reply), ensure_ascii=False))
+        for path in ('/api/reviews/handoff?status=all', '/api/reviews/pending?status=all', '/api/review-deliveries'):
+            self.assertNotIn('아직 보내지', json.dumps(self.request(path)[0], ensure_ascii=False))
+        self.request('/api/review-inbox/dismiss', 'POST', dict(asset_ids=['question:steps']))
+        self.assertNotIn('steps', self.rows())
+
+    def test_a_question_taken_back_stays_while_an_earlier_round_holds_a_draft(self):
+        self.ask('steps')
+        self.draft(self.round('steps'), 'pc-1', '첫 판에 쓴 글')
+        self.ask(question('steps', replaces=1))
+        self.hub.withdraw_question('steps', '필요 없음')
+        row = self.rows()['steps']
+        self.assertEqual((row['inbox_state'], row['has_draft']), ('withdrawn', True))
+        self.assertEqual(self.review('steps')['last_draft']['answer'], dict(notes='첫 판에 쓴 글'))
+
+    def test_the_preference_log_takes_no_answers_to_questions(self):
+        self.hub.save_taste_settings({'enabled': True})
+        self.addCleanup(self.hub.save_taste_settings, {'enabled': False})
+        self.ask('steps')
+        self.answer('steps', picked=['A'], notes='메모')
+        self.assertEqual(self.send('steps')['sent_count'], 1)
+        self.assertFalse((self.root / STATE / TASTE_LOG).exists())
+
+    def test_answers_too_long_for_one_delivery_all_arrive_once(self):
+        # To the session that asked, and to one the user chose because the other is closed.
+        for asker, chosen, pane in (('21', {}, '21'), ('99', dict(target_id='26'), '26')):
+            with self.subTest(pane=pane):
+                names = [f'long-{pane}-{number}' for number in range(8)]
+                self.ask(*names, pane=asker)
+                for name in names:
+                    self.answer(name, notes='글' * 4000)
+                sent = self.request('/api/ai/send', 'POST', dict(status='actionable') | chosen)[0]
+                self.assertEqual(sent['sent_count'], 8)
+                found = [match for block, prompt in self.pasted() if block == pane
+                         for match in re.findall(r'질문 이름: question:(\S+)\n.*전달 번호: 1\n', prompt)]
+                self.assertEqual(sorted(found), names)
+                self.assertEqual({self.review(name)['round_state']['state'] for name in names}, {'sent'})
+
+    def test_a_draft_from_another_device_is_kept_until_the_page_has_shown_it(self):
+        self.ask('steps')
+        at = self.round('steps')
+        self.draft(at, 'phone-1', '전화에서 쓴 글')
+        refused = self.draft(at, 'pc-1', '컴퓨터에서 쓴 글')
+        self.assertEqual((refused['saved'], refused['draft']['answer']), (False, dict(notes='전화에서 쓴 글')))
+        # The reply to the first text got lost, so the page sends the second one knowing only its own versions.
+        self.assertTrue(self.draft(at, 'pc-2', '합친 글', seen=['phone-1', 'pc-1'])['saved'])
+        self.assertFalse(self.draft(at, 'pc-1', '늦게 온 글', seen=['phone-1'])['saved'])
+        self.draft(at, 'phone-2', '더 쓴 글', seen=['pc-2'])
+        record = self.answer('steps', picked=['A'], used_precheck=True, drafts=['pc-2'])
+        self.assertEqual(record['draft']['answer'], dict(notes='더 쓴 글'))
+        self.assertTrue(self.rows()['steps']['has_draft'])
+        self.assertNotIn('draft', self.answer('steps', picked=['B'], drafts=['phone-2']))
+        self.assertEqual(self.draft(at, 'pc-3', '답한 뒤에 온 글', expected=409)['error']['id'], 'the_review_request_changed_copy_your_draft')
+        self.draft(self.round('steps'), 'pc-4', '지울 글')
+        self.assertIsNone(self.draft(self.round('steps'), 'pc-5', '', draft=None, seen=['pc-4'])['draft'])
+        for wrong in (dict(picked=[1]), dict(status='approved'), dict(notes=3), dict(notes='글' * 20000)):
+            self.draft(self.round('steps'), 'pc-6', '', expected=400, draft=wrong)
+
+    def test_a_picture_review_keeps_a_draft_without_becoming_a_review(self):
+        written = dict(status='changes', notes='#1 손잡이', tags=['색'], pending_tag='모', picked=[], other='', other_checked=False, reason='',
+                       option_notes={}, used_precheck=False, decided=True)
+        self.draft(dict(asset_id=self.alpha), 'pc-1', '', draft=written)
+        self.assertEqual(self.get('/api/asset', id=self.alpha)['review']['draft']['answer'], written)
+        self.assertEqual((self.get('/api/reviews/pending'), self.hub.review_rows('all'), self.rows()), ({}, [], {}))
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='확인')]))
+        self.assertEqual(self.review_of_alpha()['last_draft']['answer'], written)
+        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='changes', notes='고쳐 주세요'))
+        self.assertTrue(self.review_of_alpha().keys().isdisjoint(('draft', 'last_draft')))
+        self.assertNotIn('손잡이', json.dumps(self.get('/api/reviews/handoff', status='all'), ensure_ascii=False))
+
+    def review_of_alpha(self):
+        return self.get('/api/review', id=self.alpha)
+
+    def test_an_answer_is_never_replaced_or_withdrawn_and_no_name_is_taken_over(self):
+        self.ask('steps')
+        self.ask('unknown', pane=None)
+        for pane, wrong, message in (
+                ('21', question('steps'), 'the_question_id_is_in_use'), ('21', question('steps', replaces=2), 'the_question_id_is_in_use'),
+                ('26', question('steps'), 'the_question_may_belong_to_another_session'),
+                ('26', question('steps', replaces=1), 'the_question_may_belong_to_another_session'),
+                (None, question('unknown', replaces=1), 'the_question_may_belong_to_another_session'),
+                ('26', question('new', replaces=1), 'there_is_no_question_to_replace')):
+            with self.assertRaises(HubError) as refused:
+                self.ask(question('beside'), wrong, pane=pane)
+            self.assertEqual((refused.exception.status, refused.exception.message['id']), (409, message))
+        self.assertEqual({name: (row['round_state']['round'], row['question']['requester_id']) for name, row in self.rows().items()},
+                         {'steps': (1, '21'), 'unknown': (1, None)})
+        self.hub.withdraw_question('unknown', '필요 없음')
+        self.answer('steps', picked=['B'])
+        for refuse in (lambda: self.ask(question('steps', replaces=1)), lambda: self.hub.withdraw_question('steps', '필요 없음')):
+            with self.assertRaises(HubError) as refused:
+                refuse()
+            self.assertEqual(refused.exception.message['id'], 'the_question_has_an_answer')
+        self.assertEqual(self.review('steps')['round_state']['state'], 'unsent')
+        self.send('steps')
+        self.ask(question('steps', replaces=1))
+        self.assertEqual((self.review('steps')['round'], self.review('steps')['round_state']['state']), (2, 'waiting'))
+        self.hub.withdraw_question('question:steps', '필요 없음')
+        self.assertEqual((self.rows(), self.get('/api/reviews')['badge_count']), ({}, 0))
+        # Nobody waits for it any more, so another session may go on with it.
+        self.ask(question('steps', replaces=2), pane='26')
+        self.assertEqual(self.rows()['steps']['question']['requester_id'], '26')
+
+    def test_an_ai_cannot_answer_a_question(self):
+        self.ask('steps')
+        replies = mcp_exchange(self.command, [
+            mcp_call(1, 'update_review_status', asset_id_or_path='question:steps', status='approved', note='A로 합니다'),
+            mcp_call(2, 'request_asset_review', asset_id_or_path='question:steps', summary='다시')])
+        self.assertEqual([reply['result']['isError'] for reply in replies], [True, True])
+        for path, body in (('/api/reviews/batch', dict(asset_ids=['question:steps'], status='approved')),
+                           ('/api/review-inbox', dict(items=[dict(asset_id='question:steps', summary='다시')]))):
+            self.request(path, 'POST', body, expected=404)
+        self.assertEqual((self.review('steps')['round_state']['state'], self.review('steps')['round']), ('waiting', 1))
+
+    def test_answers_go_to_whoever_asked_and_one_for_a_closed_session_stays(self):
+        self.ask('first', pane='21')
+        self.ask('second', pane='26')
+        self.ask('gone', pane='99')
+        self.ask('nobody', pane=None)
+        self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='확인')]))
+        for name in ('first', 'second', 'gone', 'nobody'):
+            self.answer(name, picked=['B'])
+        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved'))
+        sent = self.request('/api/ai/send', 'POST', dict(status='actionable'))[0]
+        self.assertEqual((sent['mode'], sent['sent_count'], sent['queued_count']), ('split', 3, 5))
+        self.assertEqual({row['asset_ids'][0]: (row['mode'], (row['problem'] or {}).get('id')) for row in sent['deliveries']},
+                         {'question:first': ('tern', None), 'question:second': ('tern', None), self.alpha: ('tern', None),
+                          'question:gone': ('refused', 'the_ai_that_asked_is_gone'), 'question:nobody': ('no_target', None)})
+        where = {name: pane for pane, prompt in self.pasted() for name in re.findall(r'질문 이름: question:(\w+)', prompt)}
+        self.assertEqual(where, {'first': '21', 'second': '26'})
+        self.assertFalse(any('질문' in prompt for _, prompt in self.pasted() if self.alpha in prompt))
+        self.assertEqual({name: row['round_state']['state'] for name, row in self.rows().items()}, {'gone': 'unsent', 'nobody': 'unsent'})
+        # Alone it is an error, and the user can choose a session himself.
+        self.assertEqual(self.send('gone', expected=409)['error']['id'], 'the_ai_that_asked_is_gone')
+        self.assertEqual(self.send('gone', 'nobody', target_id='21')['sent_count'], 2)
+        self.assertEqual(self.pasted()[-1][0], '21')
+
+    def test_one_thing_that_does_not_fit_refuses_all_questions(self):
+        options = question('x')['options']
+        case = dict(game='게임', does='함', fails='안 됨')
+        wrong = [dict(cases=[{**case, 'url': url}]) for url in (
+            'javascript:alert(1)', 'http://example.com', 'https://', 'https://user@example.com', 'https://example.com/\u202eab', 'https://a b')]
+        wrong += [dict(cases=[{**case, 'url': 'https://example.com/' + 'a' * 81}]), dict(question='글' * 40 + ' '),
+                  dict(question='글' * 41), dict(question='두\n줄'), dict(summary='글' * 401), dict(summary=' '), dict(category='글' * 13),
+                  dict(options=options[:1]), dict(options=[options[0], options[0]]), dict(options=[options[0], dict(key='other', label='기타')]),
+                  dict(options=[options[0], dict(key='B', label='글' * 61)]), dict(options=[options[0], dict(key='B', label='둘', result='changes')]),
+                  dict(recommended=None), dict(recommended=['A', 'B']), dict(recommended='C'), dict(cases=[case] * 4),
+                  dict(cases=[{**case, 'does': '글' * 101}]), dict(id='Bad Id'), dict(id='fine'), dict(extra=1), dict(replaces='1'),
+                  dict(files=[dict(path='Outside.png', caption='')]), dict(files=[dict(path='../secret.png', caption='')]),
+                  dict(files=[dict(path=str(self.root.parent / 'elsewhere.png'), caption='')]),
+                  dict(files=[dict(path=f'{ALPHA}/Alpha.obj', caption='')]), dict(files=[dict(path=self.picture, caption='글' * 25)])]
+        replies = mcp_exchange(self.command, [mcp_call(index, 'ask_questions', questions=[question('fine'), question('wrong', **fields)])
+                                              for index, fields in enumerate(wrong)])
+        for fields, reply in zip(wrong, replies, strict=True):
+            with self.subTest(fields=fields):
+                self.assertTrue(reply['result']['isError'])
+        self.assertEqual(self.rows(), {})
 
 
 class TasteExport(HTTPFixture):

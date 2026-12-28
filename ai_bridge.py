@@ -392,10 +392,40 @@ def send_to_tern(block_id, prompt, commit):
         raise OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the')) from exc
 
 
-def choice_lines(choice, status):
-    def memo(value):
-        return clean(value).strip().replace('\n', '\n   ')
+def memo(value):
+    return clean(value).strip().replace('\n', '\n   ')
 
+
+def question_lines(question, summary, choice, note):
+    """The answer to a question. It has to be enough for an AI that did not ask it, and never asks to be shown again."""
+    picked, recommended = choice['picked'], choice['recommended']
+    if choice['answer_kind'] != 'chosen':
+        how = '추천 그대로, 적은 말 있음' if note else '추천 그대로, 적은 말 없음'
+    elif choice.get('other_checked'):
+        how = '이 중에 없다고 답함'
+    elif not picked:
+        how = '보기를 고르지 않고 글로 답함'
+    else:
+        how = '추천과 같은 보기를 직접 고름' if set(picked) == set(recommended) else '추천과 다르게 직접 고름'
+    yield f'결정: 정함 ({how}). ' + ('직접 쓴 글을 먼저 읽고 그에 맞춰 진행해 주세요.' if note else
+                                NEXT_STEPS['approved'] if picked else '이 보기들로는 진행하지 마세요.')
+    if note:
+        yield f'직접 쓴 글: {memo(note)}'
+    yield f'질문: {memo(choice["question"])}'
+    yield f'물은 내용: {memo(summary)}'
+    for option in choice['options']:
+        marks = ['선택' if option['key'] in picked else '미선택']
+        if option['key'] in recommended:
+            marks.append('추천 그대로' if choice.get('used_precheck') else '추천')
+        yield f'{option["key"]} {memo(option["label"])} ({", ".join(marks)})'
+    if group := question['group']:
+        title = f'「{label(group["title"])}」 ' if group['title'] else ''
+        yield f'함께 물은 질문: {title}{group["count"]}개 중 {group["index"]}번째'
+    if question['asker']:
+        yield f'물은 대화: {label(question["asker"])}'
+
+
+def choice_lines(choice, status):
     if choice['options']:
         verdict = decision(status, choice)
         step = NEXT_STEPS.get(status) or ('고른 안을 바탕으로 적은 내용만 반영한 뒤 다시 보여 주세요.' if verdict.endswith('고치기')
@@ -421,20 +451,35 @@ def choice_lines(choice, status):
         yield f'이유: {memo(choice["reason"])}'
 
 
-def build_prompt(reviews, *, remaining_inbox=0, unconfirmed=()):
+def build_prompt(reviews, *, remaining_inbox=0, remaining_questions=0, unconfirmed=()):
     if not reviews:
         return ''
-    lines = [f'# GameAssetHub 리뷰 {len(reviews)}건', '아래 에셋 리뷰를 확인하고 요청 사항을 검토해 주세요.']
+    questions = sum(bool(review.get('question')) for review in reviews)
+    counts, intro = [], []
+    if pictures := len(reviews) - questions:
+        counts.append(f'리뷰 {pictures}건')
+        intro.append('아래 에셋 리뷰를 확인하고 요청 사항을 검토해 주세요.')
+    if questions:
+        counts.append(f'질문의 답 {questions}건')
+        intro.append('AI가 허브에 올린 질문에 사용자가 답했습니다. 이 대화에서 묻지 않았더라도 아래 글을 읽고 이어서 진행해 주세요.')
+    lines = [f'# GameAssetHub {", ".join(counts)}', *intro]
     for index, review in enumerate(reviews, 1):
-        path = clean(review['path']).replace('\n', ' ')
-        note = clean(review['note']).strip().replace('\n', '\n   ')
-        lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
+        question = review.get('question')
+        note = memo(review['note'])
+        if question:
+            lines.extend(('', f'{index}. {label(review["choice"]["question"])} · {label(question["category"])}'))
+        else:
+            path = clean(review['path']).replace('\n', ' ')
+            lines.extend(('', f'{index}. {path} · {STATUS_LABELS[review["status"]]}'))
         if info := review.get('round_state'):
             revision = (' (고친 답변, 같은 판)' if info['state'] == 'corrected' else
                         ' (다시 보낸 답변. 이미 받았으면 확인만 남겨 주세요)' if info['state'] in FOLDED else '')
-            lines.append(f'   판 {info["round"]}{revision} · 에셋 ID: {clean(review["asset_id"])}')
+            lines.append(f'   판 {info["round"]}{revision} · {"질문 이름" if question else "에셋 ID"}: {clean(review["asset_id"])}')
             lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}'
                          + (f' · 전달 번호: {review["delivery"]}' if 'delivery' in review else ''))
+        if question:
+            lines.extend(f'   {line}' for line in question_lines(question, review['request_summary'], review['choice'], review['note']))
+            continue
         if choice := review.get('choice'):
             lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
         for idx, item in enumerate(review['attachments'], 1):
@@ -446,6 +491,8 @@ def build_prompt(reviews, *, remaining_inbox=0, unconfirmed=()):
             lines.append(f'   {note_label(review["status"])}: {note}')
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 에셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
+    if remaining_questions:
+        lines.extend(('', f'※ 함께 물은 질문 가운데 {remaining_questions}개는 아직 답을 기다립니다. 위의 답만 먼저 반영해 주세요.'))
     if unconfirmed:
         lines.extend(('', f'※ 먼저 보냈지만 받았다는 확인이 없는 답변 {len(unconfirmed)}건이 있습니다. '
                           '이 세션이 맡은 것이면 `get_asset_review`로 읽고 똑같이 확인해 주세요.'))
@@ -455,7 +502,8 @@ def build_prompt(reviews, *, remaining_inbox=0, unconfirmed=()):
                          f' · 전달 번호: {answer["delivery"]}' + (f' · 보낸 곳: {sent_to}' if sent_to else ''))
         if len(unconfirmed) > MAX_NAMED_ANSWERS:
             lines.append('   - 나머지는 `list_pending_reviews`의 `unconfirmed_answers`에 있습니다.')
-    lines.extend(('', '`game-asset-hub` MCP의 `acknowledge_review`로 에셋 ID, 판 번호, 답변 버전을 넘겨 주세요.',
+    name = '에셋 ID(질문이면 질문 이름)' if questions else '에셋 ID'
+    lines.extend(('', f'`game-asset-hub` MCP의 `acknowledge_review`로 {name}, 판 번호, 답변 버전을 넘겨 주세요.',
                   '전달 번호는 `delivery`로 함께 넘겨 주세요.' if any('delivery' in review for review in reviews) else
                   '손으로 복사한 글이라 전달 번호는 없어도 됩니다.',
                   '받으면 `received`로 진행 상황을, 마치면 `handled`로 결과를 한국어 한 줄로 남겨 주세요.'))
@@ -569,8 +617,9 @@ class AIBridge:
             targets.append(self.webhook_target())
         return lookup.state, targets
 
-    def confirm(self, target_id=None, requester_id=None):
-        """The destination, asked for again right before a delivery. Without an id, the recommended one or None."""
+    def confirm(self, target_id=None, requester_id=None, *, gone='the_selected_tern_ai_session_is_disconnected'):
+        """The destination, asked for again right before a delivery. Without an id, the recommended one or None.
+        `gone` is what the user hears when it is not there any more."""
         if target_id == 'webhook' and self.webhook:
             return self.webhook_target()
         # A check that began before the user pressed Send says nothing about now, so this never joins one.
@@ -585,7 +634,7 @@ class AIBridge:
             raise HubError(504, msg('tern_did_not_answer_not_sent'))
         if target_id is None:
             return None
-        raise HubError(409, msg('tern_is_not_installed' if lookup.state == 'missing' else 'the_selected_tern_ai_session_is_disconnected'))
+        raise HubError(409, msg('tern_is_not_installed' if lookup.state == 'missing' else gone))
 
     def send(self, target, prompt, commit):
         """Deliver to a destination from `confirm`. The step that cannot be called back is made inside `commit()`, once

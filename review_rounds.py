@@ -9,6 +9,11 @@ send or to mark brings it back, and does nothing once any of that is different. 
 
 The store keeps the form older hubs read and write: `sent_copy`, with its receipt beside it in the record, is the newest entry
 that counts, and `previous_deliveries` holds the others. `deliveries` and `keep_deliveries` alone know that.
+
+A text question is a review whose name is `question:` and its id instead of an asset, and whose request has the kind 'question'.
+
+`draft` in a round is what somebody is writing and has not saved: {version, saved_at, answer}. A new request closes the round
+with it. Only the page gets it, through `draft_fields`; `public_review` leaves it out, because AI clients read that.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -17,6 +22,7 @@ import re
 # ASCII word edges, as in the page: a Korean particle may follow the number without a space.
 IMAGE_REF = re.compile(r'(?a:(?<![\w#])#([0-9]+)\b)')
 ANSWERED_STATUSES = ('approved', 'changes', 'hold')
+QUESTION = 'question:'
 LABELS = {
     'waiting': '새 요청, 답 기다림',
     'unsent': '답함, 아직 안 보냄',
@@ -27,10 +33,11 @@ LABELS = {
     'handled': '처리 끝',
     'closed': '새 요청이 와서 닫힘',
     'corrected': '고침, 다시 보내야 함',
+    'withdrawn': 'AI가 거둠',
 }
 DELIVERABLE = frozenset(('unsent', 'corrected'))
-FOLDED = frozenset(('sending', 'unknown', 'sent', 'acknowledged', 'handled', 'closed'))
-SENDABLE = DELIVERABLE | FOLDED - {'sending', 'closed'}
+FOLDED = frozenset(('sending', 'unknown', 'sent', 'acknowledged', 'handled', 'closed', 'withdrawn'))
+SENDABLE = DELIVERABLE | FOLDED - {'sending', 'closed', 'withdrawn'}
 RECEIPT_FIELDS = ('acknowledged_at', 'acknowledged_note', 'handled_at', 'handled_note')
 # Longer than the paste and Enter may take together (`ai_bridge.SEND_LIMIT` each).
 SENDING_LIMIT = timedelta(minutes=1)
@@ -176,9 +183,12 @@ def round_state(record):
         # A new request closed it. Only an answer the AI finished is more than that.
         state, when, note = delivery if delivery[0] == 'handled' else ('closed', archived, None)
     elif requested and not answered:
-        if not req.get('active'):
+        if req.get('withdrawn_at') and not req.get('dismissed_at'):
+            state, when, note = 'withdrawn', req['withdrawn_at'], req['withdrawn_reason']
+        elif not req.get('active'):
             return None
-        state, when = 'waiting', requested
+        else:
+            state, when = 'waiting', requested
     elif not answered and record.get('status') not in ANSWERED_STATUSES:
         return None
     elif not sent:
@@ -194,6 +204,11 @@ def round_state(record):
                 acknowledged_at=shown.get('acknowledged_at'), handled_at=shown.get('handled_at') if shown.get('handled_note') else None,
                 ai_note=note, guard=guard,
                 editable=state not in FOLDED, deliverable=state in DELIVERABLE)
+
+
+def inbox_state(info):
+    """Where the review with this `round_state` belongs in the lists, or None."""
+    return info and (info['state'] if info['state'] in ('waiting', 'withdrawn') else 'reviewed')
 
 
 def receipt(entry):
@@ -286,6 +301,26 @@ def decision(status, choice):
     return f'{kept} 정함' if status == 'approved' else f'{kept} 정하고 고치기'
 
 
+def is_question(record):
+    return record.get('review_request', {}).get('kind') == 'question'
+
+
+def question_fields(asset_id, request):
+    """What a list needs to know about a question besides its title, text and options. None for a picture review."""
+    if request.get('kind') != 'question':
+        return None
+    return dict(id=asset_id.removeprefix(QUESTION), **{key: request.get(key) for key in (
+        'category', 'multiple', 'cases', 'group', 'asker', 'requester_id', 'withdrawn_at', 'withdrawn_reason')})
+
+
+def answer_kind(choice, notes):
+    """How much an answer to a question says: the recommendation was left alone, left alone with words of his own, or
+    he chose himself. A press on the recommended option is a choice too."""
+    if not choice.get('used_precheck'):
+        return 'chosen'
+    return 'kept_with_note' if notes else 'kept'
+
+
 def request_files(request):
     """Read old rounds without rewriting the review store: a round may name a single file, and one stored before cards and
     preview had their own texts has one long caption, which is its description too."""
@@ -351,7 +386,31 @@ def attachment_snapshots(record, *, include_current=True):
             yield from attachment_snapshots(old)
 
 
+def without_draft(record):
+    return {key: value for key, value in record.items() if key != 'draft'}
+
+
+def draft_fields(record):
+    """What the page adds to `public_review`, where there is any: `draft`, of this round, and `last_draft`, what was being
+    written when a new request closed an earlier one, with the number of that round, until an answer came after it."""
+    last = None
+    if not answer_time(record):
+        for old in reversed(record.get('history', [])):
+            if old.get('kind') != 'round':
+                continue
+            if draft := old.get('draft'):
+                last = {**draft, 'round': old.get('round', 1)}
+            if last or answer_time(old):
+                break
+    return {key: draft for key, draft in (('draft', record.get('draft')), ('last_draft', last)) if draft}
+
+
+def page_review(record):
+    return {**public_review(record), **draft_fields(record)}
+
+
 def public_review(record):
+    record = without_draft(record)
     if not record:
         return record
     result = {**record, 'round_state': round_state(record)}
