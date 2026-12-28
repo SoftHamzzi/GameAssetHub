@@ -1,8 +1,9 @@
 import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live,
   errorText, message, joined, bound, labelNode, number, dateFormat} from './i18n.js';
 import {attachmentKinds} from './review-attachments.js';
+import {draftNote} from './review-drafts.js';
 import {optionRecommendation, requestPictures} from './review-round.js';
-import {answerOptions, decisionText, noteText} from './review-result.js';
+import {answerOptions, decisionText, noteText, questionAnswer} from './review-result.js';
 import {hubIcon, setIconButton} from './actions-menu.js';
 import {afar} from './touch.js';
 import {listTrouble, makeReviewQueue, queueRow} from './review-inbox.js';
@@ -13,6 +14,7 @@ const clients = {
   codex: ['Codex', '~/.codex/config.toml'], cursor: ['Cursor', '.cursor/mcp.json'],
 };
 const targetPreference = 'asset-hub-ai-target';
+const isQuestion = id => id.startsWith('question:');
 const deliveryTime = dateFormat({dateStyle: 'medium', timeStyle: 'short'});
 // Seconds until the AI sessions are asked for again after a check that brought no full answer.
 const retryWaits = [2, 5, 10, 20, 40, 60];
@@ -42,7 +44,7 @@ function rememberedTarget(choices, remembered, standing) {
    `review` is what the page does for it: enter, leave(restore), show(row), empty(message), selected. */
 export function makeAIDelivery({
   api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review,
-  beforeSend, countsChanged, openReviewPicture, currentPicture, hasDraft, onDismissed, onDelivered, onControls, mayChoose,
+  beforeSend, countsChanged, openReviewPicture, currentPicture, drafts, onDismissed, onDelivered, onControls, mayChoose,
 }) {
   // Until the library has opened its first file, a review opened on top would be closed again by it.
   let ready = false;
@@ -79,7 +81,7 @@ export function makeAIDelivery({
   const jsonCopy = $('settings-json-copy'), markdownText = $('settings-markdown'), settingsFeedback = $('settings-feedback');
 
   // 'inbox', 'delivery', or null outside the review mode.
-  let mode = null, shownDelivery = null, listedLate = '{}';
+  let mode = null, shownDelivery = null, shownDrafts = null, delivered = [], listedLate = '{}';
   let settingsRequest = 0;
   let revision = 0, deliveryRequest = 0, targetRequest = 0, targetsChecked = 0;
   let working = false, configs = {}, client = 'omp';
@@ -88,6 +90,10 @@ export function makeAIDelivery({
   let standing = false;
   // Checks in a row in which Tern left something open, and the wait for the next one.
   let missedChecks = 0, retryTimer;
+  // Whether Tern has named every open session, so that one it did not name is closed.
+  let allNamed = false;
+  // The sessions the user picked for answers to questions, each for one round: asked again, it may come from another one.
+  const picked = new Map(), destinations = new Set();
   const reading = {deliveries: connection.reader(), targets: connection.reader()};
   try { remembered = JSON.parse(preference(targetPreference) ?? 'null'); }
   catch { /* Ignore an invalid saved preference. */ }
@@ -100,7 +106,7 @@ export function makeAIDelivery({
 
   // The address keeps the mode and the request over a reload; what it had before stays behind it.
   function address() {
-    const asset = mode === 'inbox' && queue.chosen();
+    const asset = mode === 'inbox' && queue.link();
     const hash = !mode ? '' : mode === 'delivery' ? '#delivered' : asset ? `#inbox=${encodeURIComponent(asset)}` : '#inbox';
     history.replaceState(history.state, '', location.pathname + location.search + hash);
   }
@@ -116,10 +122,83 @@ export function makeAIDelivery({
 
   // The AI session a delivery goes to. The hub asks Tern about it again before it sends.
   const currentTarget = () => select.value;
+  const placeOf = ({asset_id: id, round, round_state: state}) => `${id} ${round ?? state.round}`;
+
+  /* Where one answer goes. This is the only place that decides it: what the page shows about it and what it sends both
+     come from here. `to` is '' when it has nowhere to go, and null when the page does not know who asked, so the hub
+     looks that up. `lost` says why the user has to choose. */
+  function recipient(row) {
+    if (!isQuestion(row.asset_id)) return {to: currentTarget(), lost: null};
+    const own = picked.get(placeOf(row)), {requester_id: requester = null, asker} = row.question ?? {}, to = own?.id ?? requester;
+    const target = choices.find(choice => choice.id === to);
+    return {to, own: Boolean(own) && to !== requester, asker, label: target?.label ?? own?.label,
+      lost: !to ? 'asker_unknown' : target || !allNamed ? null : own ? 'chosen_ai_is_gone' : 'asker_closed'};
+  }
+  // The answers by where they go, each way with the names of its `ids`.
+  function route(rows) {
+    const ways = new Map();
+    for (const row of rows) {
+      const goal = recipient(row);
+      if (ways.has(goal.to)) ways.get(goal.to).ids.push(row.asset_id); else ways.set(goal.to, {...goal, ids: [row.asset_id]});
+    }
+    return [...ways.values()];
+  }
+  const sendable = rows => rows.some(row => recipient(row).to !== '');
+
+  /* Where the answers to these questions go: one quiet line that opens the list of sessions. The list is open by itself
+     when nobody is there to answer. `rows` were asked together; one that was asked again may still go its own way. */
+  function destinationPicker(rows) {
+    const node = el('div', 'question-target');
+    const list = el('select'), line = button('', () => { list.hidden = false; list.focus(); }, 'question-target-line');
+    let shown;
+    list.hidden = true;
+    $attr(list, 'aria-label', $t('answer_destination'));
+    list.onchange = () => {
+      const target = choices.find(choice => choice.id === list.value), lost = rows.filter(row => recipient(row).lost);
+      // While some have nowhere to go, the choice is for those: the others keep their way.
+      for (const row of lost.length ? lost : rows) {
+        if (target) picked.set(placeOf(row), {id: target.id, label: target.label}); else picked.delete(placeOf(row));
+      }
+      paint();
+    };
+    function paint() {
+      const ways = route(rows), split = ways.length > 1, [{own, to}] = ways, {requester_id: requester, asker} = rows[0].question;
+      const lost = ways.filter(way => way.lost), going = ways.filter(way => !way.lost);
+      const home = requester && (own || !lost.length);
+      const next = JSON.stringify([choices.map(({id, label, session, tab}) => [id, label, session, tab]), home, split]);
+      if (next !== shown) {
+        shown = next;
+        list.replaceChildren(
+          $option('', !home ? $t('choose_an_ai_session') : asker && !split ? $t('the_session_that_asked', {p1: asker}) : $t('the_ai_that_asked')),
+          ...choices.filter(target => split || target.id !== requester).map(target =>
+            $option(target.id, [target.label, target.session, target.tab].filter(Boolean).join(' · '))));
+      }
+      // With several of them none is the picked one, so each can be picked for all. One that is gone is not in the list.
+      if (split || own && lost.length) list.selectedIndex = -1; else list.value = own ? to : '';
+      if (lost.length) list.hidden = false;
+      node.toggleAttribute('data-lost', lost.length > 0);
+      const named = way => (split || way.own ? way.label : null) ?? way.asker;
+      const parts = [...new Set(lost.map(way => way.lost))].map(key => $t(key));
+      if (going.length) {
+        parts.push(!split && !named(going[0]) ? $t('goes_to_asker') : $t('goes_to', {p1: going.map(way => named(way) ?? $t('the_ai_that_asked')).join(', ')}));
+      }
+      $text(line, joined(parts, ' '));
+    }
+    node.append(line, list);
+    paint();
+    destinations.add({node, paint, shown: false});
+    return node;
+  }
+  function paintDestinations() {
+    for (const picker of destinations) {
+      if (picker.node.isConnected) { picker.shown = true; picker.paint(); }
+      else if (picker.shown) destinations.delete(picker);
+    }
+  }
 
   async function postReview(body) {
     let counts;
-    const saved = await api('/api/review', jsonPost(body), headers => { counts = {
+    const saved = await api('/api/review', jsonPost({...body, project: drafts.project()}), headers => { counts = {
       unsent_count: Number(headers.get('X-Asset-Hub-Unsent-Count')),
       badge_count: Number(headers.get('X-Asset-Hub-Badge-Count')),
     }; });
@@ -144,70 +223,95 @@ export function makeAIDelivery({
   }
 
   // `sent` words a success. Resolves to {text, failed, result}.
-  async function deliver(guards, targetId, sent) {
+  async function deliverTo(targetId, guards, sent) {
     const {result, text} = await ask(guards, targetId ? {target_id: targetId} : {});
     if (!result) return {text, failed: true};
-    return {result, failed: !result.sent_count, text: result.sent_count ? sent(result)
-      : result.mode === 'unknown' ? joined([message(result.problem), $t('look_then_send_again')], ' ')
-      : result.mode === 'no_target' ? $t('saved_but_no_ai_session_is_available')
-      : $t('this_reviews_status_has_changed')};
+    // Answers to questions may go to several sessions in one request. What did not arrive is said beside what did.
+    const parts = result.deliveries ?? [], missed = parts.filter(part => part.sent_count < part.asset_ids.length);
+    const label = result.target_label ?? [...new Set(parts.filter(part => part.sent_count).map(part => part.target_label))].join(', ');
+    const words = result.sent_count ? [sent({...result, target_label: label})] : [];
+    if (result.sent_count && missed.length) {
+      words.push($t('answers_not_sent', {p1: missed.reduce((sum, part) => sum + part.asset_ids.length - part.sent_count, 0)}));
+    }
+    if (parts.length > 1) words.push(...missed.filter(part => part.problem).map(part => message(part.problem)));
+    if (result.mode === 'unknown') words.push(message(result.problem));
+    if (result.mode === 'unknown' || missed.some(part => part.mode === 'unknown')) words.push($t('look_then_send_again'));
+    if (result.mode === 'no_target') words.push($t(parts.length ? 'pick_where_to_send' : 'saved_but_no_ai_session_is_available'));
+    return {result, failed: !result.sent_count || missed.length > 0,
+      text: words.length ? joined(words, ' ') : $t('this_reviews_status_has_changed')};
+  }
+
+  // `ways` is the route as it was at the click: a check that comes in on the way can change the list of sessions. Answers
+  // without a session stay where they are.
+  async function deliver(guards, ways, sent) {
+    const done = [];
+    for (const {to, ids} of ways) {
+      const part = Object.fromEntries(ids.filter(id => Object.hasOwn(guards, id)).map(id => [id, guards[id]]));
+      if (to !== '' && Object.keys(part).length) done.push(await deliverTo(to, part, sent));
+    }
+    const left = ways.filter(({to}) => to === '').flatMap(({ids}) => ids).filter(id => Object.hasOwn(guards, id)).length;
+    if (left) done.push({failed: true, text: done.length ? $t('answers_not_sent', {p1: left}) : $t('saved_but_no_ai_session_is_available'), result: null});
+    if (done.length === 1) return done[0];
+    const results = done.map(item => item.result).filter(Boolean);
+    return {failed: done.some(item => item.failed), text: joined(done.map(item => item.text), ' '),
+      result: results.length ? {sent_count: results.reduce((sum, result) => sum + result.sent_count, 0),
+        mode: results.some(result => result.mode === 'unknown') ? 'unknown' : 'split'} : null};
   }
 
   // Shows what the hub has on record now. When that fails, the page looks again by itself.
   const showRecord = result => onDelivered(Boolean(result?.sent_count || result?.mode === 'unknown')).catch(() => {});
 
-  // One path for Save and Save and deliver. `save` stores the form; it is null when nothing is unsaved
-  // and the stored answer, `stored`, only needs delivering. `line` is where the form reports.
-  async function submitReview({assetId, name, andSend, save, stored, line}) {
+  /* One path for Save and Save and deliver. `save` stores the form; it is null when nothing is unsaved. `guards` names
+     what goes out, given what `save` stored, and `sent` words it. `line` is where the form reports. `finished` is false
+     while the same screen has more to answer. Resolves to {text, failed}. */
+  async function submitReview({rows, andSend, save, guards, sent, line, savedText, finished = true}) {
     if (working) return;
-    // The session chosen at the click. A check that comes in while the answer is saved can change the list.
-    const targetId = currentTarget();
+    const ids = rows.map(row => row.asset_id), ways = route(rows);
     working = true; controls();
-    let saved = null, asked = false, ok = false, outcome;
+    let saved = null, asked = false, ok = false, outcome = savedText, wrong = false;
     try {
       await beforeSend();
       if (save) saved = await save();
       if (andSend) {
         feedback($t('delivering_saved_review'), false, line());
         asked = true;
-        const {result, text, failed} = await deliver({[assetId]: (saved?.round_state ?? stored).guard}, targetId,
-          sent => $t('sent_the_review_for_to', {p1: sent.target_label, p2: name}));
+        const {result, text, failed} = await deliver(guards(saved), ways, sent);
         outcome = saved?.warning ? joined([text, message(saved.warning)], '\n') : text;
-        const error = failed || Boolean(saved?.warning);
+        const error = wrong = failed || Boolean(saved?.warning);
         feedback(outcome, error, line());
         if (mode) { feedback(outcome, error); notify(outcome, error); }
         await showRecord(result);
         // The form was painted again, and the line in it with it.
         const near = line();
         if (near) { $text(near, outcome); near.dataset.error = error; }
-        if (!result || ['unknown', 'changed'].includes(result.mode)) return;
-      }
-      ok = true;
+        ok = Boolean(result) && !['unknown', 'changed'].includes(result.mode);
+      } else ok = true;
     } catch (error) {
+      wrong = true; outcome = errorText(error);
       feedback(errorText(error), true, line());
       // A stored answer paints its form again, and the line above goes with it.
       if (mode) { feedback(errorText(error), true); notify(errorText(error), true); }
     } finally {
       // Whatever became of a delivery, the list shows what the hub has on record.
-      try { if (mode === 'inbox' && (ok || saved || asked)) await advance(assetId, ok, outcome); }
+      try { if (mode === 'inbox' && (ok || saved || asked || ids.some(isQuestion))) await advance(ids, ok && finished, outcome); }
       finally { working = false; controls(); }
     }
+    return {text: outcome, failed: wrong};
   }
 
   // Once nothing waits any more, the message says so.
-  async function advance(assetId, ok, outcome) {
-    const done = ok && queue.chosen() === assetId && !hasDraft(assetId);
+  async function advance(ids, ok, outcome) {
+    const done = ok && queue.shows(ids[0]) && !ids.some(drafts.writing);
     if (!await queue.loadList({answered: done})) return;
-    const text = joined([outcome ?? $t('review_saved'), $t('all_requests_answered')], ' ');
+    const text = joined([outcome, $t('all_requests_answered')], ' ');
     feedback(text); notify(text);
   }
 
   const queue = makeReviewQueue({
-    api, reading: connection.reader(), jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, hasDraft, statuses,
-    ask, deliver, showRecord,
-    getTarget: currentTarget,
+    api, reading: connection.reader(), jsonPost, el, button, pressed, fileURL, copy, beforeSend, onDismissed, drafts, statuses,
+    ask, route, deliver, showRecord, sendable,
     isOpen: () => mode === 'inbox', mayChoose,
-    onChoose(row) { showing(true); address(); review.show(row); },
+    onChoose(row, first) { showing(true); address(); review.show(row, first); },
     onEmpty(text) { showing(false); address(); review.empty(text); },
     onCounts: data => setCounts(data),
     feedback, showCopyPreview,
@@ -233,12 +337,19 @@ export function makeAIDelivery({
     if (mode === 'delivery' && !working && JSON.stringify(late) !== listedLate) loadDeliveries();
   }
 
+  // An answer that is late is only known by its guard, which begins with its round.
+  const lateRows = () => Object.entries(late).map(([id, guard]) => ({asset_id: id, round: guard.split('/')[0]}));
+
   function controls() {
     main.disabled = working || !ready;
     select.disabled = working || !choices.length;
-    for (const item of [overdueSend, ...cards.querySelectorAll('.queue-send')]) item.disabled = working || !select.value;
+    overdueSend.disabled = working || !sendable(lateRows());
+    for (const item of cards.querySelectorAll('.queue-send')) {
+      item.disabled = working || !sendable(delivered.filter(row => row.asset_id === item.closest('.queue-row').dataset.asset));
+    }
     for (const item of [...modeTabs.children, ...cards.querySelectorAll('.queue-mark')]) item.disabled = working;
     queue.updateControls();
+    paintDestinations();
     onControls();
   }
 
@@ -255,7 +366,7 @@ export function makeAIDelivery({
     inboxPanelEl.hidden = mode !== 'inbox';
     deliveryPanelEl.hidden = mode !== 'delivery';
     $('inbox-actions').hidden = mode !== 'inbox';
-    queue.cancel(); deliveryRequest++; reading.deliveries.settle(); shownDelivery = null;
+    queue.cancel(); deliveryRequest++; reading.deliveries.settle(); shownDelivery = shownDrafts = null;
     $text($('pending-feedback'), '');
     address();
     if (mode === 'inbox') queue.loadList();
@@ -371,7 +482,7 @@ export function makeAIDelivery({
       }));
       shownTargets = shown;
     }
-    choices = next;
+    choices = next; allNamed = !partial && data.tern !== 'missing';
     select.value = selected?.id ?? '';
     // Tern has now told what the user chose, so the choice can be found again under another id.
     if (standing && selected && !selected.unknown && !remembered.identity) remember(selected);
@@ -454,9 +565,23 @@ export function makeAIDelivery({
     const time = el('time', '', deliveryTime.format(when));
     time.dateTime = row.sent_at;
     state.append(statusDot, labelNode($live(() => `${bound(statusDot, 'title')} · `)), time);
-    const name = el('strong', '', row.path); $prop(name, 'title', row.asset_id); head.append(name, state);
+    const name = el('strong', '', row.question ? row.name : row.path); $prop(name, 'title', row.asset_id); head.append(name, state);
     card.append(head, receipts(row));
     const choice = row.choice, files = row.request_files;
+    const notes = el('div', 'draft-notes');
+    shownDrafts = {row, node: notes, painted: ''};
+    paintShownDrafts();
+    if (row.question) {
+      state.replaceChildren(time);
+      const answer = el('p', 'handoff-notes');
+      answer.append(el('strong', '', questionAnswer(choice, row.note)));
+      card.append(answer);
+      if (row.note) card.append(el('p', 'handoff-notes', row.note));
+      card.append(notes);
+      if (row.request_summary) card.append(el('p', 'question-body', row.request_summary));
+      if (row.resend) card.append(destinationPicker([row]));
+      return card;
+    }
     const view = requestPictures({el, button, fileURL, current: currentPicture,
       open: (path, words) => openReviewPicture(row.asset_id, files[0]?.path, path, words)}, files);
     const request = view.request({summary: row.request_summary, question: choice?.question});
@@ -494,9 +619,37 @@ export function makeAIDelivery({
       }
       card.append(list);
     }
+    card.append(notes);
     return card;
   }
 
+  // What was written for this answer or for a round before it, and did not go into the answer. Another device may have been
+  // writing when it went out.
+  const leftovers = row => drafts.all(row.asset_id).filter(draft => (draft.requested_at ?? '') <= (row.requested_at ?? ''));
+  // They stand in the open delivery, and only they are drawn again when another device hands one in.
+  function paintShownDrafts() {
+    const {row, node, painted} = shownDrafts, left = leftovers(row), next = JSON.stringify(left);
+    if (next === painted) return;
+    shownDrafts.painted = next;
+    const isOwn = draft => draft.requested_at === row.requested_at;
+    const note = draft => draftNote({el}, $t(isOwn(draft) ? 'your_draft' : 'draft_last_time'), draft,
+      button($t('draft_delete'), () => drafts.remove(row.asset_id, draft)));
+    const notes = left.filter(isOwn).map(note), before = left.filter(draft => !isOwn(draft)).map(note);
+    if (before.length) {
+      const fold = el('details', 'question-fold'), texts = el('div', 'question-cases');
+      fold.open = Boolean(node.querySelector('details')?.open);
+      texts.append(...before);
+      fold.append(el('summary', '', $t('draft_last_time')), texts);
+      notes.push(fold);
+    }
+    node.replaceChildren(...notes);
+    node.hidden = !notes.length;
+  }
+  function paintDrafts() {
+    queue.paintDrafts();
+    if (shownDrafts) paintShownDrafts();
+    for (const [index, node] of [...cards.children].entries()) node.querySelector('.queue-draft').hidden = !leftovers(delivered[index]).length;
+  }
   const deliveryKey = row => JSON.stringify([row.asset_id, row.round, row.answer_version]);
   function showDelivery(row) {
     shownDelivery = deliveryKey(row);
@@ -504,11 +657,11 @@ export function makeAIDelivery({
     sentAnswer.replaceChildren(reviewCard(row));
     sentAnswer.scrollTop = 0;
     showing(true);
-    review.show(row);
+    review.show({...row, members: [row]});
   }
 
   function deliveryRow(row) {
-    const name = row.path.split('/').at(-1), actions = [];
+    const name = row.question ? row.name : row.path.split('/').at(-1), actions = [];
     if (row.resend) actions.push(setIconButton(button('', () => resend(row), 'quiet queue-send'), 'repeat', $t('send_again')));
     if (row.resend && row.receipt.state === 'unknown') {
       actions.push(setIconButton(button('', async () => {
@@ -517,8 +670,9 @@ export function makeAIDelivery({
       }, 'quiet queue-mark'), 'check', $t('mark_as_delivered')));
     }
     const node = queueRow({el, button, pressed, fileURL}, {id: row.asset_id, name, path: row.path,
-      picture: row.request_files[0]?.path, line: row.choice?.question || row.request_summary,
-      state: decisionText(row.status, row.choice?.options ?? [], row.choice?.picked ?? [], statuses), at: row.sent_at,
+      picture: row.request_files[0]?.path, question: row.question, line: row.question?.category ?? (row.choice?.question || row.request_summary),
+      state: row.question ? questionAnswer(row.choice, row.note)
+        : decisionText(row.status, row.choice?.options ?? [], row.choice?.picked ?? [], statuses), at: row.sent_at,
       receipt: $t(row.receipt.marked ? 'marked_delivered_by_you' : receiptText[row.receipt.state]), chosen: deliveryKey(row) === shownDelivery, choose: () => showDelivery(row), actions});
     node.dataset.delivery = deliveryKey(row);
     node.dataset.receipt = row.receipt.state;
@@ -532,7 +686,7 @@ export function makeAIDelivery({
     listedLate = JSON.stringify(late);
     if (!cards.children.length && !reading.deliveries.trying()) $text(deliveryCount, $t('loading_delivery_history'));
     try {
-      const data = await api('/api/review-deliveries', {signal: AbortSignal.timeout(10000)});
+      const since = performance.now(), data = await api('/api/review-deliveries', {signal: AbortSignal.timeout(10000)});
       if (!current()) return;
       reading.deliveries.settle();
       deliveryRetry.hidden = true;
@@ -540,7 +694,10 @@ export function makeAIDelivery({
       listedLate = JSON.stringify(data.overdue);
       setCounts(data, expected);
       const rows = data.reviews;
+      for (const row of rows) drafts.learn(row.asset_id, row.drafts, since);
+      delivered = rows;
       cards.replaceChildren(...rows.map(deliveryRow));
+      paintDrafts();
       $text(deliveryCount, rows.length ? $t('delivered', {p1: rows.length}) : '');
       controls();
       const shown = rows.find(row => deliveryKey(row) === shownDelivery);
@@ -594,13 +751,13 @@ export function makeAIDelivery({
 
   // One answer, or all that the badge counted when the user pressed the button.
   async function resend(row = null) {
-    const guards = row ? {[row.asset_id]: row.guard} : late, targetId = currentTarget();
+    const guards = row ? {[row.asset_id]: row.guard} : late, ways = route(row ? [row] : lateRows());
     if (working || !Object.keys(guards).length) return;
     working = true; controls();
     feedback($t('resending_review'));
     try {
       await beforeSend();
-      const {result, text, failed} = await deliver(guards, targetId, sent => row ? $t('review_sent_again_to', {p1: sent.target_label})
+      const {result, text, failed} = await deliver(guards, ways, sent => row ? $t('review_sent_again_to', {p1: sent.target_label})
         : $t('unconfirmed_answers_sent_again', {p1: sent.target_label, p2: sent.sent_count}));
       feedback(text, failed);
       await showRecord(result);
@@ -637,7 +794,8 @@ export function makeAIDelivery({
   };
   controls();
   return {setCounts, open, close, ready() { ready = true; controls(); }, revision: () => revision, showPreview, postReview, submitReview, ensureTargets,
-    working: () => working, hasTarget: () => Boolean(currentTarget()), paintDrafts: queue.paintDrafts,
+    destinationPicker, dismiss: queue.dismiss,
+    working: () => working, hasTarget: () => Boolean(currentTarget()), paintDrafts,
     delivered: () => mode === 'delivery',
     // Another window or the AI changed the reviews: the open list follows.
     refreshList: () => !mode || working ? null : mode === 'inbox' ? queue.loadList() : loadDeliveries()};

@@ -12,8 +12,9 @@ that counts, and `previous_deliveries` holds the others. `deliveries` and `keep_
 
 A text question is a review whose name is `question:` and its id instead of an asset, and whose request has the kind 'question'.
 
-`draft` in a round is what somebody is writing and has not saved: {version, saved_at, answer}. A new request closes the round
-with it. Only the page gets it, through `draft_fields`; `public_review` leaves it out, because AI clients read that.
+`drafts` of a review is what somebody is writing and has not saved, each for the round and the answer it names. Rounds come and
+go without touching it: `change_drafts` alone puts a draft in or takes one out, and takes out only what it is told by name.
+Only the page gets them, through `page_drafts`; `public_review` leaves them out, because AI clients read that.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -386,31 +387,51 @@ def attachment_snapshots(record, *, include_current=True):
             yield from attachment_snapshots(old)
 
 
-def without_draft(record):
-    return {key: value for key, value in record.items() if key != 'draft'}
+def without_drafts(record):
+    return {key: value for key, value in record.items() if key != 'drafts'}
 
 
-def draft_fields(record):
-    """What the page adds to `public_review`, where there is any: `draft`, of this round, and `last_draft`, what was being
-    written when a new request closed an earlier one, with the number of that round, until an answer came after it."""
-    last = None
-    if not answer_time(record):
-        for old in reversed(record.get('history', [])):
-            if old.get('kind') != 'round':
-                continue
-            if draft := old.get('draft'):
-                last = {**draft, 'round': old.get('round', 1)}
-            if last or answer_time(old):
-                break
-    return {key: draft for key, draft in (('draft', record.get('draft')), ('last_draft', last)) if draft}
+def drafts_of(record):
+    """Every draft of a review, whatever round it was written for."""
+    # An AI client that still runs the code of an older hub closes a round with everything that is in it.
+    return [draft for item in (record, *record.get('history', ())) for draft in item.get('drafts', ())]
+
+
+def change_drafts(record, gone, draft=None):
+    """The one place where a draft comes or goes. `gone` names the ones to take out, each with the `seq` the user saw: one
+    that was written on since stays. `draft` takes the place of an older one with its key. Returns whether anything changed.
+    """
+    before = drafts_of(record)
+    after = [item for item in before if item['seq'] > gone.get(item['key'], 0)]
+    if draft and not any(item['key'] == draft['key'] and item['seq'] >= draft['seq'] for item in after):
+        after = [*(item for item in after if item['key'] != draft['key']), draft]
+    if after == before:
+        return False
+    for item in (record, *record.get('history', ())):
+        item.pop('drafts', None)
+    if after:
+        record['drafts'] = after
+    return True
+
+
+def drafts_follow(record, answered):
+    """An attachment made a new version of the answer from `answered`. The drafts that change this answer go with it."""
+    if answered and 'drafts' in record:
+        record['drafts'] = [{**draft, 'answered_at': answer_time(record)} if draft['answered_at'] == answered else draft
+                            for draft in record['drafts']]
+
+
+def page_drafts(record):
+    """What the page adds to `public_review`, where there is any."""
+    return {'drafts': drafts} if (drafts := drafts_of(record)) else {}
 
 
 def page_review(record):
-    return {**public_review(record), **draft_fields(record)}
+    return {**public_review(record), **page_drafts(record)}
 
 
 def public_review(record):
-    record = without_draft(record)
+    record = without_drafts(record)
     if not record:
         return record
     result = {**record, 'round_state': round_state(record)}

@@ -194,12 +194,13 @@ class PhonePageTests(PhoneCase, HTTPFixture):
         self.tailscale.write(serve=proxied((443, self.here)))
         self.turn(True)
         at = dict(asset_id='question:steps', base_requested_at=row['requested_at'], base_updated_at=None)
-        saved = self.request('/api/review/draft', 'POST', dict(at, version='1', draft=dict(notes='F')), AFAR)[0]
-        self.assertTrue(saved['saved'])
+        draft = dict(project=self.server.hub.identity, asset_id='question:steps', key='phone', seq=1, at=1, requested_at=row['requested_at'], answered_at=None,
+                     answer=dict(notes='F'), label='', used={})
+        self.assertEqual(len(self.request('/api/review/draft', 'POST', draft, AFAR)[0]['drafts']), 1)
         self.request('/api/review-inbox', 'POST', dict(questions=[{**asked, 'id': 'more'}]), AFAR, expected=403)
-        self.request('/api/review', 'POST', dict(at, picked=['A'], drafts=['1']), AFAR)
+        self.post_review(dict(at, picked=['A'], drafts={'phone': 1}), AFAR)
         record = self.request('/api/review?id=question:steps', headers=AFAR)[0]
-        self.assertEqual((record['round_state']['state'], 'draft' in record), ('unsent', False))
+        self.assertEqual((record['round_state']['state'], 'drafts' in record), ('unsent', False))
 
     def test_an_address_opened_to_the_internet_is_refused_and_never_offered(self):
         self.tailscale.write(serve=proxied((443, self.here)))
@@ -360,7 +361,7 @@ class PhonePageTests(PhoneCase, HTTPFixture):
             self.assertIn(path, listed - FROM_AFAR['POST'])
         fixture(self.root, f'{BETA}/Beta.obj', b'v 0 0 0\n')
         beta = next(asset['id'] for asset in self.request('/api/assets', headers=AFAR)[0]['assets'] if 'Beta' in asset['id'])
-        self.assertEqual(self.request('/api/review', 'POST', {'asset_id': beta, 'status': 'hold', 'notes': 'Later.'}, AFAR)[0]['status'], 'hold')
+        self.assertEqual(self.post_review({'asset_id': beta, 'status': 'hold', 'notes': 'Later.'}, AFAR)[0]['status'], 'hold')
         self.request('/api/collections', 'POST', {'op': 'create', 'name': 'Mine'}, AFAR)
         self.assertIn(b'<html data-afar ', self.request(APP_PATH, headers=AFAR)[0])
         self.assertNotIn(b'data-afar', self.request(APP_PATH)[0])
@@ -834,6 +835,45 @@ class TouchTests(PhoneCase, HTTPFixture):
         again.goto(f'http://{NAME}{APP_PATH}')
         again.locator('.queue-open', has_text='Which one?').tap()
         self.until(again, "document.querySelector('#review-panel .review-text textarea')?.value === 'Smaller handle, please.'")
+
+    def test_a_question_fits_every_size_and_its_draft_survives_the_system_closing_the_app(self):
+        self.server.hub.ask_questions([{
+            'id': f'lid-{index}', 'category': 'Sound', 'question': f'Open the lid by hand ({index})?', 'summary': 'The turntable has a lid.',
+            'options': [{'key': 'a', 'label': 'By hand', 'good': 'Feels like the real one', 'bad': 'One more step'}, {'key': 'b', 'label': 'No lid'}],
+            'recommended': 'a', 'cases': [{'game': 'Some game', 'does': 'Opens it', 'fails': 'Takes long', 'url': 'https://example.com/x'}]}
+            for index in (1, 2)], requester_id='21', group_title='Turntable')
+        self.server.hub.ask_questions([{'id': 'alone', 'category': 'Sound', 'question': 'Any sound?', 'summary': 'None yet.',
+                                        'options': [{'key': 'a', 'label': 'Yes'}, {'key': 'b', 'label': 'No'}], 'recommended': 'a'}], requester_id='21')
+        for size in SIZES:
+            with self.subTest(size=size):
+                page = self.open(size=size)
+                page.locator('.queue-open', has_text='Turntable').tap()
+                page.locator('.question-row[open] .question-fold summary').first.tap()
+                self.fits(page, size)
+                self.assertTrue(page.locator('.question-row[open]').get_by_role('radio', name='By hand').is_checked())
+                page = self.open(size=size)
+                page.locator('.queue-open', has_text='Any sound?').tap()
+                page.locator('.question-title', has_text='Any sound?').wait_for()
+                self.fits(page, f'{size}, one question')
+                self.assertEqual(self.problems, [])
+        # A sent one is named by its category at the top, like one that waits.
+        hub, alone = self.server.hub, 'question:alone'
+        hub.save_review({'project': hub.identity, 'asset_id': alone, 'picked': ['b'], 'base_requested_at': hub.reviews()[alone]['review_request']['requested_at'], 'base_updated_at': None})
+        hub.ai_send({'review_versions': {alone: self.get('/api/review', id=alone)['round_state']['guard']}, 'mark_sent': True})
+        page = self.open()
+        page.locator('#ai-tab-delivery').tap()
+        page.locator('#pending-cards .queue-open', has_text='Any sound?').tap()
+        page.locator('.sent-answer-head strong', has_text='Any sound?').wait_for()
+        self.assertEqual((page.locator('#touch-title').inner_text(), self.problems), ('Sound', []))
+        page = self.open()
+        page.locator('.queue-open', has_text='Turntable').tap()
+        page.locator('.question-row[open]').get_by_role('button', name='Answer and next').tap()
+        page.locator('.question-row[open]', has_text='(2)').get_by_role('textbox').fill('Only with two hands.')
+        again = page.context.new_page()
+        page.close()
+        again.goto(f'http://{NAME}{APP_PATH}')
+        again.locator('.queue-open', has_text='Turntable').tap()
+        self.until(again, "document.querySelector('.question-row[open] textarea')?.value === 'Only with two hands.'")
 
     def test_the_app_can_be_installed_and_says_so_when_the_pc_is_off(self):
         page = self.open()

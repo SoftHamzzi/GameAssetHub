@@ -218,7 +218,7 @@ class NotifyCase(PhoneCase, HTTPFixture):
         self.addCleanup(change.stop)
 
     def answer(self, asset):
-        self.request('/api/review', 'POST', {'asset_id': asset, 'status': 'approved', 'notes': ''})
+        self.post_review({'asset_id': asset, 'status': 'approved', 'notes': ''})
 
     def ask(self, *assets, **more):
         return self.request('/api/review-inbox', 'POST', {'items': [{'asset_id': asset, 'summary': 'Secret lantern', **more} for asset in assets or [self.alpha]]})[0]
@@ -1241,7 +1241,7 @@ class PageTests(NotifyCase):
         site = f'http://127.0.0.1:{self.server.server_port}'
         tools.send('ServiceWorker.deliverPushMessage', {'origin': site, 'registrationId': versions[0]['registrationId'], 'data': ''})
         shown = 'registration.getNotifications().then(list => list.map(item => item.title))'
-        self.until(lambda: worker.evaluate(shown) == ['Review requests'])
+        self.until(lambda: worker.evaluate(shown) == ['Waiting for your answer'])
         # On the files, then with a request open: both times the tap ends at the list.
         page.locator('#touch-nav [data-screen=files]').click()
         tap = '''async () => {

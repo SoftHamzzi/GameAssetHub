@@ -8,11 +8,13 @@ import {hubIcon, makeActions, setIconButton} from './actions-menu.js';
 import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
-import {choiceDraft, choiceFields, choiceInput, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
+import {choiceDraft, choiceFields, choiceInput, draftAnswer, draftFields, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
 import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 import {isPlaying, lockRound, markPlaying, optionRecommendation, paintPictureNotes, requestPictures, requestRow, requestWords, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
-import {answerOptions, reviewResult, settleResult} from './review-result.js';
+import {answerOptions, decisionText, reviewResult, settleResult} from './review-result.js';
+import {draftNotes, draftWords, makeDrafts} from './review-drafts.js';
+import {categoriesOf, makeQuestions} from './question-form.js';
 import {makeUpdates} from './updates.js';
 import {makePlugins} from './plugins.js';
 import {makePluginSettings} from './plugin-settings.js';
@@ -36,7 +38,7 @@ const kinds = {'': $t('all'), model: '3D', effect: $t('effects'), image: $t('ima
 const filters = {stages: new Set(), reviews: new Set(), kind: '', category: '', starred: false, members: null};
 const defaultFilter = {query: '', category: '', status: '', type: '', sort: 'mtime-desc', starred: false, folder: '', stages: [], scope: 'current'};
 const delivery = {zip: 'export-zip', duplicates: 'find-duplicates', contact: 'contact-sheet'};
-const drafts = new Map(), modelDetails = new Map();
+const modelDetails = new Map();
 const roundEdits = new Map();
 // Attachments as they were at the last save, for assets whose attachments changed since.
 const attachmentsAtSave = new Map();
@@ -44,23 +46,6 @@ const attachmentsAtSave = new Map();
 let reviewForm = null;
 // What the screen showed before the review mode, while it is on.
 let reviewing = null;
-// Unsaved answers outlive a reload of this tab, and on a phone the app being closed in the background.
-const unsavedStore = touch.matches ? localStorage : sessionStorage;
-const unsavedKey = 'asset-hub-review-drafts', unsavedMaps = {drafts, roundEdits, attachmentsAtSave};
-try {
-  for (const [name, entries] of Object.entries(JSON.parse(unsavedStore.getItem(unsavedKey)) ?? {})) {
-    for (const [id, value] of entries) unsavedMaps[name].set(id, value);
-  }
-} catch { /* Tab storage is optional. */ }
-function keepUnsaved() {
-  try {
-    if (!drafts.size) unsavedStore.removeItem(unsavedKey);
-    else unsavedStore.setItem(unsavedKey, JSON.stringify(Object.fromEntries(
-      Object.entries(unsavedMaps).map(([name, map]) => [name, [...map]]))));
-  } catch { /* Tab storage is optional. */ }
-}
-window.addEventListener('pagehide', keepUnsaved);
-document.addEventListener('visibilitychange', () => { if (document.hidden) keepUnsaved(); });
 let assets = [], assetById = new Map(), collection;
 let selectedId = null, detail = null, selectedFile = null, selectedFolder = null, detailSeq = 0, detailRead;
 let catalogSeq = 0, catalogReading = false, signature, polling = false, uploadActive = false, reviewWrite;
@@ -248,7 +233,7 @@ const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, n
   },
   onRemoved(id, number) {
     if (detail?.id !== id) return;
-    if (drafts.has(id)) dropChoiceRef($('review-panel'), number);
+    if (drafts.writing(id)) dropChoiceRef($('review-panel'), number);
     else inspector.updateReview(detail);
   },
   change: changeAttachments, owner: () => {
@@ -516,8 +501,19 @@ const reviewMode = {
     layout({left: 'open', right: 'open', center: 'split'});
   },
   // Opening a request plays nothing, even right after another sound.
-  async show(row) {
+  async show(row, first) {
     requestRead?.abort();
+    if (row.question) {
+      const shown = workspace.dataset.kind === 'question' && questions.shows(row.key);
+      workspace.dataset.kind = 'question';
+      audio.pause();
+      mobile.caption(categoriesOf(row) || row.name);
+      if (!shown) { $('review-strip').replaceChildren(); showEntry(null, null, browser.current(), row.asset_id); }
+      // A sent answer is on its own card.
+      if (!aiDelivery.delivered()) { aiDelivery.ensureTargets(); await questions.show(row, first); }
+      return;
+    }
+    leaveQuestion();
     const {signal} = requestRead = new AbortController(), path = row.request_files[0]?.path ?? row.preview_file;
     audio.pause();
     mobile.caption(row.name ?? row.path.split('/').at(-1));
@@ -530,6 +526,7 @@ const reviewMode = {
     if (!signal.aborted) await showEntry(file ?? null, null, browser.current(), row.asset_id);
   },
   empty(text) {
+    leaveQuestion();
     $text($('review-empty'), text);
     $('review-strip').replaceChildren();
     mobile.emptied();
@@ -538,6 +535,7 @@ const reviewMode = {
   async leave(restore) {
     const before = reviewing;
     reviewing = null;
+    leaveQuestion();
     delete workspace.dataset.mode; delete workspace.dataset.review;
     mobile.left();
     layout(before.sides);
@@ -552,6 +550,15 @@ const reviewMode = {
     stage.setView(before.view); scroll();
   },
 };
+
+function leaveQuestion() { delete workspace.dataset.kind; questions.leave(); }
+async function openQuestionPicture(files, path) {
+  try {
+    const read = await Promise.all(files.map(file => readPicture(file.path)));
+    // Nothing drawn on it could go anywhere, so it has no owner.
+    studio.open(read, read.find(file => file.path === path), null);
+  } catch (error) { notify(errorText(error), true); }
+}
 
 function inspectorPictures(data) {
   return files => requestPictures({el, button, fileURL, current: currentPicture,
@@ -682,7 +689,7 @@ async function showEntry(file, folder, local, assetId) {
     const id = selectedId, writing = reviewWrite;
     pending = (async () => {
       if (writing) await writing;
-      return api('/api/asset?' + new URLSearchParams({id}));
+      return readAsset(id);
     })();
     if (file?.asset_id === id) {
       modelDetails.set(id, pending);
@@ -702,6 +709,12 @@ async function showEntry(file, folder, local, assetId) {
   }, () => {});
   await detailRead;
   if (seq === detailSeq) detailRead = null;
+}
+// One asset with its review, and since when that review is known.
+async function readAsset(id) {
+  const since = performance.now(), data = await api('/api/asset?' + new URLSearchParams({id}));
+  drafts.learn(id, data.review.drafts, since);
+  return data;
 }
 const fileStamp = file => file && `${file.path}\0${file.version}\0${file.size}`;
 const folderStamp = folder => folder && JSON.stringify([folder.file_count, folder.folder_count, folder.sidecar]);
@@ -742,7 +755,7 @@ async function refreshSelection() {
   let file = folder ? folder.hero : selectedFile && browser.file(selectedFile.path);
   // A review picture can be on show from outside the current listing.
   if (!folder && selectedFile) file ??= await readPicture(selectedFile.path).catch(() => null);
-  const data = assetById.has(id) ? await api('/api/asset?' + new URLSearchParams({id})).catch(() => null) : null;
+  const data = assetById.has(id) ? await readAsset(id).catch(() => null) : null;
   if (seq !== detailSeq || !folder && selectedFile && !file) return;
   // A folder shows its newest file, so its preview follows that file too.
   const reload = fileStamp(file) !== fileStamp(selectedFile);
@@ -819,15 +832,44 @@ const batchTools = makeBatchTools({
   quickActions: () => actionRegistry.available(['view-toggle', 'lightbox', 'model-expand', 'draw', 'duplicates', 'zip', 'contact']),
 });
 
+const drafts = makeDrafts({api, jsonPost, reading: connection.reader(), changed(id) {
+  if (reviewForm?.id === id) { reviewForm.stamp(); reviewForm.notes.paint(); }
+  questions.changed(id); aiDelivery.paintDrafts();
+}});
+const attachedAs = ({path, kind, note}) => ({path, kind, note: note ?? ''});
+// Hubs before the store of drafts kept unsaved picture reviews whole, on a phone for the device and elsewhere for the tab.
+// Every one becomes a draft of its own, for the answer it was written for. What cannot be stored stays where it is, and so
+// does what belongs to no asset of this project: another one may have opened at this address before.
+async function takeOverOldDrafts() {
+  const key = 'asset-hub-review-drafts';
+  for (const kind of ['localStorage', 'sessionStorage']) {
+    let old;
+    try { old = JSON.parse(window[kind].getItem(key)); } catch { /* Without a store there is nothing to take over. */ }
+    if (!old) continue;
+    const attached = new Map(old.attachmentsAtSave), left = [];
+    for (const entry of old.drafts ?? []) {
+      const [id, form] = entry;
+      if (!assetById.has(id)) { left.push(entry); continue; }
+      const since = performance.now(), review = await api('/api/review?' + new URLSearchParams({id}));
+      drafts.learn(id, review.drafts, since);
+      const before = form.base_updated_at ?? null, same = before === (review.updated_at ?? null);
+      if (!drafts.add(id, {requested_at: form.request?.requested_at ?? null, answered_at: same ? review.round_state?.answered_at ?? null : before},
+        draftAnswer(Object.assign(choiceDraft(), {status: 'unreviewed', tags: [], pendingTag: '', decided: false}, form)), attached.get(id)?.map(attachedAs))) left.push(entry);
+    }
+    if (left.length) window[kind].setItem(key, JSON.stringify({...old, drafts: left})); else window[kind].removeItem(key);
+  }
+}
+const questions = makeQuestions({el, button, api, fileURL, drafts, delivery: () => aiDelivery, write: queueReviewWrite,
+  busy: () => Boolean(reviewWrite), openPicture: openQuestionPicture});
 let unsentReviews = 0;
 const aiDelivery = makeAIDelivery({api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
-  beforeSend: () => reviewWrite, hasDraft: id => drafts.has(id),
-  onDismissed(id) { drafts.delete(id); attachmentsAtSave.delete(id); },
+  beforeSend: () => reviewWrite, drafts,
+  onDismissed(ids) { for (const id of ids) { drafts.leave(id); attachmentsAtSave.delete(id); } },
   onDelivered(arrived) {
     if (arrived) attachmentsAtSave.clear();
     return refreshReviewStates();
   },
-  onControls: () => reviewForm?.paint(),
+  onControls() { reviewForm?.paint(); questions.paint(); },
   mayChoose: () => mobile.shows(),
   countsChanged(count) {
     unsentReviews = count;
@@ -846,9 +888,10 @@ makeNotifications({el, button, api, jsonPost, preference, reading: connection.re
 function savedReviewMessage() { return $t('saved_pending_delivery_to_ai', {p1: unsentReviews}); }
 async function refreshReviewStates() {
   const id = detail?.id, seq = detailSeq;
-  if (id && !drafts.has(id) && !reviewWrite) {
-    const review = await api(`/api/review?${new URLSearchParams({id})}`);
-    if (seq === detailSeq && detail?.id === id && !drafts.has(id) && JSON.stringify(review) !== JSON.stringify(detail.review)) {
+  if (id && !drafts.writing(id) && !reviewWrite) {
+    const since = performance.now(), review = await api(`/api/review?${new URLSearchParams({id})}`);
+    drafts.learn(id, review.drafts, since);
+    if (seq === detailSeq && detail?.id === id && !drafts.writing(id) && JSON.stringify(review) !== JSON.stringify(detail.review)) {
       detail.review = review;
       applyReview(id, review);
       repaintInspector();
@@ -858,7 +901,7 @@ async function refreshReviewStates() {
 }
 
 function protectsInspector() {
-  return activeModal() || drafts.has(selectedId) || reviewWrite;
+  return activeModal() || drafts.writing(selectedId) || reviewWrite;
 }
 const catalogRead = connection.reader();
 // The library is open once its catalog, its tree and the first folder are there.
@@ -890,7 +933,9 @@ async function readCatalog(manual = false) {
     browser.setTree(tree);
     renderRail();
     if (!opened) {
-      for (const id of drafts.keys()) if (!assetById.has(id)) drafts.delete(id);
+      drafts.start(data.project);
+      await takeOverOldDrafts();
+      if (ticket !== catalogSeq) return;
       if (!browser.current()) await browser.openInitial();
       if (ticket !== catalogSeq) return;
       // Something else was chosen meanwhile and is not there yet.
@@ -981,13 +1026,13 @@ async function changeAttachments(id, work, redraw = true) {
   if (reviewWrite || catalogReading) throw new $MessageError($t('wait_for_the_current_load_or_save'));
   return queueReviewWrite(async () => {
     if (detail?.id === id && !attachmentsAtSave.has(id)) attachmentsAtSave.set(id, detail.review.markups ?? []);
-    const result = await work();
+    const result = await drafts.hold(id, work);
     aiDelivery.setCounts(result); applyReview(id, result.review);
-    const draft = drafts.get(id);
+    drafts.learn(id, result.review.drafts);
+    drafts.follow(id, result.previous_answered_at, result.review.round_state?.answered_at ?? null);
     // A form without edits has no stored draft but saves from the same base.
-    for (const form of [draft, reviewForm?.id === id ? reviewForm.draft : null]) {
-      if (form && form.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
-    }
+    const form = reviewForm?.id === id ? reviewForm.draft : null;
+    if (form?.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
     if (detail?.id === id) {
       detail.review = result.review;
       const list = $('review-markups');
@@ -999,7 +1044,7 @@ async function changeAttachments(id, work, redraw = true) {
 }
 function mutateReviews(ids, fields, {path = '/api/reviews/batch', ...sender} = {}) {
   if (!ids.length || reviewBusy()) return;
-  if (ids.some(id => drafts.has(id))) { notify($t('save_the_selected_assets_review_draft_first'), true); return; }
+  if (ids.some(drafts.writing)) { notify($t('save_the_selected_assets_review_draft_first'), true); return; }
   batchWriting = new Set(ids);
   if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
   return writeReview(async () => {
@@ -1088,15 +1133,24 @@ function reviewSection(data) {
   if (past) extras.append(past);
   box.id = 'review-panel'; box.inert = batchWriting.has(data.id);
   box.dataset.pictureScope = extras.dataset.pictureScope = '';
-  // An answer reopened in a tab of an older hub is noted by the time it was sent.
-  const reopened = info?.answered_at && [info.answered_at, info.sent_at].includes(roundEdits.get(data.id));
+  // The request a form answers: one that no answer closed, or the one the answer was given to.
+  const requestOf = review => {
+    const req = review.review_request;
+    return req && (info || req.requested_at && req.requested_at === review.choice_requested_at) ? req : {};
+  };
+  const pen = drafts.open(data.id, {requested_at: requestOf(data.review).requested_at ?? null, answered_at: info?.answered_at ?? null});
+  const kept = pen.draft;
+  // The review as it was before its attachments changed, also when that was on another page. The draft in the form decides:
+  // one without it was written with the attachments as they were saved.
+  if (kept?.attachments) attachmentsAtSave.set(data.id, kept.attachments);
+  else if (kept) attachmentsAtSave.delete(data.id);
+  // An answer that somebody was changing stays open for it.
+  const reopened = info?.answered_at && (Boolean(kept) || info.answered_at === roundEdits.get(data.id));
   const {locked, banner} = roundPresentation(info, reopened);
   if (banner) box.append(roundBadge(el, banner));
   const form = el('div', 'round-form');
   const shown = locked ? data.review.sent_copy ?? data.review : data.review;
-  const req = shown.review_request;
-  const answered = Boolean(info?.answered_at);
-  const request = req && (info || req.requested_at && req.requested_at === shown.choice_requested_at) ? req : {};
+  const answered = Boolean(info?.answered_at), request = requestOf(shown);
   const view = pictures(request.files), requestSection = view.request(request);
   if (requestSection) box.append(requestSection);
   const reply = el('section', 'review-answer');
@@ -1124,14 +1178,10 @@ function reviewSection(data) {
     answer.decided = stored !== 'unreviewed' && (!options.length || stored !== reviewResult(options, answer));
     return answer;
   };
-  let draft = locked ? null : drafts.get(data.id);
-  if (draft && draft.request.requested_at !== request.requested_at) {
-    // A newer request replaced the one this was written for: its words stay, its choice does not.
-    draft = Object.assign(fresh(), {reason: draft.reason, notes: draft.notes});
-    drafts.set(data.id, draft);
-  }
-  draft ??= fresh();
-  if (!locked && (drafts.has(data.id) || stored === 'unreviewed')) settleResult(draft);
+  // Tags are in a draft only when somebody changed them, so that others can be added meanwhile.
+  const draft = kept && !locked ? Object.assign(pen.form ?? fresh(), {tags: [...data.review.tags ?? []], base_updated_at: data.review.updated_at ?? null},
+    draftFields(structuredClone(kept.answer))) : fresh();
+  if (!locked && (kept || stored === 'unreviewed')) settleResult(draft);
   const waiting = () => data.review.round_state?.state === 'waiting';
   const unsaved = () => {
     const pending = draft.pendingTag.trim();
@@ -1141,18 +1191,21 @@ function reviewSection(data) {
   };
   function paintStamp() {
     const saved = Boolean(draft.base_updated_at) && !waiting();
-    const dirty = drafts.has(data.id) || saved && unsaved() || unfinishedAnswer(data.review);
+    const written = drafts.now(data.id), dirty = written || saved && unsaved() || unfinishedAnswer(data.review);
     box.dataset.answer = dirty ? 'edited' : data.review.round_state?.deliverable ? 'saved' : '';
     stamp.dataset.saved = String(!dirty && saved); stamp.dataset.error = false;
-    $text(stamp, dirty ? $t('unsaved_changes') : saved ? savedReviewMessage() : $t('not_saved_yet'));
+    $text(stamp, written && drafts.state(data.id) === 'draft_only_here' ? $t('draft_only_here') : dirty ? $t('unsaved_changes') : saved ? savedReviewMessage() : $t('not_saved_yet'));
   }
   // Only a form that differs from the stored answer is a draft: reverting an edit drops it.
   const written = answer => JSON.stringify([answer.decided, answer.tags, answer.pendingTag, choiceFields(answer)]);
   function remember() {
     settleResult(draft); renderResult();
-    if (draft.base_updated_at && !waiting() ? unsaved() : written(draft) !== written(fresh())) drafts.set(data.id, draft);
-    else drafts.delete(data.id);
-    paintStamp(); submits?.paint(); aiDelivery.paintDrafts();
+    if (draft.base_updated_at && !waiting() ? unsaved() : written(draft) !== written(fresh())) {
+      const {tags, ...said} = draftAnswer(draft);
+      drafts.write(data.id, tags.join('\0') === (data.review.tags ?? []).join('\0') ? said : {...said, tags}, {form: draft,
+        label: String(decisionText(draft.status, options, draft.picked) ?? ''), attachments: attachmentsAtSave.get(data.id)?.map(attachedAs)});
+    } else drafts.clear(data.id);
+    paintStamp(); submits?.paint(); notes?.paint(); aiDelivery.paintDrafts();
   }
   let answer;
   const list = el('div', 'review-buttons');
@@ -1160,7 +1213,7 @@ function reviewSection(data) {
   const tags = el('div', 'pills'), tagLine = el('div', 'tag-line'), tagInput = el('input', 'tag-input');
   const stamp = el('p', 'section-info ai-action-result');
   stamp.id = 'review-save-status'; stamp.role = 'status';
-  let submits;
+  let submits, notes;
   paintStamp();
   const statusButtons = reviewResults.map(key => {
     const node = button('', () => { Object.assign(draft, {status: key, decided: true}); remember(); });
@@ -1228,12 +1281,12 @@ function reviewSection(data) {
     const sent = answer(), body = {asset_id: data.id, ...sent, tags: [...draft.tags], base_updated_at: draft.base_updated_at,
       base_requested_at: draft.request.requested_at ?? null, focused_file: focused?.path ?? null};
     return queueReviewWrite(async () => {
-      const saved = await aiDelivery.postReview(body);
+      const saved = await drafts.send(data.id, names => aiDelivery.postReview({...body, drafts: names}));
       const changedInFlight = Boolean(draft.pendingTag.trim()) ||
         Object.entries(answer()).some(([key, value]) => value !== sent[key]);
       draft.base_updated_at = saved.updated_at; data.review = saved;
       attachmentsAtSave.delete(data.id);
-      if (!changedInFlight) { drafts.delete(data.id); roundEdits.delete(data.id); paintStamp(); }
+      if (changedInFlight) remember(); else { roundEdits.delete(data.id); paintStamp(); }
       applyReview(data.id, saved);
       if (!changedInFlight && data === detail) { inspector.updateReview(data); $('review-panel').dataset.fresh = ''; }
       await browser.reread({choose: false}).catch(() => {}); renderRail();
@@ -1253,8 +1306,9 @@ function reviewSection(data) {
         statusButtons[0].focus();
         return;
       }
-      aiDelivery.submitReview({assetId: data.id, name: assetById.get(data.id).name, andSend,
-        save: dirty ? () => persist(andSend) : null, stored: data.review.round_state,
+      aiDelivery.submitReview({rows: [{asset_id: data.id}], andSend, savedText: $t('review_saved'), save: dirty ? () => persist(andSend) : null,
+        guards: saved => ({[data.id]: (saved ?? data.review).round_state.guard}),
+        sent: ({target_label: target}) => $t('sent_the_review_for_to', {p1: target, p2: assetById.get(data.id).name}),
         line: () => $('review-save-status') ?? undefined});
     },
   });
@@ -1276,6 +1330,16 @@ function reviewSection(data) {
   answer = reviewChoice({el, button, dropZone, upload: attachIntoChoice, requestText: view.text,
     sketch(key, caret) { if (!startSketch(key, caret)) notify($t('select_a_photo_or_model_to_sketch'), true); },
     remember}, {options, recommended: draft.request.recommended}, draft, {locked, reasons: asksReason});
+  // A locked answer takes nothing in, but what else was written for it stays in sight.
+  notes = draftNotes({el, button}, drafts, data.id, locked ? {} : {
+    insert(draft) {
+      const input = choiceInput(answer.node);
+      drafts.use(data.id, draft);
+      input.value = [input.value, draftWords(draft)].filter(Boolean).join('\n');
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    },
+    chosen(taken) { if (taken) inspector.updateReview(data); }});
+  (locked ? reply : form).append(notes.node);
   form.append(list, answer.node, strip, markups);
   if (!locked) {
     const actions = el('div', 'actions review-save-row'), bar = el('div', 'review-submit');
@@ -1283,7 +1347,7 @@ function reviewSection(data) {
     const status = el('div', 'review-status'); status.append(line, stamp);
     bar.append(actions, status);
     form.append(reviewExtra($t('tags_and_review_tools'), tags, tagLine, attach, handoff), bar);
-    reviewForm = {id: data.id, draft, paint: submits.paint, refresh: () => remember()};
+    reviewForm = {id: data.id, draft, notes, stamp: paintStamp, paint: submits.paint, refresh: () => remember()};
     aiDelivery.ensureTargets();
   } else reviewForm = null;
   return {editor: box, extras};
@@ -1704,7 +1768,7 @@ for (const [icon, selectors] of Object.entries({
 document.querySelector('.search>span').replaceChildren(hubIcon('search'));
 $('inbox').prepend(hubIcon('upload'));
 makeUpdates({api, jsonPost, notify, dirty: () => Boolean(
-  drafts.size || reviewWrite || batchWriting.size || uploadActive || aiDelivery.working() ||
+  drafts.pending() || reviewWrite || batchWriting.size || uploadActive || aiDelivery.working() ||
   $('image-studio').open || $('batch-tag').value.trim()
 )});
 renderFilters(); readCatalog();

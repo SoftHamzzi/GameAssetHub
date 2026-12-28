@@ -521,6 +521,10 @@ class HTTPFixture(unittest.TestCase):
     def get(self, endpoint, **query):
         return self.request(endpoint + ('?' + urlencode(query) if query else ''))[0]
 
+    def post_review(self, body, headers=None, expected=200):
+        """An answer as a page of this hub's project saves it."""
+        return self.request('/api/review', 'POST', {'project': self.server.hub.identity, **body}, headers, expected)
+
     def clear_reviews(self):
         # The hub can still be reading the store for the page of the test before, and Windows deletes no open file.
         with self.server.hub.review_transaction():
@@ -625,9 +629,9 @@ class FixtureAPI(HTTPFixture):
         self.request('/api/review', 'POST', {}, {'X-Asset-Hub': ''}, expected=403)
 
     def test_review_persists_sorted_history_and_preserves_failed_replacement(self):
-        b = self.request('/api/review', 'POST', {'asset_id': 'Props/Beta', 'status': 'hold', 'notes': '대기'})[0]
-        a = self.request('/api/review', 'POST', {'asset_id': 'Props/Alpha', 'status': 'changes',
-                                                  'notes': '재질 수정', 'tags': ['형태', '재질', '형태']})[0]
+        b = self.post_review({'asset_id': 'Props/Beta', 'status': 'hold', 'notes': '대기'})[0]
+        a = self.post_review({'asset_id': 'Props/Alpha', 'status': 'changes',
+                              'notes': '재질 수정', 'tags': ['형태', '재질', '형태']})[0]
         store = self.root / STORE
         self.addCleanup(store.unlink, missing_ok=True)
         raw = store.read_text(encoding='utf-8')
@@ -639,13 +643,13 @@ class FixtureAPI(HTTPFixture):
         self.assertEqual(a['tags'], ['재질', '형태'])
         change = {'asset_id': 'Props/Alpha', 'status': 'approved', 'base_updated_at': a['updated_at']}
         with patch('pathlib.Path.replace', side_effect=PermissionError('fixture replacement failure')):
-            self.request('/api/review', 'POST', change, expected=500)
+            self.post_review(change, expected=500)
         self.assertEqual(store.read_text(encoding='utf-8'), raw)
         self.assertEqual(list(store.parent.glob('.reviews-*.tmp')), [])
-        updated = self.request('/api/review', 'POST', change)[0]
+        updated = self.post_review(change)[0]
         self.assertEqual([event['status'] for event in updated['history']], ['changes', 'approved'])
         self.assertEqual(self.get('/api/reviews/pending'), {})
-        self.request('/api/review', 'POST', change, expected=409)
+        self.post_review(change, expected=409)
         self.assertEqual(next(a for a in self.get('/api/assets')['assets'] if a['id'] == 'Props/Alpha')['status'], 'approved')
 
     def test_upload_rejects_traversal_and_never_overwrites_concurrent_files(self):
@@ -907,7 +911,7 @@ class ImageSaveAPI(HTTPFixture):
         source = f'{ART}/{asset_id}/Export/Capture.glb'
         fixture(self.root, source, b'original model')
         self.get('/api/assets')
-        review = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes', 'notes': '기존 메모'})[0]
+        review = self.post_review({'asset_id': asset_id, 'status': 'changes', 'notes': '기존 메모'})[0]
         first = self.attach(asset_id, kind='3d_sketch', source=source)['attachment']
         latest = self.attach(asset_id, kind='3d_sketch', data=self.original)
         second = latest['attachment']
@@ -934,8 +938,8 @@ class ImageSaveAPI(HTTPFixture):
             self.attach(asset_id, kind='3d_sketch', source=source, expected=500)
         self.assertEqual(store.read_bytes(), before)
         self.assertCountEqual((self.root / MARKUPS).iterdir(), (self.root / item['path'] for item in (first, second)))
-        saved = self.request('/api/review', 'POST', {'asset_id': asset_id, 'status': 'changes',
-                             'notes': '수정한 메모', 'base_updated_at': record['updated_at']})[0]
+        saved = self.post_review({'asset_id': asset_id, 'status': 'changes',
+                                  'notes': '수정한 메모', 'base_updated_at': record['updated_at']})[0]
         self.assertEqual(saved['markups'], [first, second])
 
     def test_reference_photo_preserves_png_jpeg_and_webp(self):
@@ -1228,7 +1232,7 @@ class BatchBBrowsing(HTTPFixture):
         self.assertEqual([assets[key]['mtime'] for key in (self.alpha, self.beta, self.gamma)],
                          [1_700_000_002_000, 1_700_000_004_000, 1_700_000_003_000])
         starred = self.batch([self.alpha], starred=True)['reviews'][self.alpha]
-        saved = self.request('/api/review', 'POST', {
+        saved = self.post_review({
             'asset_id': self.alpha, 'status': 'changes', 'notes': 'new notes', 'tags': ['art'],
             'base_updated_at': starred['updated_at'],
         })[0]
@@ -4021,7 +4025,7 @@ class PreviewBrowser(HTTPFixture):
             options=[dict(key='A', label='둥근 모서리'), dict(key='B', label='각진 모서리')], recommended=['A'])]))
         upload = '/api/save-markup?' + urlencode(dict(asset_id=asset_id, kind='image_markup'))
         attachment, _ = self.request(upload, 'POST', image, {'Content-Type': 'image/png'}, expected=201)
-        self.request('/api/review', 'POST', dict(asset_id=asset_id, status='approved', picked=['A'],
+        self.post_review(dict(asset_id=asset_id, status='approved', picked=['A'],
                      reason='사진 #1을 참고하세요.', option_notes={'A': '입구 오른쪽'}, notes='예전 메모',
                      base_updated_at=attachment['review']['updated_at']))
         delivery, _ = self.request('/api/ai/send', 'POST', dict(status='inbox_reviewed', dry_run=True))
@@ -4367,7 +4371,7 @@ class PreviewBrowser(HTTPFixture):
         from playwright.sync_api import expect
 
         self.queue_pictures('Lost', 'Later')
-        self.request('/api/review', 'POST', dict(asset_id='Props/Lost', status='approved'))
+        self.post_review(dict(asset_id='Props/Lost', status='approved'))
         page = self.page
         with ai_sessions(LOCAL_AI), sending() as send:
             self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
@@ -4398,7 +4402,7 @@ class PreviewBrowser(HTTPFixture):
             # The answer went out twice, and the other time is listed as well.
             expect(page.locator('#review-sent .delivery-receipt[data-other]')).to_contain_text('AI가 아직 확인 안 함')
             # BUG: the open card kept its first word from the AI while its row in the list already had the next one.
-            info = self.request('/api/review', 'POST', dict(asset_id='Props/Later', status='approved'))[0]['round_state']
+            info = self.post_review(dict(asset_id='Props/Later', status='approved'))[0]['round_state']
             self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
             row = page.locator('#pending-cards .queue-row[data-asset="Props/Later"]')
             row.locator('.queue-open').click(timeout=20_000)
@@ -4424,8 +4428,8 @@ class PreviewBrowser(HTTPFixture):
             with page.expect_request('**/api/ai/send'):
                 page.get_by_role('button', name='저장하고 바로 전달').click()
             self.until_held(held)
-            self.request('/api/review', 'POST', dict(asset_id='Props/Named', status='changes', notes='Written elsewhere',
-                                                     base_updated_at=self.get('/api/review', id='Props/Named')['updated_at']))
+            self.post_review(dict(asset_id='Props/Named', status='changes', notes='Written elsewhere',
+                                  base_updated_at=self.get('/api/review', id='Props/Named')['updated_at']))
             held[0].continue_()
             expect(page.locator('#pending-feedback')).to_contain_text('이번에는 보내지 않았어요')
             send.assert_not_called()
@@ -4478,7 +4482,7 @@ class PreviewBrowser(HTTPFixture):
 
         self.queue_pictures('Seen', 'Gone')
         for name in ('Seen', 'Gone'):
-            self.request('/api/review', 'POST', dict(asset_id=f'Props/{name}', status='approved'))
+            self.post_review(dict(asset_id=f'Props/{name}', status='approved'))
         page = self.page
         with ai_sessions(LOCAL_AI), sending() as send, patch('review_rounds.RECEIPT_LIMIT', timedelta(0)):
             self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
@@ -4637,7 +4641,7 @@ class PreviewBrowser(HTTPFixture):
 
         self.keep_reasons()
         self.queue_pictures('Older', question='어느 쪽?', options=[dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
-        self.request('/api/review', 'POST', dict(asset_id='Props/Older', status='changes', picked=['A'], notes='예전에 적은 고칠 점',
+        self.post_review(dict(asset_id='Props/Older', status='changes', picked=['A'], notes='예전에 적은 고칠 점',
                      reason='예전 까닭', base_updated_at=self.get('/api/review', id='Props/Older').get('updated_at')))
         self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FOlder')
         form = self.page.locator('#review-panel')
@@ -4987,6 +4991,602 @@ class PreviewBrowser(HTTPFixture):
         saved = self.get('/api/review', id='Props/One')
         self.assertEqual((saved['status'], saved['choice']['reason'], saved['choice']['picked']), ('changes', '색을 맞춰 주세요', ['B']))
         self.assertEqual(self.errors, [])
+
+    def ask(self, *questions, pane='21', **fields):
+        """Questions of an AI in a Tern pane that is still open, and the page that shows the first one."""
+        self.tern = FakeTern(tern_fixture(self.root))
+        for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', self.tern.run),
+                     patch('ai_bridge.windows_processes', return_value={})):
+            fake.start()
+            self.addCleanup(fake.stop)
+        # Asked in one call they are a group, so without a group title each one is asked by itself.
+        for asked in [questions] if fields else [[one] for one in questions]:
+            self.server.hub.ask_questions(list(asked), requester_id=pane, **fields)
+        return self.open_question(questions[0]['id'])
+
+    def open_question(self, name, page=None):
+        page = page or self.page
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=question%3A{name}')
+        return page.locator('#question-panel')
+
+    def record(self, name):
+        return self.get('/api/review', id=f'question:{name}')
+
+    def drafts(self, name):
+        return [draft['answer']['notes'] for draft in self.record(name).get('drafts', [])]
+
+    def pasted(self):
+        return [(call[1], call[3]) for call in self.tern.calls if call[0] == 'send' and call[2] == 'paste']
+
+    def answers(self):
+        """Every delivery with its block and the questions it answers."""
+        return [(pane, re.findall(r'질문 이름: question:(\S+)', text)) for pane, text in self.pasted()]
+
+    def delivered(self, name):
+        self.until(lambda: self.record(name)['round_state']['state'] == 'sent')
+
+    def until(self, condition):
+        end = time.monotonic() + 15
+        while not condition():
+            self.assertLess(time.monotonic(), end)
+            self.page.wait_for_timeout(50)
+
+    def test_tags_in_a_question_are_shown_as_they_were_written(self):
+        from playwright.sync_api import expect
+
+        tag = '<img src=x onerror=alert(1)>'
+        picture = f'{ART}/Props/Asked/Look.png'
+        fixture(self.root, picture, png((10, 20, 30)))
+        self.get('/api/assets', refresh=1)
+        form = self.ask(question('tags', category='<b>차고</b>', question=f'<b>몇 단계?</b> {tag[:20]}', summary=f'첫 줄 {tag}\n<i>둘째 줄</i>', options=[
+            dict(key='A', label=f'<u>하나</u> {tag}', good=f'좋음 {tag}', bad='<s>나쁨</s>'), dict(key='B', label='<b>둘</b>')],
+            files=[dict(path=picture, caption='<b>그림</b>', description=f'설명 {tag}')],
+            cases=[dict(game='<b>어느 게임</b>', does=f'함 {tag}', fails='<i>안 됨</i>', url='https://example.com/a?b=<c>'),
+                   dict(game='다른 게임', does='함', fails='안 됨', url='https://example.org/')]))
+        expect(form.locator('.question-title')).to_have_text(f'<b>몇 단계?</b> {tag[:20]}')
+        for text in ('<b>차고</b>', f'첫 줄 {tag}', '<i>둘째 줄</i>', f'<u>하나</u> {tag}', f'좋음 {tag}', '<s>나쁨</s>', '<b>둘</b>', '<b>그림</b>',
+                     f'설명 {tag}', '<b>어느 게임</b>', f'함 {tag}', '<i>안 됨</i>'):
+            expect(form).to_contain_text(text)
+        self.assertEqual(form.locator('i,u,s,img[src="x"]').count(), 0)
+        # Nothing but the question, its options and the box is open.
+        expect(form.locator('details[open]')).to_have_count(0)
+        form.get_by_text('다른 게임은 어떻게 했나').click()
+        links = form.locator('.question-source')
+        expect(links).to_have_text(['출처 보기example.com', '출처 보기example.org'])
+        self.assertEqual(links.first.locator('a').evaluate('node => [node.protocol, node.target, node.relList.contains("noopener")]'),
+                         ['https:', '_blank', True])
+        form.locator('.question-picture').click()
+        expect(self.page.locator('#image-studio')).to_be_visible()
+        expect(self.page.locator('#image-studio #markup')).to_be_hidden()
+        self.assertEqual(self.errors, [])
+
+    def test_a_question_is_answered_with_its_recommendation_or_none_of_the_options(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('kept'), question('none'), question('several', multiple=True, recommended=['A']))
+        first, second = form.get_by_role('radio', name='한 단계'), form.get_by_role('radio', name='세 단계')
+        none, words = form.get_by_role('radio', name='이 중에 없어요'), form.get_by_role('textbox')
+        expect(first).to_be_checked()
+        expect(form.get_by_role('img', name='AI 추천')).to_have_count(1)
+        expect(form).not_to_contain_text('추천')
+        expect(self.page.locator('#stage-surface')).to_be_hidden()
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('kept')
+        self.assertEqual([pane for pane, _ in self.pasted()], ['21'])
+        self.assertIn('추천 그대로', self.pasted()[0][1])
+
+        form = self.open_question('none')
+        none.check()
+        expect(first).not_to_be_checked()
+        second.check()
+        expect(none).not_to_be_checked()
+        none.check()
+        words.fill('고치지 않는 쪽이 좋아요')
+        form.get_by_role('button', name='저장만').click()
+        self.until(lambda: self.record('none')['round_state']['deliverable'])
+        choice = self.record('none')['choice']
+        self.assertEqual((choice['picked'], choice['other_checked'], self.record('none')['notes']), ([], True, '고치지 않는 쪽이 좋아요'))
+        self.assertEqual(len(self.pasted()), 1)
+        # The saved answer stays on show and can still be sent.
+        expect(self.page.locator('#inbox-cards [data-asset="question:none"]')).to_have_attribute('data-state', 'saved')
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('none')
+
+        form = self.open_question('several')
+        form.get_by_role('checkbox', name='세 단계').check()
+        expect(form.get_by_role('checkbox', name='한 단계')).to_be_checked()
+        form.get_by_role('checkbox', name='이 중에 없어요').check()
+        expect(form.get_by_role('checkbox', checked=True)).to_have_count(1)
+        for name in ('한 단계', '세 단계'):
+            form.get_by_role('checkbox', name=name).check()
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('several')
+        self.assertEqual(self.record('several')['choice']['picked'], ['A', 'B'])
+        self.assertEqual(self.errors, [])
+
+    def test_a_draft_survives_a_reload_a_closed_tab_and_a_new_round(self):
+        from playwright.sync_api import expect
+
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        self.page.close()
+        self.page = context.new_page()
+        form = self.ask(question('kept-text'))
+        words = form.get_by_role('textbox')
+        words.fill('둘이 붙으면')
+        form.get_by_role('radio', name='세 단계').check()
+        self.page.reload()
+        expect(words).to_have_value('둘이 붙으면')
+        expect(form.get_by_role('radio', name='세 단계')).to_be_checked()
+        words.fill('둘이 붙으면 더 빨리')
+        again = context.new_page()
+        self.page.close()
+        self.page = again
+        form = self.open_question('kept-text')
+        words = form.get_by_role('textbox')
+        expect(words).to_have_value('둘이 붙으면 더 빨리')
+        expect(form.get_by_role('status')).to_have_text('쓰던 글 저장됨')
+        expect(self.page.locator('#inbox-cards .queue-draft')).to_be_visible()
+
+        self.server.hub.ask_questions([question('kept-text', question='이제 몇 단계로 할까요?', replaces=1)], requester_id='21')
+        self.page.reload()
+        expect(form.locator('.question-title')).to_have_text('이제 몇 단계로 할까요?')
+        expect(words).to_have_value('')
+        expect(form.get_by_role('radio', name='한 단계')).to_be_checked()
+        last = form.get_by_role('region', name='지난번에 쓰던 글')
+        expect(last).to_contain_text('둘이 붙으면 더 빨리')
+        last.get_by_role('button', name='여기에 넣기').click()
+        expect(words).to_have_value('둘이 붙으면 더 빨리')
+        expect(last).to_have_count(0)
+
+    def test_words_written_while_the_hub_is_away_are_stored_when_it_is_back(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('away'))
+        expect(form).to_be_visible()
+        self.page.context.route('**/api/**', lambda route: route.abort())
+        form.get_by_role('textbox').fill('끊긴 동안 쓴 글')
+        expect(form.get_by_role('status')).to_have_text('이 기기에만 저장됨')
+        self.assertEqual(self.drafts('away'), [])
+        self.page.context.unroute('**/api/**')
+        self.until(lambda: self.drafts('away') == ['끊긴 동안 쓴 글'])
+        expect(form.get_by_role('status')).to_have_text('쓰던 글 저장됨')
+
+    def test_two_devices_choose_between_their_drafts(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('two'))
+        expect(form).to_be_visible()
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        other = self.open_question('two', context.new_page())
+        other.get_by_role('textbox').fill('폰에서 쓴 글')
+        self.until(lambda: self.drafts('two'))
+        form.get_by_role('textbox').fill('PC에서 쓴 글')
+        asked = form.get_by_role('region', name='다른 곳에서 쓰던 글이 있습니다')
+        expect(asked).to_contain_text('폰에서 쓴 글')
+        self.assertIn('폰에서 쓴 글', self.drafts('two'))
+        asked.get_by_role('button', name='지금 이 글 두기').click()
+        self.until(lambda: self.drafts('two') == ['PC에서 쓴 글'])
+        other.get_by_role('textbox').fill('폰에서 더 쓴 글')
+        asked = other.get_by_role('region', name='다른 곳에서 쓰던 글이 있습니다')
+        asked.get_by_role('button', name='다른 글로 바꾸기').click()
+        expect(other.get_by_role('textbox')).to_have_value('PC에서 쓴 글')
+        expect(asked).to_have_count(0)
+        self.assertEqual(self.errors, [])
+
+    def test_questions_asked_together_open_one_after_the_other_and_go_out_at_once(self):
+        from playwright.sync_api import expect
+
+        names = ('clock', 'sign', 'chair')
+        form = self.ask(*[question(name, question=f'{name}?') for name in names], group_title='로비의 작은 것 셋')
+        expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(1)
+        progress, now = form.locator('.question-progress'), form.locator('.question-row[open]')
+        for index, name in enumerate(names[:2]):
+            expect(progress).to_have_text(f'3개 중 {index}개 답함')
+            expect(now.locator('summary>strong')).to_have_text(f'{name}?')
+            if name == 'sign':
+                now.get_by_role('radio', name='세 단계').check()
+            now.get_by_role('button', name='답하고 다음').click()
+        expect(now.locator('summary>strong')).to_have_text('chair?')
+        expect(form.locator('.question-row').nth(1).locator('>summary')).to_contain_text('답함: 세 단계')
+        self.assertEqual(self.pasted(), [])
+        self.page.reload()
+        expect(now.locator('summary>strong')).to_have_text('chair?')
+        now.get_by_role('button', name='답 보내기').click()
+        self.delivered('chair')
+        (pane, prompt), = self.pasted()
+        self.assertEqual((pane, [f'question:{name}' in prompt for name in names]), ('21', [True] * 3))
+        expect(self.page.locator('#review-empty')).to_be_visible()
+
+        form = self.ask(*[question(f'{name}-2', question=f'{name}?') for name in names], group_title='로비의 작은 것 셋')
+        now = form.locator('.question-row[open]')
+        now.get_by_role('button', name='답하고 다음').click()
+        form.get_by_role('button', name='여기까지만 보내기').click()
+        self.delivered('clock-2')
+        self.assertIn('question:clock-2', self.pasted()[0][1])
+        expect(form.locator('.question-progress')).to_have_text('3개 중 1개 답함')
+        expect(now.locator('summary>strong')).to_have_text('sign?')
+        self.assertEqual([self.record(f'{name}-2')['round_state']['state'] for name in names], ['sent', 'waiting', 'waiting'])
+        self.assertEqual(self.errors, [])
+
+    def test_an_answer_goes_to_another_session_only_when_the_user_picks_it(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('gone'), pane='99')
+        target = form.get_by_role('combobox', name='답을 보낼 AI 대화')
+        expect(form).to_contain_text('물어본 대화가 닫혔어요')
+        send = form.get_by_role('button', name='답 보내기')
+        send.click()
+        expect(form.get_by_role('status')).to_contain_text('질문한 AI 대화가 닫혀 있습니다')
+        self.assertEqual((self.pasted(), self.record('gone')['round_state']['state']), ([], 'unsent'))
+        target.select_option('26')
+        send.click()
+        self.delivered('gone')
+        self.assertEqual([pane for pane, _ in self.pasted()], ['26'])
+
+    def test_a_chosen_session_is_only_for_the_round_it_was_chosen_for(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('again'), pane='99')
+        form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('again')
+        self.server.hub.ask_questions([question('again', question='한 번 더 물어요', replaces=1)], requester_id='21')
+        self.page.locator('#inbox-cards .queue-open').click(timeout=15000)
+        expect(form.locator('.question-title')).to_have_text('한 번 더 물어요')
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('again')
+        self.assertEqual([pane for pane, _ in self.pasted()], ['26', '21'])
+
+    def test_a_group_that_goes_to_two_sessions_names_both(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('first'), question('second'), pane='99', group_title='둘')
+        labels = {target['id']: target['label'] for target in self.get('/api/ai/status')['targets']}
+        form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
+        form.locator('.question-row[open]').get_by_role('button', name='답하고 다음').click()
+        form.get_by_role('button', name='여기까지만 보내기').click()
+        self.delivered('first')
+        self.server.hub.ask_questions([question('first', question='다시 물어요', replaces=1)], requester_id='21')
+        line = form.locator('.question-target-line')
+        expect(line).to_contain_text(labels['21'], timeout=15000)
+        expect(line).to_contain_text(labels['26'])
+        again, second = form.locator('.question-row').nth(0), form.locator('.question-row').nth(1)
+        again.locator('>summary').click()
+        again.get_by_role('button', name='답하고 다음').click()
+        # The answer opens the other one.
+        second.get_by_role('button', name='답 보내기').click()
+        # One delivery for each session, one after the other.
+        for name in ('first', 'second'):
+            self.delivered(name)
+        self.assertEqual(self.answers(), [('26', ['first']), ('21', ['first']), ('26', ['second'])])
+        self.assertEqual(self.errors, [])
+
+    def test_choosing_for_a_question_without_a_session_leaves_the_others_on_their_way(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('gone-one'), question('here'), group_title='둘')
+        labels = {target['id']: target['label'] for target in self.get('/api/ai/status')['targets']}
+        form.locator('.question-row[open]').get_by_role('button', name='답하고 다음').click()
+        form.get_by_role('button', name='여기까지만 보내기').click()
+        self.delivered('gone-one')
+        self.server.hub.ask_questions([question('gone-one', question='다시 물어요', replaces=1)], requester_id='99')
+        line = form.locator('.question-target-line')
+        expect(line).to_contain_text('물어본 대화가 닫혔어요', timeout=15000)
+        expect(line).to_contain_text(labels['21'])
+        form.get_by_role('combobox', name='답을 보낼 AI 대화').select_option('26')
+        for label in (labels['21'], labels['26']):
+            expect(line).to_contain_text(label)
+        now = form.locator('.question-row[open]')
+        now.get_by_role('button', name='답하고 다음').click()
+        now.get_by_role('button', name='답 보내기').click()
+        for name in ('here', 'gone-one'):
+            self.delivered(name)
+        self.assertEqual(self.answers()[1:], [('26', ['gone-one']), ('21', ['here'])])
+
+    def test_a_draft_of_another_device_stays_readable_after_the_answer_was_sent(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('both'))
+        expect(form).to_be_visible()
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        phone = context.new_page()
+        self.open_question('both', phone).get_by_role('textbox').fill('폰에서 쓰다 만 글')
+        self.until(lambda: self.drafts('both'))
+        form.get_by_role('button', name='답 보내기').click()
+        self.delivered('both')
+        for page in (self.page, phone):
+            page.goto('about:blank')
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/#delivered')
+            expect(page.locator('.sent-answer-head strong')).to_have_text('수리는 몇 단계로 할까요?')
+            expect(page.locator('.sent-answer')).to_contain_text('폰에서 쓰다 만 글')
+            expect(page.locator('#pending-cards .queue-row')).to_contain_text('수리는 몇 단계로 할까요?')
+            expect(page.locator('#pending-cards .queue-draft')).to_be_visible()
+        # Also after the next round was answered and sent.
+        self.server.hub.ask_questions([question('both', question='한 번 더 물어요', replaces=1)], requester_id='21')
+        self.page.goto('about:blank')
+        form = self.open_question('both')
+        expect(form.get_by_role('region', name='지난번에 쓰던 글')).to_contain_text('폰에서 쓰다 만 글')
+        form.get_by_role('button', name='답 보내기').click()
+        self.until(lambda: self.record('both')['round_state']['round'] == 2)
+        self.delivered('both')
+        self.page.goto('about:blank')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#delivered')
+        expect(self.page.locator('.sent-answer-head strong')).to_have_text('한 번 더 물어요')
+        self.page.locator('.sent-answer summary', has_text='지난번에 쓰던 글').click()
+        expect(self.page.locator('.sent-answer').get_by_text('폰에서 쓰다 만 글')).to_be_visible()
+        for _, prompt in self.pasted():
+            self.assertNotIn('폰에서 쓰다 만 글', prompt)
+        # Only the user takes it out.
+        self.page.locator('.sent-answer').get_by_role('button', name='지우기').click()
+        expect(self.page.locator('.sent-answer')).not_to_contain_text('폰에서 쓰다 만 글')
+        expect(self.page.locator('#pending-cards .queue-draft')).to_be_hidden()
+        self.until(lambda: self.drafts('both') == [])
+        # Another device hands one in while the answer is on show.
+        self.request('/api/review/draft', 'POST', dict(asset_id='question:both', key='phone', seq=1, at=1, answered_at=None, label='', used={},
+                                                       project=self.server.hub.identity, requested_at=self.record('both')['review_request']['requested_at'], answer=dict(notes='늦게 온 글')))
+        expect(self.page.locator('.sent-answer').get_by_role('region', name='쓰던 답')).to_contain_text('늦게 온 글', timeout=15000)
+        self.assertEqual(self.errors, [])
+
+    def test_two_tabs_that_wrote_while_the_hub_was_away_both_keep_their_text(self):
+        from playwright.sync_api import expect
+
+        self.ask(question('tabs'))
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        tabs = [context.new_page(), context.new_page()]
+        forms = [self.open_question('tabs', tab) for tab in tabs]
+        for form in forms:
+            expect(form).to_be_visible()
+        context.route('**/api/**', lambda route: route.abort())
+        for form, text in zip(forms, ('첫 탭의 글', '둘째 탭의 글')):
+            form.get_by_role('textbox').fill(text)
+            expect(form.get_by_role('status')).to_have_text('이 기기에만 저장됨')
+        for tab in tabs:
+            tab.close()
+        context.unroute('**/api/**')
+        form = self.open_question('tabs', context.new_page())
+        words, other = form.get_by_role('textbox'), form.get_by_role('region', name='다른 곳에서 쓰던 글이 있습니다')
+        expect(words).to_have_value('둘째 탭의 글')
+        expect(other).to_contain_text('첫 탭의 글')
+        other.get_by_role('button', name='다른 글로 바꾸기').click()
+        expect(words).to_have_value('첫 탭의 글')
+        expect(other).to_have_count(0)
+        self.until(lambda: self.drafts('tabs') == ['첫 탭의 글'])
+
+    def test_a_draft_waits_for_its_own_project_and_is_never_shown_in_another(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Shared')
+        address = f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FShared'
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        first = context.new_page()
+        first.goto(address)
+        first.locator('#review-panel .review-note-add').click()
+        first.route('**/api/review/draft', lambda route: route.abort())
+        first.locator('#review-panel .review-text textarea').fill('첫 프로젝트의 글')
+        expect(first.locator('#review-save-status')).to_have_text('이 기기에만 저장됨')
+        # The hub of another project opens at the same address, with a picture of the same name. The page stays open.
+        own, self.server.hub.identity = self.server.hub.identity, 'another-project'
+        with first.expect_response('**/api/review/draft', timeout=30000) as refused:
+            first.unroute('**/api/review/draft')
+        self.assertEqual(refused.value.status, 409)
+        page = context.new_page()
+        page.goto(address)
+        expect(page.locator('#review-panel .review-note-add')).to_be_visible()
+        page.wait_for_timeout(1500)
+        self.assertNotIn('drafts', self.get('/api/review', id='Props/Shared'))
+        page.close()
+        self.server.hub.identity = own
+        again = context.new_page()
+        again.goto(address)
+        expect(again.locator('#review-panel .review-text textarea')).to_have_value('첫 프로젝트의 글')
+        self.until(lambda: self.get('/api/review', id='Props/Shared').get('drafts'))
+        # An answer saved from a page that stayed open. In both projects the picture has the same path, and nobody asked for
+        # its review or gave one, so only the project tells the two apart.
+        path = f'{ART}/Props/Twin/Review.png'
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        other_root = Path(temp.name).resolve()
+        for root in (self.root, other_root):
+            fixture(root, path, png((80, 40, 100), dimensions=(400, 300)))
+        self.get('/api/assets', refresh=1)
+        with create_server(other_root, 0, FIXTURE_CONFIG) as server:
+            other = server.hub
+        address = f'http://127.0.0.1:{self.server.server_port}/?{urlencode({"folder": path.rsplit("/", 1)[0], "file": path})}'
+        stale = context.new_page()
+        stale.goto(address)
+        stale.locator('#review-tab').click()
+        panel = stale.locator('#review-panel')
+        panel.locator('.review-note-add').click()
+        panel.locator('.review-buttons').get_by_role('button', name='수정요청').click()
+        note = panel.locator('.review-text textarea')
+        stale.route('**/api/review/draft', lambda route: route.abort())
+        note.fill('첫 프로젝트의 답')
+        expect(panel.locator('#review-save-status')).to_have_text('이 기기에만 저장됨')
+        local = lambda: stale.evaluate('() => Object.keys(localStorage).filter(key => key.startsWith("asset-hub-draft:")).map(key => localStorage[key]).join()')
+        with patch.object(self.server, 'hub', other):
+            with stale.expect_response('**/api/review') as refused:
+                panel.locator('#save-review').click()
+            self.assertEqual(refused.value.status, 409)
+            expect(stale.locator('#toast')).to_contain_text('다른 프로젝트의 허브가 열려 있습니다')
+            stale.unroute('**/api/review/draft')
+            stale.wait_for_timeout(1500)
+            expect(note).to_have_value('첫 프로젝트의 답')
+            self.assertIn('첫 프로젝트의 답', local())
+            self.assertEqual(other.reviews(), {})
+        self.assertNotIn('updated_at', self.get('/api/review', id='Props/Twin'))
+        self.assertIn('첫 프로젝트의 답', local())
+        # Back in its own project the same page saves it.
+        with stale.expect_response('**/api/review') as saved:
+            panel.locator('#save-review').click()
+        self.assertEqual(saved.value.status, 200)
+        self.until(lambda: '첫 프로젝트의 답' not in local())
+        self.assertEqual((self.get('/api/review', id='Props/Twin')['notes'], other.reviews()), ('첫 프로젝트의 답', {}))
+
+    def test_a_draft_stays_in_a_full_browser_until_what_replaces_it_is_safe(self):
+        from playwright.sync_api import expect
+
+        self.ask(question('full'))
+        context = self.browser.new_context(locale='ko-KR')
+        self.addCleanup(context.close)
+        # The hub itself refuses: what a page sends while it closes passes by a route of the browser.
+        away = patch.object(self.server.hub, 'save_draft', side_effect=HubError(503, 'away'))
+        away.start()
+        self.addCleanup(away.stop)
+        first = context.new_page()
+        form = self.open_question('full', first)
+        form.get_by_role('textbox').fill('먼저 쓴 글')
+        expect(form.get_by_role('status')).to_have_text('이 기기에만 저장됨')
+        first.close()
+        second = context.new_page()
+        second.add_init_script("Storage.prototype.setItem = () => { throw new DOMException('', 'QuotaExceededError'); }")
+        form = self.open_question('full', second)
+        expect(form.get_by_role('textbox')).to_have_value('먼저 쓴 글')
+        form.get_by_role('textbox').fill('먼저 쓴 글에 더함')
+        expect(form.get_by_role('status')).to_have_text('아직 저장하지 않음')
+        second.close()
+        self.assertEqual(self.drafts('full'), [])
+        form = self.open_question('full', context.new_page())
+        expect(form.get_by_role('textbox')).to_have_value('먼저 쓴 글')
+
+    def test_unsaved_picture_reviews_of_an_older_hub_are_all_taken_over(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('Older', 'Earlier', 'Same', question='어느 쪽?', options=[dict(key='A', label='둥근 쪽'), dict(key='B', label='넓은 쪽')])
+        self.request(f'/api/save-markup?{urlencode(dict(asset_id="Props/Older", kind="photo"))}', 'POST', png((1, 2, 3)), {'Content-Type': 'image/png'},
+                     expected=201)
+        record = self.get('/api/review', id='Props/Older')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FOlder')
+        panel = self.page.locator('#review-panel')
+        note = panel.get_by_role('textbox', name='고칠 점')
+        # As the page before this one wrote it: a phone for the device, a tab for itself. The other one was for an earlier state.
+        form = dict(status='changes', notes='', tags=[], pendingTag='', base_updated_at=record['updated_at'], request=record['review_request'],
+                    picked=['B'], other='', otherChecked=False, reason='', optionNotes={}, usedPrecheck=False, decided=True)
+        texts = dict(localStorage='터치로 쓰던 글', sessionStorage='탭에서 쓰던 글')
+        old = [['Props/Earlier', form | dict(notes='훨씬 전에 쓰던 글', picked=[], base_updated_at='2026-01-01T00:00:00.000000Z', request={})]]
+        # The same text twice, once with an attachment more. And one of another project that was at this address.
+        same = ['Props/Same', form | dict(notes='같은 글', base_updated_at=None, request=self.get('/api/review', id='Props/Same')['review_request'])]
+        other_project = ['Props/OfAnotherProject', form]
+        for store, text in texts.items():
+            before = [['Props/Older', []], ['Props/Same', [] if store == 'localStorage' else [dict(path='a.png', kind='photo', note='')]]]
+            self.page.evaluate('([store, value]) => window[store].setItem("asset-hub-review-drafts", value)', [store, json.dumps(
+                dict(drafts=[['Props/Older', form | dict(notes=text)], same, *([*old, other_project] if store == 'sessionStorage' else [])], roundEdits=[],
+                     attachmentsAtSave=before))])
+        self.page.reload()
+        other = panel.get_by_role('region', name='다른 곳에서 쓰던 글이 있습니다')
+        expect(other).to_be_visible()
+        shown = note.input_value()
+        rest, = set(texts.values()) - {shown}
+        expect(other).to_contain_text(rest)
+        kept = [self.page.evaluate('store => window[store].getItem("asset-hub-review-drafts")', store) for store in texts]
+        self.assertEqual((kept[0], json.loads(kept[1])['drafts']), (None, [other_project]))
+        self.until(lambda: len(self.get('/api/review', id='Props/Same').get('drafts', [])) == 2)
+        # The picture was attached after the last save, so it is still something unsaved, and stays that over a reload.
+        stored = lambda: {draft['answer']['notes']: draft.get('attachments') for draft in self.get('/api/review', id='Props/Older').get('drafts', [])}
+        self.until(lambda: stored() == dict.fromkeys(texts.values(), []))
+        # Not looked at yet, and still there after another reload.
+        self.page.reload()
+        expect(other).to_contain_text(rest)
+        other.get_by_role('button', name='다른 글로 바꾸기').click()
+        expect(note).to_have_value(rest)
+        expect(other).to_have_count(0)
+        self.until(lambda: set(stored()) == {rest})
+        self.page.goto('about:blank')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2FEarlier')
+        expect(panel.get_by_role('region', name='지난번에 쓰던 글')).to_contain_text('훨씬 전에 쓰던 글')
+        self.assertEqual(self.errors, [])
+
+    def test_a_draft_brings_its_own_attachment_baseline_when_it_is_chosen(self):
+        from playwright.sync_api import expect
+
+        self.queue_pictures('PhotoIsNew', 'PhotoWasSaved')
+        self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox')
+        stores = 'localStorage', 'sessionStorage'
+        drafts, attached = {store: [] for store in stores}, {store: [] for store in stores}
+        baselines = {}
+        for name in ('PhotoIsNew', 'PhotoWasSaved'):
+            asset_id = f'Props/{name}'
+            requested = self.get('/api/review', id=asset_id)['review_request']['requested_at']
+            self.post_review(dict(asset_id=asset_id, status='changes', notes='저장한 글', base_requested_at=requested, base_updated_at=None))
+            self.request(f'/api/save-markup?{urlencode(dict(asset_id=asset_id, kind="photo"))}', 'POST', png((1, 2, 3)), {'Content-Type': 'image/png'},
+                         expected=201)
+            record = self.get('/api/review', id=asset_id)
+            photo = [{key: item.get(key) or '' for key in ('path', 'kind', 'note')} for item in record['markups']]
+            # The page before this one left the same words twice. The one from the tab comes last, so it is in the form at first.
+            baselines[name] = ([], photo) if name == 'PhotoIsNew' else (None, [])
+            for store, baseline in zip(stores, baselines[name]):
+                drafts[store].append([asset_id, dict(status='changes', notes='고친 글', tags=[], pendingTag='', base_updated_at=record['updated_at'],
+                                                     request=record['review_request'], picked=[], other='', otherChecked=False, reason='',
+                                                     optionNotes={}, usedPrecheck=False, decided=True)])
+                if baseline is not None:
+                    attached[store].append([asset_id, baseline])
+        for store in stores:
+            self.page.evaluate('([store, value]) => window[store].setItem("asset-hub-review-drafts", value)', [store, json.dumps(
+                dict(drafts=drafts[store], roundEdits=[], attachmentsAtSave=attached[store]))])
+        panel = self.page.locator('#review-panel')
+        note, save = panel.get_by_role('textbox', name='고칠 점'), panel.locator('#save-review')
+        other = panel.get_by_role('region', name='다른 곳에서 쓰던 글이 있습니다')
+        kept = lambda name: [(draft['answer']['notes'], draft.get('attachments')) for draft in self.get('/api/review', id=f'Props/{name}').get('drafts', [])]
+        for name, expected in baselines.items():
+            with self.subTest(name):
+                self.page.goto('about:blank')
+                self.page.goto(f'http://127.0.0.1:{self.server.server_port}/#inbox=Props%2F{name}')
+                expect(note).to_have_value('고친 글')
+                self.until(lambda: kept(name) == [('고친 글', baseline) for baseline in expected])
+                other.get_by_role('button', name='다른 글로 바꾸기').click()
+                expect(other).to_have_count(0)
+                self.until(lambda: len(kept(name)) == 1)
+                note.fill('저장한 글')
+                if name == 'PhotoIsNew':
+                    # Only the photo is new since the last save, and that is still something to save.
+                    self.until(lambda: kept(name) == [('저장한 글', [])])
+                    expect(save).to_be_enabled()
+                    save.click()
+                    expect(panel.locator('#review-save-status')).to_contain_text('저장됨')
+                else:
+                    # Written after the photo was there: with the saved words again, nothing is left to save.
+                    expect(save).to_be_disabled()
+                self.until(lambda: kept(name) == [])
+        self.assertEqual(self.errors, [])
+
+    def test_a_withdrawn_question_shows_the_draft_of_the_round_before(self):
+        from playwright.sync_api import expect
+
+        for name, write in (('words', lambda form: form.get_by_role('textbox').fill('첫 판에 쓴 말')),
+                            ('picks', lambda form: form.get_by_role('radio', name='세 단계').check())):
+            with self.subTest(name):
+                form = self.ask(question(name))
+                write(form)
+                self.until(lambda: self.record(name).get('drafts'))
+                self.server.hub.ask_questions([question(name, replaces=1, options=[dict(key='A', label='새 보기'), dict(key='B', label='다른 보기')])],
+                                              requester_id='21')
+                self.server.hub.withdraw_question(name, '필요 없음')
+                self.page.goto('about:blank')
+                self.open_question(name)
+                expect(form).to_contain_text('AI가 거둔 질문')
+                expect(form).to_contain_text('첫 판에 쓴 말' if name == 'words' else '세 단계')
+
+    def test_a_withdrawn_question_keeps_the_draft_until_the_user_deletes_it(self):
+        from playwright.sync_api import expect
+
+        form = self.ask(question('back'))
+        form.get_by_role('textbox').fill('쓰던 말')
+        self.until(lambda: self.drafts('back'))
+        self.server.hub.withdraw_question('back', '그림으로 다시 묻습니다')
+        # The page looks for changes every five seconds.
+        expect(form).to_contain_text('AI가 거둔 질문', timeout=15000)
+        for text in ('그림으로 다시 묻습니다', '쓰던 말'):
+            expect(form).to_contain_text(text)
+        self.assertEqual(self.errors, [])
+        expect(form.get_by_role('radio')).to_have_count(0)
+        form.get_by_role('button', name='질문과 쓰던 답 지우기').click()
+        expect(self.page.locator('#inbox-cards .queue-row')).to_have_count(0)
+        expect(self.page.locator('#review-empty')).to_be_visible()
+        self.until(lambda: self.drafts('back') == [])
 
     def test_narrow_review_stacks_the_list_the_stage_and_the_answer(self):
         from playwright.sync_api import expect
@@ -6693,7 +7293,7 @@ class ProjectAndCLI(unittest.TestCase):
             self.assertEqual((library['name'], library['path']), ('DemoAssets', '.'))
             self.assertEqual([folder['path'] for folder in self.fetch(connection, '/api/folder?path=.')['folders']], ['Props'])
             self.fetch(connection, '/api/engine-sync', expected=404)
-            result = self.fetch(connection, '/api/review', dict(asset_id='Props/Bench', status='approved'))
+            result = self.fetch(connection, '/api/review', dict(project=catalog['project'], asset_id='Props/Bench', status='approved'))
             self.assertEqual(read_json(root / '.assethub' / REVIEW_FILE)['Props/Bench'],
                              {key: value for key, value in result.items() if key != 'round_state'})
         self.assertFalse((root / 'hub_config.json').exists())
@@ -6715,7 +7315,7 @@ class ProjectAndCLI(unittest.TestCase):
             result = self.fetch(connection, '/api/asset?id=Props%2FAlpha')
             self.assertEqual(result['links'], [{'path': '/Game/Props/Alpha/SM_Alpha', 'source': 'ContentPaths.json',
                                                 'kind': 'package', 'exists': True}])
-            self.fetch(connection, '/api/review', dict(asset_id='Props/Alpha', status='approved'))
+            self.fetch(connection, '/api/review', dict(project=listing['project'], asset_id='Props/Alpha', status='approved'))
             snippet = self.fetch(connection, '/api/ai/mcp-config')['omp']
             entry = json.loads(snippet)['mcpServers']['game-asset-hub']
             response, = mcp_exchange([entry['command'], *entry['args']], [mcp_call(1, 'get_asset_review',
@@ -7293,7 +7893,7 @@ class TernDelivery(HTTPFixture):
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=asset_id, summary='확인') for asset_id in asset_ids]))
 
     def save(self, asset_id, **fields):
-        return self.request('/api/review', 'POST', dict(asset_id=asset_id, status='changes', **fields))[0]
+        return self.post_review(dict(asset_id=asset_id, status='changes', **fields))[0]
 
     def edit(self, asset_id, **fields):
         return self.save(asset_id, base_updated_at=self.get('/api/review', id=asset_id)['updated_at'], **fields)
@@ -7999,11 +8599,16 @@ class QuestionTests(HTTPFixture):
                     base_updated_at=record.get('updated_at'))
 
     def answer(self, name, expected=200, **fields):
-        return self.request('/api/review', 'POST', self.round(name) | fields, expected=expected)[0]
+        return self.post_review(self.round(name) | fields, expected=expected)[0]
 
-    def draft(self, at, version, notes, expected=200, **fields):
-        return self.request('/api/review/draft', 'POST', {**at, 'version': version, 'draft': dict(notes=notes), **fields},
-                            expected=expected)[0]
+    def draft(self, at, key, notes, seq=1, expected=200, **fields):
+        """What a page stores while somebody writes: its own draft, and the names of those to take out."""
+        body = dict(project=self.hub.identity, asset_id=at['asset_id'], key=key, seq=seq, at=seq, requested_at=at.get('base_requested_at'), answered_at=None,
+                    answer=dict(notes=notes), label='', used={})
+        return self.request('/api/review/draft', 'POST', body | fields, expected=expected)[0]
+
+    def drafts(self, name):
+        return [(draft['key'], draft['answer']['notes']) for draft in self.review(name).get('drafts', [])]
 
     def send(self, *names, expected=200, **body):
         versions = {f'question:{name}': self.review(name)['round_state']['guard'] for name in names}
@@ -8035,6 +8640,7 @@ class QuestionTests(HTTPFixture):
         group = row['question']['group']
         self.assertEqual((group['title'], group['index'], group['count']), ('차고 규칙', 1, 3))
         self.assertEqual(self.rows()['repair-place']['question']['group'], {**group, 'index': 3})
+        self.assertEqual(group['answered'], 0)
 
         self.answer('repair-steps', picked=['A'], used_precheck=True)
         self.assertEqual([name for name, row in self.rows().items() if row['round_state']['deliverable']], ['repair-steps'])
@@ -8052,6 +8658,9 @@ class QuestionTests(HTTPFixture):
             delivery=int(re.search(r'전달 번호: (\d+)', prompt)[1]), state='handled', note='반영했습니다')])[0])
         self.assertEqual([self.review(name)['round_state']['state'] for name in ('repair-steps', 'repair-cost', 'repair-place')],
                          ['handled', 'waiting', 'waiting'])
+        # Only an answer counts: one that was taken back is not answered.
+        self.server.hub.withdraw_question('repair-cost', '필요 없음')
+        self.assertEqual(self.rows()['repair-place']['question']['group']['answered'], 1)
 
     def test_every_way_to_answer_says_what_the_user_did_and_never_asks_to_be_shown_again(self):
         ways = {
@@ -8088,27 +8697,23 @@ class QuestionTests(HTTPFixture):
         secret = '아직 보내지 않은 글'
         self.ask('steps')
         at = self.round('steps')
-        self.assertTrue(self.draft(at, 'pc-1', secret)['saved'])
+        self.draft(at, 'pc', secret)
         restarted = create_server(self.root, 0, FIXTURE_CONFIG)
         restarted.server_close()
-        self.assertEqual(restarted.hub.reviews()['question:steps']['draft']['answer'], dict(notes=secret))
-        self.assertEqual((self.review('steps')['draft']['version'], self.rows()['steps']['has_draft']), ('pc-1', True))
+        self.assertEqual([draft['answer'] for draft in restarted.hub.reviews()['question:steps']['drafts']], [dict(notes=secret)])
+        self.assertTrue(self.rows()['steps']['has_draft'])
         self.assertEqual(self.review('steps')['round_state']['state'], 'waiting')
 
         self.ask(question('steps', replaces=1))
         # What was typed until the page heard of the new round.
-        late = self.draft(at, 'pc-2', secret + ' 끝', seen=['pc-1'])
-        self.assertEqual((late['saved'], late['round'], late['closed']), (True, 1, True))
-        record = self.review('steps')
-        self.assertNotIn('draft', record)
-        self.assertEqual((record['last_draft']['round'], record['last_draft']['answer']), (1, dict(notes=secret + ' 끝')))
-
-        self.draft(self.round('steps'), 'pc-3', secret)
+        self.draft(at, 'pc', secret + ' 끝', seq=2)
+        self.assertEqual(self.review('steps')['drafts'][0]['requested_at'], at['base_requested_at'])
+        self.draft(self.round('steps'), 'pc-new', secret)
         self.hub.withdraw_question('steps', '다른 결정으로 풀렸습니다')
         row = self.rows()['steps']
         self.assertEqual((row['inbox_state'], row['round_state']['state'], row['question']['withdrawn_reason'], row['has_draft']),
                          ('withdrawn', 'withdrawn', '다른 결정으로 풀렸습니다', True))
-        self.assertEqual(self.review('steps')['draft']['answer'], dict(notes=secret))
+        self.assertEqual(self.drafts('steps'), [('pc', secret + ' 끝'), ('pc-new', secret)])
         self.answer('steps', expected=409, picked=['A'])
         for reply in mcp_exchange(self.command, [mcp_call(1, 'get_asset_review', asset_id_or_path='question:steps'),
                                                  mcp_call(2, 'list_pending_reviews', status='all'), mcp_call(3, 'get_hub_status')]):
@@ -8120,12 +8725,62 @@ class QuestionTests(HTTPFixture):
 
     def test_a_question_taken_back_stays_while_an_earlier_round_holds_a_draft(self):
         self.ask('steps')
-        self.draft(self.round('steps'), 'pc-1', '첫 판에 쓴 글')
+        self.draft(self.round('steps'), 'pc', '첫 판에 쓴 글')
         self.ask(question('steps', replaces=1))
         self.hub.withdraw_question('steps', '필요 없음')
         row = self.rows()['steps']
-        self.assertEqual((row['inbox_state'], row['has_draft']), ('withdrawn', True))
-        self.assertEqual(self.review('steps')['last_draft']['answer'], dict(notes='첫 판에 쓴 글'))
+        self.assertEqual((row['inbox_state'], row['has_draft'], self.drafts('steps')), ('withdrawn', True, [('pc', '첫 판에 쓴 글')]))
+        self.draft(self.round('steps'), 'any', None, answer=None, gone={'pc': 1})
+        self.assertNotIn('steps', self.rows())
+
+    def test_a_draft_leaves_only_when_it_is_named_as_it_is(self):
+        self.ask('steps')
+        first = self.round('steps')
+        self.draft(first, 'phone', '전화에서 쓴 글')
+        self.draft(first, 'pc', '컴퓨터에서 쓴 글', seq=3)
+        self.draft(first, 'pc', '늦게 온 글', seq=2)
+        self.assertEqual(self.drafts('steps'), [('phone', '전화에서 쓴 글'), ('pc', '컴퓨터에서 쓴 글')])
+        # A page of another project, or one that does not say, neither answers nor takes a draft out.
+        for project in ('another-project', None):
+            refused = self.answer('steps', 409, project=project, picked=['A'], drafts={'pc': 3, 'phone': 1})
+            self.assertEqual(refused['error']['id'], 'this_page_belongs_to_another_project')
+        self.assertEqual((len(self.drafts('steps')), self.review('steps').get('updated_at')), (2, None))
+        # Written on since the page with the answer saw it.
+        self.draft(first, 'phone', '더 쓴 글', seq=2)
+        self.answer('steps', picked=['A'], used_precheck=True, drafts={'pc': 3, 'phone': 1})
+        self.assertEqual((self.drafts('steps'), self.rows()['steps']['has_draft']), ([('phone', '더 쓴 글')], True))
+        self.send('steps')
+        self.ask(question('steps', replaces=1))
+        self.answer('steps', picked=['A'])
+        self.send('steps')
+        self.ask(question('steps', replaces=2))
+        self.assertEqual(self.drafts('steps'), [('phone', '더 쓴 글')])
+        # An AI client with the code of an older hub closes a round with all that is in it.
+        with self.hub.review_transaction(write=True):
+            reviews = self.hub.read_reviews()
+            record = reviews['question:steps']
+            record['history'][0]['drafts'] = record.pop('drafts')
+            self.hub.write_reviews(reviews)
+        self.assertEqual(self.drafts('steps'), [('phone', '더 쓴 글')])
+        # Going on with it on another page puts it into the draft of that page.
+        self.draft(first, 'pc-2', '이어서 쓴 글', gone={'phone': 2})
+        self.assertEqual(self.drafts('steps'), [('pc-2', '이어서 쓴 글')])
+        self.answer('steps', picked=['A'], drafts={'pc-2': 1})
+        self.assertEqual(self.drafts('steps'), [])
+
+        now = self.round('steps')
+        self.assertEqual(self.draft(now, 'pc-3', '', requested_at='2026-01-01T00:00:00Z', expected=409)['error']['id'],
+                         'the_review_request_changed_copy_your_draft')
+        self.draft(now, 'pc-3', '', project='another', expected=409)
+        for wrong in (dict(picked=[1]), dict(status='approved'), dict(notes=3), dict(notes='글' * 20000)):
+            self.draft(now, 'pc-3', '', expected=400, answer=wrong)
+        self.draft(now, 'k' * 65, '', expected=400)
+        for wrong in (dict(seq=0), dict(seq='1'), dict(used=['pc']), dict(gone={'pc': '1'}), dict(more=1), dict(attachments=[1])):
+            self.draft(now, 'pc-3', '', expected=400, **wrong)
+        for number in range(50):
+            self.draft(now, f'many-{number}', '글')
+        self.draft(now, 'one-more', '글', expected=409)
+        self.assertEqual(len(self.drafts('steps')), 50)
 
     def test_the_preference_log_takes_no_answers_to_questions(self):
         self.hub.save_taste_settings({'enabled': True})
@@ -8150,36 +8805,28 @@ class QuestionTests(HTTPFixture):
                 self.assertEqual(sorted(found), names)
                 self.assertEqual({self.review(name)['round_state']['state'] for name in names}, {'sent'})
 
-    def test_a_draft_from_another_device_is_kept_until_the_page_has_shown_it(self):
-        self.ask('steps')
-        at = self.round('steps')
-        self.draft(at, 'phone-1', '전화에서 쓴 글')
-        refused = self.draft(at, 'pc-1', '컴퓨터에서 쓴 글')
-        self.assertEqual((refused['saved'], refused['draft']['answer']), (False, dict(notes='전화에서 쓴 글')))
-        # The reply to the first text got lost, so the page sends the second one knowing only its own versions.
-        self.assertTrue(self.draft(at, 'pc-2', '합친 글', seen=['phone-1', 'pc-1'])['saved'])
-        self.assertFalse(self.draft(at, 'pc-1', '늦게 온 글', seen=['phone-1'])['saved'])
-        self.draft(at, 'phone-2', '더 쓴 글', seen=['pc-2'])
-        record = self.answer('steps', picked=['A'], used_precheck=True, drafts=['pc-2'])
-        self.assertEqual(record['draft']['answer'], dict(notes='더 쓴 글'))
-        self.assertTrue(self.rows()['steps']['has_draft'])
-        self.assertNotIn('draft', self.answer('steps', picked=['B'], drafts=['phone-2']))
-        self.assertEqual(self.draft(at, 'pc-3', '답한 뒤에 온 글', expected=409)['error']['id'], 'the_review_request_changed_copy_your_draft')
-        self.draft(self.round('steps'), 'pc-4', '지울 글')
-        self.assertIsNone(self.draft(self.round('steps'), 'pc-5', '', draft=None, seen=['pc-4'])['draft'])
-        for wrong in (dict(picked=[1]), dict(status='approved'), dict(notes=3), dict(notes='글' * 20000)):
-            self.draft(self.round('steps'), 'pc-6', '', expected=400, draft=wrong)
+    def test_a_draft_that_changes_an_answer_goes_with_it_when_something_is_attached(self):
+        self.post_review(dict(asset_id=self.alpha, status='changes', notes='고쳐 주세요'))
+        before = self.review_of_alpha()['round_state']['answered_at']
+        self.draft(dict(asset_id=self.alpha), 'pc', '더 고칠 것', answered_at=before)
+        self.draft(dict(asset_id=self.alpha), 'old', '전에 쓴 글')
+        self.request(f'/api/save-markup?{urlencode(dict(asset_id=self.alpha, kind="photo"))}', 'POST', png((1, 2, 3)), {'Content-Type': 'image/png'},
+                     expected=201)
+        review = self.review_of_alpha()
+        self.assertNotEqual(review['round_state']['answered_at'], before)
+        self.assertEqual({draft['key']: draft['answered_at'] for draft in review['drafts']},
+                         {'pc': review['round_state']['answered_at'], 'old': None})
 
     def test_a_picture_review_keeps_a_draft_without_becoming_a_review(self):
         written = dict(status='changes', notes='#1 손잡이', tags=['색'], pending_tag='모', picked=[], other='', other_checked=False, reason='',
                        option_notes={}, used_precheck=False, decided=True)
-        self.draft(dict(asset_id=self.alpha), 'pc-1', '', draft=written)
-        self.assertEqual(self.get('/api/asset', id=self.alpha)['review']['draft']['answer'], written)
+        self.draft(dict(asset_id=self.alpha), 'pc', '', answer=written)
+        self.assertEqual([draft['answer'] for draft in self.get('/api/asset', id=self.alpha)['review']['drafts']], [written])
         self.assertEqual((self.get('/api/reviews/pending'), self.hub.review_rows('all'), self.rows()), ({}, [], {}))
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='확인')]))
-        self.assertEqual(self.review_of_alpha()['last_draft']['answer'], written)
-        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='changes', notes='고쳐 주세요'))
-        self.assertTrue(self.review_of_alpha().keys().isdisjoint(('draft', 'last_draft')))
+        self.assertEqual(self.review_of_alpha()['drafts'][0]['answer'], written)
+        self.post_review(dict(asset_id=self.alpha, status='changes', notes='고쳐 주세요', drafts={'pc': 1}))
+        self.assertNotIn('drafts', self.review_of_alpha())
         self.assertNotIn('손잡이', json.dumps(self.get('/api/reviews/handoff', status='all'), ensure_ascii=False))
 
     def review_of_alpha(self):
@@ -8234,7 +8881,7 @@ class QuestionTests(HTTPFixture):
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='확인')]))
         for name in ('first', 'second', 'gone', 'nobody'):
             self.answer(name, picked=['B'])
-        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved'))
+        self.post_review(dict(asset_id=self.alpha, status='approved'))
         sent = self.request('/api/ai/send', 'POST', dict(status='actionable'))[0]
         self.assertEqual((sent['mode'], sent['sent_count'], sent['queued_count']), ('split', 3, 5))
         self.assertEqual({row['asset_ids'][0]: (row['mode'], (row['problem'] or {}).get('id')) for row in sent['deliveries']},
@@ -8292,7 +8939,7 @@ class TasteExport(HTTPFixture):
         self.addCleanup(self.clear_reviews)
 
     def save(self, **fields):
-        return self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='changes', **fields))[0]
+        return self.post_review(dict(asset_id=self.alpha, status='changes', **fields))[0]
 
     @staticmethod
     def local_day(record):
@@ -8366,7 +9013,7 @@ class TasteExport(HTTPFixture):
         self.addCleanup(self.log.unlink, missing_ok=True)
         self.request(self.endpoint, 'POST', dict(enabled=True))
         for asset, reason, file in (('SourceAudio/Hits', 'Too sharp', self.sound), (self.alpha, 'Good shape', self.request_picture)):
-            self.request('/api/review', 'POST', dict(asset_id=asset, status='changes', reason=reason, focused_file=file))
+            self.post_review(dict(asset_id=asset, status='changes', reason=reason, focused_file=file))
         rows = [json.loads(line) for line in self.log.read_text(encoding='utf-8').splitlines()][-2:]
         self.assertEqual([(row['images'], row.get('sounds')) for row in rows],
                          [([], [self.sound]), ([self.request_picture], None)])
@@ -8434,7 +9081,7 @@ class AIIntegration(HTTPFixture):
         self.get('/api/assets')
 
     def save(self, asset_id, status='changes', **fields):
-        return self.request('/api/review', 'POST', dict(asset_id=asset_id, status=status, **fields))[0]
+        return self.post_review(dict(asset_id=asset_id, status=status, **fields))[0]
 
     def deliver(self, **body):
         return self.request('/api/ai/send', 'POST', body)[0]
@@ -8533,8 +9180,7 @@ class AIIntegration(HTTPFixture):
         fallback = self.deliver(dry_run=True)
         copied = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
         self.assertEqual((copied['mode'], copied['sent_count'], copied['unsent_count']), ('mark_sent', 1, 0))
-        updated, headers = self.request('/api/review', 'POST',
-                                        dict(asset_id=self.alpha, status='hold', notes='new note', base_updated_at=first['updated_at']))
+        updated, headers = self.post_review(dict(asset_id=self.alpha, status='hold', notes='new note', base_updated_at=first['updated_at']))
         self.assertEqual((headers['X-Asset-Hub-Unsent-Count'], updated['sent_at']), ('1', None))
         ignored = self.deliver(mark_sent=True, review_versions=fallback['review_versions'])
         self.assertEqual((ignored['sent_count'], ignored['unsent_count']), (0, 1))
@@ -8602,7 +9248,7 @@ class AIIntegration(HTTPFixture):
         self.assertEqual({row['inbox_state'] for row in inbox_all['items']}, {'waiting'})
 
         # Review only Alpha (approved!) and leave Beta untouched.
-        saved_alpha, headers = self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', notes='좋아요 통과'))
+        saved_alpha, headers = self.post_review(dict(asset_id=self.alpha, status='approved', notes='좋아요 통과'))
         self.assertEqual(headers.get('X-Asset-Hub-Inbox-Count'), '2')
         self.assertEqual(headers.get('X-Asset-Hub-Inbox-Waiting-Count'), '1')
         self.assertEqual(headers.get('X-Asset-Hub-Inbox-Reviewed-Count'), '1')
@@ -8623,8 +9269,8 @@ class AIIntegration(HTTPFixture):
         # Re-requesting an already-approved asset and approving it again still marks it reviewed.
         self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=self.alpha, summary='2차 재확인')]))
         self.assertEqual(self.get('/api/review-inbox', scope='waiting')['inbox_waiting_count'], 2)
-        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', notes='좋아요 통과',
-                                                 base_updated_at=saved_alpha['updated_at']), expected=409)
+        self.post_review(dict(asset_id=self.alpha, status='approved', notes='좋아요 통과',
+                              base_updated_at=saved_alpha['updated_at']), expected=409)
         self.save(self.alpha, 'approved', notes='2차 확인 완료')
         reviewed = self.get('/api/review-inbox', scope='reviewed')
         self.assertEqual([row['asset_id'] for row in reviewed['items']], [self.alpha])
@@ -8896,20 +9542,20 @@ class AIIntegration(HTTPFixture):
                       option_notes={'A': '곡선 확인 #1 #1', 'B': '너무 넓어요.'})
         body = dict(asset_id=self.alpha, status='changes', base_requested_at=inbox['requested_at'],
                     base_updated_at=reason_photo['review']['updated_at'], **answer)
-        self.request('/api/review', 'POST', {**body, 'picked': ['D']}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'picked': ['A', 'A']}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'reason': '가' * 2001}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'other': '가' * 501}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'option_notes': {'D': '없는 선택지'}}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'option_notes': {'other': '별도 기타 메모'}}, expected=400)
-        self.request('/api/review', 'POST', {**body, 'option_notes': {'A': '가' * 2001}}, expected=400)
+        self.post_review({**body, 'picked': ['D']}, expected=400)
+        self.post_review({**body, 'picked': ['A', 'A']}, expected=400)
+        self.post_review({**body, 'reason': '가' * 2001}, expected=400)
+        self.post_review({**body, 'other': '가' * 501}, expected=400)
+        self.post_review({**body, 'option_notes': {'D': '없는 선택지'}}, expected=400)
+        self.post_review({**body, 'option_notes': {'other': '별도 기타 메모'}}, expected=400)
+        self.post_review({**body, 'option_notes': {'A': '가' * 2001}}, expected=400)
         self.assertFalse(self.taste_log.exists())
 
-        saved, _ = self.request('/api/review', 'POST', body)
+        saved, _ = self.post_review(body)
         self.assertEqual(saved['choice'], answer)
         self.assertEqual(saved['notes'], note)
         self.assertEqual(saved['review_request']['recommended'], ['B'])
-        self.request('/api/review', 'POST', {**body, 'base_updated_at': saved['updated_at'], 'picked': ['C', 'A']})
+        self.post_review({**body, 'base_updated_at': saved['updated_at'], 'picked': ['C', 'A']})
         lines = self.taste_log.read_text(encoding='utf-8').splitlines()
         fields, = map(json.loads, lines)
         at = saved['updated_at']
@@ -9013,7 +9659,7 @@ class AIIntegration(HTTPFixture):
         self.assertEqual(mcp_result(queued)['queued'][0]['options'], options)
         # An answer without a result is refused whole: stored, it could never be delivered.
         for reason in ('', '느낌이 좋아요'):
-            self.request('/api/review', 'POST', dict(asset_id=self.beta, status='unreviewed', picked=[], other='', reason=reason), expected=400)
+            self.post_review(dict(asset_id=self.beta, status='unreviewed', picked=[], other='', reason=reason), expected=400)
         self.assertEqual(self.get('/api/review', id=self.beta)['status'], 'unreviewed')
         self.assertEqual(self.get('/api/review-inbox', scope='reviewed')['items'], [])
         self.assertFalse(self.taste_log.exists())
@@ -9113,7 +9759,7 @@ class AIIntegration(HTTPFixture):
         inbox, = self.get('/api/review-inbox', scope='waiting')['items']
         self.assertEqual(inbox['choice']['reason'], '')
         self.request('/api/review-inbox', 'POST', body)
-        self.request('/api/review', 'POST', dict(asset_id=self.alpha, status='approved', picked=['A'],
+        self.post_review(dict(asset_id=self.alpha, status='approved', picked=['A'],
                      base_updated_at=inbox['updated_at'], base_requested_at=requested_at), expected=409)
         self.assertEqual(len(self.taste_log.read_text(encoding='utf-8').splitlines()), 1)
 

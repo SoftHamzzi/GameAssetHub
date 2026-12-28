@@ -46,10 +46,10 @@ from index_cache import IndexCache, MISS
 from language_packs import MAX_PLUGIN_ZIP, LanguagePacks, PluginStore
 from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, IMAGE_REF, QUESTION, SENDABLE, add_delivery, add_to_delivery,
                            answer_kind, answer_time, answered_after_request, answer_options, attachment_snapshots, confirm_delivery,
-                           decision, deliveries, delivery_state, draft_fields, inbox_state, is_question, keep_deliveries, last_sent,
-                           next_delivery, note_label, other_attempts, overdue_answers, page_review, public_review, public_sent,
-                           question_fields, receipt, request_files, request_focus, review_result, round_state, unconfirmed_answers,
-                           without_draft)
+                           change_drafts, decision, deliveries, delivery_state, drafts_follow, drafts_of, inbox_state, is_question,
+                           keep_deliveries, last_sent, next_delivery, note_label, other_attempts, overdue_answers, page_drafts,
+                           page_review, public_review, public_sent, question_fields, receipt, request_files, request_focus,
+                           review_result, round_state, unconfirmed_answers, without_drafts)
 from thumbnails import (BLEND_THUMB_RENDERER, MAX_THUMB, ThumbnailCache, ThumbnailLocationError,
                         extract_blend_preview, glb_key, thumb_key)
 
@@ -77,11 +77,14 @@ MAX_QUESTION_NOTES = 4000
 # The longest text of each part of a question. Only the summary may have several lines.
 QUESTION_LIMITS = {'category': 12, 'question': 40, 'summary': 400, 'label': 60, 'good': 60, 'bad': 60, 'game': 100, 'does': 100, 'fails': 100,
                    'url': 100, 'group_title': 40, 'asker': 30, 'reason': 200}
-QUESTION_ANSWER_FIELDS = {'asset_id', 'picked', 'other_checked', 'notes', 'used_precheck', 'base_updated_at', 'base_requested_at', 'drafts'}
+QUESTION_ANSWER_FIELDS = {'project', 'asset_id', 'picked', 'other_checked', 'notes', 'used_precheck', 'base_updated_at', 'base_requested_at', 'drafts'}
 QUESTION_DRAFT_FIELDS = {'picked': list, 'other_checked': bool, 'notes': str, 'used_precheck': bool}
 DRAFT_FIELDS = {**QUESTION_DRAFT_FIELDS, 'status': str, 'decided': bool, 'other': str, 'reason': str, 'option_notes': dict,
                 'tags': list, 'pending_tag': str}
+# A draft in the store: what is in the form, and the round and the answer it was written for. `static/review-drafts.js` writes it.
+DRAFT_KEYS = {'key', 'seq', 'at', 'requested_at', 'answered_at', 'answer', 'label', 'used', 'attachments'}
 MAX_DRAFT = 64 * 1024
+MAX_DRAFTS = 50
 ATTACHMENT_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}
 OVERWRITE_TYPES = {**{ext: mime for mime, ext in ATTACHMENT_EXT.items()}, '.jpeg': 'image/jpeg'}
 # The page has a path of its own: Android tells installed web apps on one computer apart by path, not by port.
@@ -94,7 +97,7 @@ STATIC = {APP_PATH: 'index.html', '/style.css': 'style.css', '/app.js': 'app.js'
           '/review-media.js': 'review-media.js', '/image-studio.js': 'image-studio.js', '/image-inspect.js': 'image-inspect.js',
           '/media-text.js': 'media-text.js', '/actions-menu.js': 'actions-menu.js', '/catalog-query.js': 'catalog-query.js',
           '/batch-tools.js': 'batch-tools.js', '/download.js': 'download.js', '/studio-browser.js': 'studio-browser.js',
-          '/review-round.js': 'review-round.js', '/review-result.js': 'review-result.js', '/dom-sync.js': 'dom-sync.js',
+          '/review-round.js': 'review-round.js', '/review-drafts.js': 'review-drafts.js', '/question-form.js': 'question-form.js', '/review-result.js': 'review-result.js', '/dom-sync.js': 'dom-sync.js',
           '/studio-stage.js': 'studio-stage.js', '/studio-inspector.js': 'studio-inspector.js',
           '/thumb-renderer.js': 'thumb-renderer.js', '/image-crop.js': 'image-crop.js',
           '/fxrec.js': 'fxrec.js', '/effect-player.js': 'effect-player.js', '/flipbook.js': 'flipbook.js',
@@ -629,22 +632,25 @@ def question_answer(req, data):
     return answer
 
 
+def draft_names(value):
+    """Whether this names drafts: for each key the `seq` somebody saw."""
+    return isinstance(value, dict) and len(value) <= 200 and all(0 < len(key) <= 64 and type(seq) is int for key, seq in value.items())
+
+
 def valid_draft(draft, fields):
     def texts(values):
         return all(isinstance(value, str) for value in values)
 
-    return (isinstance(draft, dict) and not draft.keys() - fields.keys() and
-            all(type(value) is fields[key] for key, value in draft.items()) and
-            all(texts(value.values() if isinstance(value, dict) else value) for value in draft.values() if isinstance(value, (list, dict))) and
+    answer, attachments = draft['answer'], draft.get('attachments', [])
+    return (not DRAFT_KEYS - {'attachments'} - draft.keys() and type(draft['seq']) is int and draft['seq'] > 0 and type(draft['at']) is int and
+            isinstance(draft['key'], str) and draft_names({draft['key']: draft['seq']}) and draft_names(draft['used']) and
+            isinstance(draft['label'], str) and
+            all(draft[key] is None or isinstance(draft[key], str) for key in ('requested_at', 'answered_at')) and
+            isinstance(attachments, list) and all(isinstance(item, dict) and texts(item.values()) for item in attachments) and
+            isinstance(answer, dict) and not answer.keys() - fields.keys() and
+            all(type(value) is fields[key] for key, value in answer.items()) and
+            all(texts(value.values() if isinstance(value, dict) else value) for value in answer.values() if isinstance(value, (list, dict))) and
             len(json.dumps(draft)) <= MAX_DRAFT)
-
-
-def valid_version(value):
-    return isinstance(value, str) and 0 < len(value) <= 64
-
-
-def valid_versions(value):
-    return isinstance(value, list) and len(value) <= 200 and all(map(valid_version, value))
 
 
 def review_choice_answer(req, saved, data, completing):
@@ -816,13 +822,14 @@ def start_review_round(previous, req):
     history = previous.get('history', [])
     number = previous.get('round', 1)
     if (previous.get('review_request') or fields['status'] in ANSWERED_STATUSES or fields['notes'] or previous.get('choice') or
-            previous.get('markups') or previous.get('draft') or deliveries(previous)):
-        closed = {key: value for key, value in previous.items() if key != 'history'}
+            previous.get('markups') or deliveries(previous)):
+        closed = {key: value for key, value in previous.items() if key not in ('history', 'drafts')}
         closed.update(kind='round', round=number, archived_at=req['requested_at'])
         history = [*history, closed]
         number += 1
     return dict(status='unreviewed', notes='', tags=fields['tags'], starred=fields['starred'],
-                round=number, answered_at=None, sent_at=None, history=history, review_request=req)
+                round=number, answered_at=None, sent_at=None, history=history, review_request=req,
+                **({'drafts': previous['drafts']} if 'drafts' in previous else {}))
 
 
 def review_event(previous, fields, *, answer_request_on_save=True, editing_answer=True):
@@ -851,7 +858,7 @@ def review_event(previous, fields, *, answer_request_on_save=True, editing_answe
 def review_revision(reviews):
     """Changes with review content, and when time alone makes an answer one the user is told about. Not with a rewrite
     of the same answers, nor with every word of a draft: the lists show only that there is one."""
-    shown = {asset_id: {**record, 'draft': True} if 'draft' in record else record for asset_id, record in reviews.items()}
+    shown = {asset_id: {**record, 'drafts': True} if 'drafts' in record else record for asset_id, record in reviews.items()}
     return blake2b(json.dumps([shown, overdue_answers(reviews)], sort_keys=True).encode('ascii'),
                    digest_size=16).hexdigest()
 
@@ -990,7 +997,7 @@ class Hub:
             catalog = self.catalog(fresh=True)
         record = self.reviews().get(asset_id, {})
         detail = catalog.detail(asset_id, record, local=True)
-        detail['review'].update(draft_fields(record))
+        detail['review'].update(page_drafts(record))
         return detail
 
     def catalog_warnings(self, catalog):
@@ -1322,6 +1329,9 @@ class Hub:
         return reviews
 
     def save_review(self, data):
+        # A page that stayed open must not answer in the next hub at its address, where a review of the same name can be another one.
+        if data.get('project') != self.identity:
+            raise HubError(409, msg('this_page_belongs_to_another_project'))
         asset_id = data.get('asset_id')
         question = names_question(asset_id)
         if question:
@@ -1340,16 +1350,16 @@ class Hub:
             raise HubError(400, msg('check_the_review_status_note_12_000'))
         if question and len(notes.strip()) > MAX_QUESTION_NOTES:
             raise HubError(400, msg('an_answer_in_words_can_be_up_to', p1=MAX_QUESTION_NOTES))
-        # The drafts this answer was made from. One that was written somewhere else stays.
-        drafts = data.get('drafts', [])
-        if not valid_versions(drafts):
+        # The drafts this answer was made from go with it. Any other stays.
+        made_from = data.get('drafts', {})
+        if not draft_names(made_from):
             raise HubError(400, msg('check_the_draft'))
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             stored = reviews.get(asset_id, {})
             if question and not stored:
                 raise HubError(404, msg('question_not_found'))
-            draft, previous = stored.get('draft'), without_draft(stored)
+            previous = without_drafts(stored)
             if data.get('base_updated_at') != previous.get('updated_at'):
                 raise HubError(409, msg('the_review_was_saved_elsewhere_copy_your'))
             if not notes_supplied and any(key in data for key in CHOICE_FIELDS):
@@ -1363,62 +1373,51 @@ class Hub:
             focus = data.get('focused_file')
             if focus is not None and (not isinstance(focus, str) or not any(f['path'] == focus for f in asset.files)):
                 raise HubError(400, msg('the_file_being_reviewed_is_not_in'))
-            record, taste = self.answer_review(asset_id, previous, fields, data, focus)
-            keep_draft = draft and draft['version'] not in drafts
+            answered, taste = self.answer_review(asset_id, previous, fields, data, focus)
+            record = {**answered, 'drafts': stored['drafts']} if 'drafts' in stored else answered
+            changed = change_drafts(record, made_from)
             warning = None
-            if record is not previous or draft and not keep_draft:
-                reviews[asset_id] = {**record, 'draft': draft} if keep_draft else record
+            if answered is not previous or changed:
+                reviews[asset_id] = record
                 warning = self.write_review_answers(reviews, (taste,) if taste else ())
-            return reviews.get(asset_id, record), review_counts(reviews), warning
+            return record, review_counts(reviews), warning
 
     def save_draft(self, data):
         """Keep what somebody is writing, so that another device can go on with it. It is no answer, and no AI gets it.
 
-        The page names each text it stores with a `version` of its own, and in `seen` the versions it has stored or shown
-        before. A text that is not among them came from somewhere else: it stays, and the page asks which one to keep.
-        `base_requested_at` and `base_updated_at` name the round and the answer it was written for, as in `save_review`.
-        A text for a round that was closed in the meantime is kept with that round.
+        `gone` names drafts to take out (see `change_drafts`), and the other fields are a draft to keep, if there is an
+        `answer` among them. Each page writes drafts of its own, so nothing here ever takes the place of what somebody else
+        wrote. `project` is the one the page belongs to: one that stayed open must not write into the next hub at its address.
+        The reply holds all drafts of the review.
         """
-        asset_id, draft = data.get('asset_id'), data.get('draft')
-        version, seen = data.get('version'), data.get('seen', [])
+        asset_id, gone = data.get('asset_id'), data.get('gone', {})
+        draft = {key: data[key] for key in DRAFT_KEYS & data.keys()} if data.get('answer') is not None else None
         question = names_question(asset_id)
-        if (data.keys() != data.keys() & {'asset_id', 'draft', 'version', 'seen', 'base_requested_at', 'base_updated_at'} or
-                'draft' not in data or not valid_version(version) or not valid_versions(seen) or
-                draft is not None and not valid_draft(draft, QUESTION_DRAFT_FIELDS if question else DRAFT_FIELDS) or
-                question and not isinstance(data.get('base_requested_at'), str)):
+        if (data.keys() - DRAFT_KEYS - {'asset_id', 'gone', 'project'} or not draft_names(gone) or
+                draft and not valid_draft(draft, QUESTION_DRAFT_FIELDS if question else DRAFT_FIELDS)):
             raise HubError(400, msg('check_the_draft'))
+        if data.get('project') != self.identity:
+            raise HubError(409, msg('check_the_draft'))
         if not question:
             self.catalog().asset(asset_id)
-
-        def written_for(item):
-            req = item.get('review_request', {})
-            # One that an AI took back stays until the user removes it, and so does what he is still writing there.
-            if not (req.get('withdrawn_at') and not req.get('dismissed_at')):
-                req = answer_request(item)
-            return req.get('requested_at') == data.get('base_requested_at') and item.get('updated_at') == data.get('base_updated_at')
-
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             record = reviews.get(asset_id, {})
             if question and not record:
                 raise HubError(404, msg('question_not_found'))
-            closed = [old for old in record.get('history', []) if old.get('kind') == 'round']
-            item = next(filter(written_for, (record, *reversed(closed))), None)
-            if item is None:
+            # A picture can be reviewed without a request, a question cannot.
+            asked = {item.get('review_request', {}).get('requested_at') for item in (record, *record.get('history', ()))}
+            if draft and draft['requested_at'] not in (asked - {None} if question else asked | {None}):
                 raise HubError(409, msg('the_review_request_changed_copy_your_draft'))
-            stored = item.get('draft')
-            saved = not stored or stored['version'] == version or stored['version'] in seen
-            if saved and (draft is not None or stored) and not (stored and stored['version'] == version):
-                if draft is None:
-                    del item['draft']
-                else:
-                    item['draft'] = dict(version=version, saved_at=iso_time(), answer=draft)
+            if change_drafts(record, gone, draft):
+                if len(drafts_of(record)) > MAX_DRAFTS:
+                    raise HubError(409, msg('check_the_draft'))
                 if record:
                     reviews[asset_id] = record
                 else:
                     del reviews[asset_id]
                 self.write_reviews(reviews)
-            return dict(saved=saved, draft=item.get('draft'), round=item.get('round', 1), closed=item is not record)
+            return dict(drafts=drafts_of(record))
 
     def answer_review(self, asset_id, previous, fields, data, focus=None, *, complete_request=True):
         req = answer_request(previous)
@@ -1726,16 +1725,21 @@ class Hub:
         catalog = self.catalog() if catalog is None else catalog
         reviews = self.reviews() if reviews is None else reviews
         rows = []
+        # Of the questions asked together, also those that left the list. One that was taken back has no answer.
+        answered = {}
         for asset_id, record in reviews.items():
             lifecycle = round_state(record)
             if not lifecycle:
                 continue
+            group = record.get('review_request', {}).get('group')
+            if group and lifecycle['answered_at']:
+                answered[group['id']] = answered.get(group['id'], 0) + 1
             dismissed = record.get('review_request', {}).get('dismissed_at')
             if dismissed and not (queue and lifecycle['deliverable']):
                 continue
             state = inbox_state(lifecycle)
-            has_draft = bool(draft_fields(record))
-            if state == 'withdrawn' and not has_draft or queue and state == 'reviewed' and not lifecycle['deliverable']:
+            drafts = drafts_of(record)
+            if state == 'withdrawn' and not drafts or queue and state == 'reviewed' and not lifecycle['deliverable']:
                 continue
             if scope != 'all' and state != scope:
                 continue
@@ -1778,8 +1782,12 @@ class Hub:
                 sent_copy=public_sent(last_sent(record)),
                 attachments=self.review_attachments(record),
                 question=question,
-                has_draft=has_draft,
+                has_draft=bool(drafts),
+                **({'drafts': drafts} if queue else {}),
             ))
+        for row in rows:
+            if row['question'] and (group := row['question']['group']):
+                row['question']['group'] = {**group, 'answered': answered.get(group['id'], 0)}
         return sorted(rows, key=lambda row: (row['inbox_state'] == 'waiting', row['round_state']['deliverable'],
                                              row['round_state']['at'] or ''), reverse=True)
 
@@ -1798,6 +1806,9 @@ class Hub:
             resend = bool(source is record and info and info['state'] in SENDABLE - DELIVERABLE)
             request = answer_request(snapshot)
             rows.append(dict(asset_id=asset_id, path=asset.folder_ref if asset else asset_id,
+                             name=asset.name if asset else request.get('question') or asset_id.rsplit('/', 1)[-1],
+                             requested_at=request.get('requested_at'),
+                             drafts=drafts_of(record),
                              status=snapshot['status'], note=snapshot.get('notes', ''), choice=choice_for(snapshot),
                              request_summary=request.get('summary', ''), request_files=request_files(request),
                              question=question_fields(asset_id, request), sent_at=snapshot['sent_at'], attachments=self.review_attachments(snapshot),
@@ -1870,13 +1881,15 @@ class Hub:
                 entry = dict(path=self.paths.markup_prefix + path.name, **fields, created_at=iso_time())
                 record = reviews[asset.id] = review_event(previous, review_fields(previous), answer_request_on_save=False)
                 record['markups'] = [*previous.get('markups', []), entry]
+                drafts_follow(record, answer_time(previous))
                 try:
                     self.write_reviews(reviews)
                 except (OSError, HubError):
                     path.unlink()
                     raise
             return dict(attachment=entry, markups=record['markups'], status=record['status'], review=page_review(record),
-                        previous_updated_at=previous.get('updated_at'), **review_counts(reviews))
+                        previous_updated_at=previous.get('updated_at'), previous_answered_at=answer_time(previous),
+                        **review_counts(reviews))
 
     def change_attachment(self, data, delete=False):
         asset = self.catalog().asset(data.get('asset_id'))
@@ -1901,6 +1914,7 @@ class Hub:
                 if any(entry.get(key) != value for key, value in fields.items()):
                     record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
                     record['markups'] = [{**item, **fields} if item is entry else item for item in previous]
+                    drafts_follow(record, answer_time(original))
                     self.write_reviews(reviews)
             else:
                 # Legacy attachments can be detached, but their source files are never unlinked.
@@ -1922,6 +1936,7 @@ class Hub:
                 fields['notes'] = drop_image_ref(fields['notes'], removed)
                 record = reviews[asset.id] = review_event(original, fields, answer_request_on_save=False)
                 record['markups'] = [item for item in previous if item['path'] != ref]
+                drafts_follow(record, answer_time(original))
                 if choice := original.get('choice'):
                     renumbered = dict(choice, reason=drop_image_ref(choice.get('reason', ''), removed),
                                       other=drop_image_ref(choice.get('other', ''), removed))
@@ -1940,7 +1955,7 @@ class Hub:
                         self.write_reviews(reviews)
                         raise
             return dict(markups=record['markups'], review=page_review(record), previous_updated_at=original.get('updated_at'),
-                        **review_counts(reviews))
+                        previous_answered_at=answer_time(original), **review_counts(reviews))
 
     def review_attachments(self, record):
         attachments = []
@@ -1961,7 +1976,7 @@ class Hub:
         reviews = self.reviews() if reviews is None else reviews
         rows = []
         for asset_id, record in reviews.items():
-            if asset_ids is not None and asset_id not in asset_ids or not without_draft(record):
+            if asset_ids is not None and asset_id not in asset_ids or not without_drafts(record):
                 continue
             fields = review_fields(record)
             value = fields['status']
@@ -2178,14 +2193,15 @@ class Hub:
             self.dispatch_lock.release()
 
     def send_questions(self, rows, reviews, target_id, *, waiting):
-        """Send answers of which some are to questions. All go to the session the user chose. If he chose none, each goes to
-        the one that asked, in one delivery for each session, and picture reviews go to theirs as always. An answer whose
-        session is closed, or was never known, stays unsent: the user chooses another one. Answers to one session that are
-        too long for one delivery go in several.
+        """Send answers of which some are to questions. All go to `target_id`: the page names it, also when it is the session
+        that asked. Without it each goes to the one that asked, in one delivery for each session, and picture reviews go to
+        theirs as always. An answer whose session is closed, or was never known, stays unsent: the user chooses another one.
+        Answers to one session that are too long for one delivery go in several.
 
         `deliveries` in the reply says what became of each. A single one that is refused is an error, as in `ai_send`.
         """
-        groups = {}
+        groups, closed = {}, 'the_ai_that_asked_is_gone'
+        asked = target_id and all(row.get('question') and row['question']['requester_id'] == target_id for row in rows)
         for row in rows:
             asker = (True, row['question']['requester_id']) if row.get('question') else (False, None)
             groups.setdefault(asker if target_id is None else (True, None), []).append(row)
@@ -2196,11 +2212,11 @@ class Hub:
             draft = self.delivery_draft(answers, reviews, waiting=waiting)
             try:
                 if target_id is not None:
-                    target = self.bridge.confirm(target_id)
+                    target = self.bridge.confirm(target_id, **({'gone': closed} if asked else {}))
                 elif not questions:
                     target = self.bridge.confirm(None, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
                 else:
-                    target = self.bridge.confirm(asker, gone='the_ai_that_asked_is_gone') if asker else None
+                    target = self.bridge.confirm(asker, gone=closed) if asker else None
                 reply = self.deliver(draft, target) if target else dict(draft, mode='no_target')
             except HubError as exc:
                 if exc.status == 413 and questions and len(answers) > 1:
@@ -2247,7 +2263,7 @@ class Hub:
             sources = list(primary.values())
             attachments = self.review_attachments(record)
             rows.append(dict(asset_id=key, **fields, sources=sources, markups=attachments, round_state=lifecycle,
-                             updated_at=record.get('updated_at'), history=[without_draft(entry) for entry in record.get('history', [])]))
+                             updated_at=record.get('updated_at'), history=[without_drafts(entry) for entry in record.get('history', [])]))
             revision = ' (고친 답변, 같은 판)' if lifecycle['state'] == 'corrected' else ''
             markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}',
                              f'- 판 {lifecycle["round"]}{revision}', f'- 답변 버전: {lifecycle["answered_at"]}'))

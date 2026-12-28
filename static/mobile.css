@@ -176,6 +176,26 @@ input.batch-checkbox {top:0;left:0;width:44px;height:44px;appearance:none;border
 .inspector-pane.inspector-pane {padding:0 14px}
 .inspector-pane:not(#inspector-review) {padding-bottom:calc(16px + env(safe-area-inset-bottom))}
 #inspector-review {scroll-padding-bottom:96px}
+.workspace.workspace[data-kind=question]>.inspector {grid-area:1/2/-1/-1;border:0}
+.workspace.workspace[data-kind=question] .inspector-pane {scrollbar-gutter:auto}
+.workspace[data-kind=question] .review-list-foot>.ai-connection {display:none}
+/* The bar at the top says it. */
+:root[data-detail] .question-category {display:none}
+.question-form {padding-top:18px;font-size:15px}
+:is(.question-category,.question-label,.question-progress,.question-answered,.question-source,.question-foot,.question-picture span) {font-size:13px}
+:is(.question-option,.question-row>summary)>strong {font-size:16px}
+.question-fold>summary {display:list-item;align-content:center}
+.question-option {min-height:44px}
+.question-option input {width:22px;height:22px;margin:0}
+.question-words textarea {resize:none}
+.question-source a {display:inline-flex;align-items:center;min-height:44px;min-width:44px}
+.question-source {align-items:center}
+.question-send {bottom:0;margin-inline:-14px;padding:8px 14px calc(8px + env(safe-area-inset-bottom));background:var(--panel)}
+.question-send .actions {flex:1 1 220px}
+.question-send button {min-height:44px}
+.question-send .primary {flex:1;justify-content:center;font-size:16px}
+.question-send .question-target-line {min-height:44px}
+.question-foot {flex:1 1 220px;justify-content:space-between}
 .review-next {flex:none;min-height:48px;white-space:normal;font-size:15px}
 .request-picture {min-height:44px}
 .attachment-thumb {width:88px}
@@ -221,6 +241,7 @@ dialog,.popup,.asset-menu {overscroll-behavior:contain}
   .workspace.workspace>.library,.browser {grid-area:1/1/-1/2;border:0}
   .stage-home,.workspace .review-strip,.workspace.workspace>.inspector,.workspace .review-empty {grid-column:1}
   .workspace .review-empty {pointer-events:none}
+  .workspace.workspace[data-kind=question]>.inspector {grid-area:1/1/-1/-1}
   .category-tree {flex:none;overflow:visible}
   #library-panel {overflow:hidden auto;overscroll-behavior:contain}
   .rail-dock {max-height:none;overflow:visible}
@@ -288,6 +309,8 @@ dialog,.popup,.asset-menu {overscroll-behavior:contain}
   .workspace.workspace {grid-template:minmax(0,1fr) auto / minmax(0,1fr) clamp(300px,42vw,400px)}
   .workspace.workspace>.library,.browser {grid-area:1/1/-1/-1}
   .workspace.workspace>.inspector {grid-area:1/2/-1/3;border-left:1px solid var(--border)}
+  .workspace.workspace[data-kind=question]>.inspector {grid-area:1/1/-1/-1}
+  [data-typing] .question-send {position:static}
   .workspace .review-strip {grid-row:2;padding-block:2px}
   .stage-home {grid-area:1/1}
   /* The AI choice and its buttons share a row, so more of the list shows. */

@@ -36,6 +36,16 @@ export function choiceFields(draft) {
     option_notes: draft.optionNotes, other_checked: draft.otherChecked, used_precheck: draft.usedPrecheck};
 }
 
+// What the hub keeps of a form that is not saved, and back. Unlike a saved answer it holds what is only half done.
+export function draftAnswer({status, tags, pendingTag, decided, notes, picked, other, otherChecked, reason, optionNotes, usedPrecheck}) {
+  return {status, tags: [...tags], pending_tag: pendingTag, decided, notes, picked: [...picked], other, other_checked: otherChecked, reason,
+    option_notes: {...optionNotes}, used_precheck: usedPrecheck};
+}
+export function draftFields({pending_tag: pendingTag, other_checked: otherChecked, option_notes: optionNotes, used_precheck: usedPrecheck, ...same}) {
+  const fields = {...same, pendingTag, otherChecked, optionNotes, usedPrecheck};
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+}
+
 export function choiceInput(host, key = host?.querySelector('.review-choice')?.dataset.activeField) {
   return (key == null ? null : host?.querySelector(`textarea[data-choice-field="${CSS.escape(key)}"]`)) ??
     host?.querySelector('.review-text textarea');

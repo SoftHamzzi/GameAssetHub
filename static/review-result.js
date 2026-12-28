@@ -37,6 +37,15 @@ function optionName({key, label}) {
   return $t('quoted_name', {p1: short.length > 24 ? `${short.slice(0, 23).join('')}…` : short.join('') || key});
 }
 
+/* The answer to a question in a few words. It has no result: what was picked settles it, and what was only written stands
+   for itself. */
+export function questionAnswer({options = [], picked = [], other_checked: noneFits}, words = '') {
+  const labels = options.filter(option => picked.includes(option.key)).map(option => option.label);
+  if (labels.length) return labels.join(', ');
+  const line = [...words.trim().split('\n')[0]], short = line.length > 40 ? `${line.slice(0, 39).join('')}…` : line.join('');
+  return short || !noneFits ? short : $t('none_fit');
+}
+
 // An answer in a few words, or null before there is one. `names` holds the plain word for each result.
 export function decisionText(status, options, picked,
   names = {approved: $t('result_approved'), changes: $t('result_changes'), hold: $t('result_on_hold')}) {
