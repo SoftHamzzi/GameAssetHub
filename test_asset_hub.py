@@ -1199,7 +1199,15 @@ class BatchBBrowsing(HTTPFixture):
         self.addCleanup(self.clear_reviews)
 
     def batch(self, ids, expected=200, **fields):
-        return self.request('/api/reviews/batch', 'POST', {'asset_ids': ids, **fields}, expected=expected)[0]
+        body = {'project': self.server.hub.identity, 'asset_ids': ids, **fields}
+        return self.request('/api/reviews/batch', 'POST', body, expected=expected)[0]
+
+    def test_a_batch_change_from_another_projects_page_is_refused(self):
+        fixture(self.root, STORE, {self.alpha: {'status': 'changes'}})
+        raw = self.store.read_bytes()
+        for project in ({}, {'project': 'another'}):
+            self.request('/api/reviews/batch', 'POST', {'asset_ids': [self.alpha], 'status': 'approved', **project}, expected=409)
+        self.assertEqual(self.store.read_bytes(), raw)
 
     def test_nested_folders_count_unique_assets_without_splitting_reviews(self):
         data = self.get('/api/assets')
@@ -2671,7 +2679,7 @@ class Plugins(HTTPFixture):
     def test_tag_writes_need_the_permission_and_change_nothing_else(self):
         self.install(plugin())
         granted = self.turn_on()
-        body = dict(asset_ids=['Props/Alpha'], add_tag='checked')
+        body = dict(project=self.server.hub.identity, asset_ids=['Props/Alpha'], add_tag='checked')
         self.post('tags', 403, **granted, **body)
         self.install(plugin(permissions={'tags': 'Marks'}), query='?replace=1')
         granted = self.turn_on()
@@ -2685,7 +2693,7 @@ class Plugins(HTTPFixture):
         self.assertEqual(self.get(check + urlencode({**granted, 'permission': 'tags'})), {})
         for query in ({**granted, 'permission': 'clipboard'}, granted, {'permission': 'tags'}):
             self.request(check + urlencode(query), expected=403)
-        self.post('tags', **granted, asset_ids=['Props/Alpha'], remove_tag='checked')
+        self.post('tags', **granted, project=body['project'], asset_ids=['Props/Alpha'], remove_tag='checked')
 
     def test_a_broken_plugin_is_listed_with_its_error(self):
         fixture(self.folder, 'broken/plugin.json', b'{"id": ')
@@ -8312,7 +8320,7 @@ class TernDelivery(HTTPFixture):
         # that nobody knew although Tern had taken it.
         def clear():
             self.tern.first.clear()
-            self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.alpha], status='unreviewed'))
+            self.request('/api/reviews/batch', 'POST', dict(project=self.server.hub.identity, asset_ids=[self.alpha], status='unreviewed'))
 
         def clear_and_ask():
             clear()
@@ -8906,7 +8914,7 @@ class QuestionTests(HTTPFixture):
             mcp_call(1, 'update_review_status', asset_id_or_path='question:steps', status='approved', note='A로 합니다'),
             mcp_call(2, 'request_asset_review', asset_id_or_path='question:steps', summary='다시')])
         self.assertEqual([reply['result']['isError'] for reply in replies], [True, True])
-        for path, body in (('/api/reviews/batch', dict(asset_ids=['question:steps'], status='approved')),
+        for path, body in (('/api/reviews/batch', dict(project=self.hub.identity, asset_ids=['question:steps'], status='approved')),
                            ('/api/review-inbox', dict(items=[dict(asset_id='question:steps', summary='다시')]))):
             self.request(path, 'POST', body, expected=404)
         self.assertEqual((self.review('steps')['round_state']['state'], self.review('steps')['round']), ('waiting', 1))
@@ -9352,7 +9360,7 @@ class AIIntegration(HTTPFixture):
         mcp_exchange(command, [mcp_call(6, 'update_review_status', asset_id_or_path=self.alpha, status='changes')])
         self.assertEqual(self.get('/api/review-inbox', scope='waiting')['inbox_waiting_count'], 1)
         fresh, _ = self.request(upload, 'POST', png((6, 7, 8)), {'Content-Type': 'image/png'}, expected=201)
-        batch, _ = self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.alpha], starred=True))
+        batch, _ = self.request('/api/reviews/batch', 'POST', dict(project=self.server.hub.identity, asset_ids=[self.alpha], starred=True))
         self.assertEqual(batch['inbox_waiting_count'], 1)
         for scope in ('inbox_reviewed', 'actionable', 'pending', 'all'):
             self.assertEqual(self.deliver(status=scope, dry_run=True)['prompt'], '')
@@ -9737,7 +9745,7 @@ class AIIntegration(HTTPFixture):
             dict(asset_id=asset_id, options=options, recommended=['ga']) for asset_id in (self.alpha, self.beta)
         ]))
         single = self.save(self.alpha, 'approved')
-        batch, _ = self.request('/api/reviews/batch', 'POST', dict(asset_ids=[self.beta], status='approved'))
+        batch, _ = self.request('/api/reviews/batch', 'POST', dict(project=self.server.hub.identity, asset_ids=[self.beta], status='approved'))
         for saved in (single, batch['reviews'][self.beta]):
             self.assertEqual(saved['choice']['picked'], ['ga'])
             self.assertIs(saved['choice']['used_precheck'], True)

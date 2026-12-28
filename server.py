@@ -1236,7 +1236,7 @@ class Hub:
 
     def plugin_tags(self, data):
         self.plugins.allowed(data, 'tags')
-        return self.batch_reviews({key: data[key] for key in ('asset_ids', 'add_tag', 'remove_tag') if key in data})
+        return self.batch_reviews({key: data[key] for key in ('project', 'asset_ids', 'add_tag', 'remove_tag') if key in data})
 
     @staticmethod
     def open_settings_folder(folder, error_id):
@@ -1538,7 +1538,9 @@ class Hub:
         return [item if questions and names_question(item) else catalog.asset(item).id for item in dict.fromkeys(ids)]
 
     def batch_reviews(self, data):
-        fields = data.keys() - {'asset_ids'}
+        if data.get('project') != self.identity:
+            raise HubError(409, msg('this_page_belongs_to_another_project'))
+        fields = data.keys() - {'asset_ids', 'project'}
         if (not fields or fields - {'status', 'starred', 'add_tag', 'remove_tag'} or
                 ('status' in fields and (not isinstance(data['status'], str) or data['status'] not in STATUSES)) or
                 ('starred' in fields and type(data['starred']) is not bool) or

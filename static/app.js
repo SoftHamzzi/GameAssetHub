@@ -1049,7 +1049,7 @@ function mutateReviews(ids, fields, {path = '/api/reviews/batch', ...sender} = {
   if (batchWriting.has(selectedId) && $('review-panel')) $('review-panel').inert = true;
   return writeReview(async () => {
     try {
-      const result = await api(path, jsonPost({...sender, asset_ids: ids, ...fields}));
+      const result = await api(path, jsonPost({...sender, asset_ids: ids, ...fields, project: drafts.project()}));
       const {reviews, updated} = result; aiDelivery.setCounts(result);
       for (const [id, review] of Object.entries(reviews)) applyReview(id, review);
       if (detail && Object.hasOwn(reviews, detail.id)) {
