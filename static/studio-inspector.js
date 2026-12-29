@@ -74,7 +74,7 @@ export function dropChoiceRef(host, number) {
 export function reviewChoice({el, button, dropZone, upload, sketch, remember, requestText = el}, {options, recommended}, draft, {locked = false, reasons = false} = {}) {
   const box = el('div', 'review-choice'), picker = el('input');
   if (draft.activeField !== null) box.dataset.activeField = draft.activeField;
-  picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp';
+  picker.type = 'file'; picker.accept = 'image/*';
   picker.multiple = true; picker.hidden = true;
   picker.onclick = event => event.stopPropagation();
   let pickTarget;

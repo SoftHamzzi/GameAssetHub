@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.7.2] - 2026-12-29
+
+### Answers reach your AI
+
+- **Answers no longer pile up in your AI's input.** The hub used to paste the whole answer into the terminal. In omp a long one became an attachment (`#1`, `#2`, `#3`) that stayed in the input unsent, and the next answers landed on top of it.
+- **omp gets your answers without its input.** With the hub's add-on for omp, an answer reaches the running session directly. The AI reads it at its next step, also in the middle of long work, and what you are typing there stays as it is. [How to turn it on](https://github.com/SoftHamzzi/GameAssetHub/blob/v1.7.2/README.md#answers-straight-into-omp).
+- **Every other AI in a terminal gets one short line** for each delivery. The line names a file with the whole text, so the length of an answer no longer matters. The line still goes through the input there, so anything you have half typed in that terminal is sent along with it. If Tern types the line but does not confirm the Enter, and the line still shows in that terminal, the hub types nothing more there. The page tells you, and your answer stays saved.
+- **What you wrote and picked comes first** in the text an AI gets, before the question and the options it already knows. Nothing in it is shortened.
+- A delivery reminds the AI only of earlier answers it is late to confirm, no longer of one you sent a moment ago.
+
+### Reviews and pictures
+
+- **You can leave a new review whenever you like.** Once an answer was sent, the form stayed locked until the AI asked again. **Leave a new review** opens an empty form for the next round: your words, the result, tags, pictures and sketches. You save and send it like any answer, and the previous round stays in the review history as it was.
+- **A new review you have not written in can be taken back.** **Cancel new review** returns you to the finished round, as it was. It is there while the new round is empty and unsent.
+- **A picture no longer changes a finished answer.** A picture or 3D sketch attached after the AI had finished went into the old answer. It now opens a new, unsent round with that picture. **Edit answer** is offered only until the AI has finished.
+- **A picture your browser can show can be attached.** A phone photo with the phone's own data after the picture, such as a Samsung one, was refused as not a valid image. So was a WebP saved as `.jpg`, as pictures from the web often are: it is now stored as `.webp`. Animated WebP, and a PNG or WebP with extra data at the end, are accepted too. GIF, BMP and AVIF are turned into PNG before upload. A file the browser cannot open, such as HEIC on Windows, and a refused one are now named with the reason.
+
+**When you update:**
+
+- If you use omp, [add the add-on once](https://github.com/SoftHamzzi/GameAssetHub/blob/v1.7.2/README.md#answers-straight-into-omp). Without it omp gets the short line, like any other AI.
+- Restart the hub, then **start your omp sessions again** so that they load the add-on.
+- If you added a language yourself, press **Export entries to update** in **Settings → Display** and fill in the new texts. Until then the hub uses your system language.
+
 ## [1.6.0] - 2026-12-28
 
 - **An AI can ask you a question in words.** It no longer needs an asset: a question has a title, a few sentences, options with what speaks for and against each, and the AI's recommendation, which is picked beforehand. It can add how other games solved it, with a link to the source, and pictures of your project. You answer it in GameDevHub 2.0, or here at `/assethub/?of=questions`. You pick an option, write your own answer, or both. [How it works](https://github.com/SoftHamzzi/GameAssetHub/blob/v1.6.0/README.md#questions-in-words).

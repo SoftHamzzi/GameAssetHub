@@ -1,12 +1,19 @@
-"""Discover local Tern blocks and deliver only to explicitly eligible destinations."""
+"""Discover local Tern blocks and deliver only to explicitly eligible destinations.
+
+An omp with the hub's add-on gets the text as a message (`give_to_omp`). Into any other terminal the hub types one short
+line that names a file with the text (`type_line`): a long paste can open a question there, which takes the Enter that
+should have sent it, and the text stays in the input for the next one to pile on.
+"""
 
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+import hmac
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import re
+from secrets import token_hex
 import shutil
 import signal
 import subprocess
@@ -34,6 +41,8 @@ NEXT_STEPS = {'approved': '이대로 진행해 주세요.', 'hold': '나중에 �
 CHECK_LIMIT = 7
 # A delivery is worth waiting for: this long to confirm its session, then for the paste and for Enter.
 SEND_LIMIT = 20
+# Where omp's add-on (static/omp/game-asset-hub.js) says how to reach a session: a file named after its Tern block.
+OMP_SESSIONS = Path.home() / '.gameassethub' / 'omp'
 MAX_NAMED_ANSWERS = 20
 # Tern says this whatever its language. Only a socket that is not there, or refuses, means closed: a session daemon that
 # is too busy to answer gets the same sentence with another reason.
@@ -154,6 +163,10 @@ class OutcomeUnknown(Exception):
     def __init__(self, message):
         super().__init__(str(message))
         self.message = message
+
+
+class LineLeft(OutcomeUnknown):
+    """The line was typed into the terminal, and nothing says that its Enter was pressed."""
 
 
 def tern_run(executable, *args, timeout, commit=nullcontext):
@@ -358,12 +371,66 @@ def tern_targets(lookup, project_root=None, requester_id=None):
     return ordered
 
 
-def send_to_tern(block_id, prompt, commit):
+def omp_session(block_id):
+    """An open connection to the omp in this Tern block and its password, or None without a running one that has the add-on.
+    An omp that was killed leaves its file behind, and its port may be another program's by now. So it first has to show that
+    it knows the password, and the answer goes over that same connection, never over a new one."""
+    connection = None
+    try:
+        entry = json.loads((OMP_SESSIONS / f'{block_id}.json').read_text(encoding='utf-8'))
+        token, challenge = entry['token'], token_hex(16)
+        expected = hmac.new(token.encode('ascii'), challenge.encode('ascii'), 'sha256').hexdigest().encode('ascii')
+        connection = HTTPConnection('127.0.0.1', entry['port'], timeout=5)
+        connection.connect()
+        connection.auto_open = 0
+        connection.request('GET', f'/?{challenge}')
+        if hmac.compare_digest(connection.getresponse().read(1000), expected) and connection.sock:
+            connection.sock.settimeout(SEND_LIMIT)
+            session, connection = (connection, token), None
+            return session
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    finally:
+        if connection:
+            connection.close()
+    return None
+
+
+def give_to_omp(session, prompt, commit):
+    (connection, token), started = session, False
+    try:
+        with commit():
+            started = True
+            connection.request('POST', '/', json.dumps({'text': prompt}, ensure_ascii=False).encode('utf-8'),
+                               {'Content-Type': 'application/json; charset=utf-8', 'Authorization': f'Bearer {token}'})
+        status = connection.getresponse().status
+    except (OSError, HTTPException) as exc:
+        if not started:
+            raise HubError(502, msg('omp_did_not_take_the_answer')) from exc
+        raise OutcomeUnknown(msg('could_not_confirm_omp_delivery')) from exc
+    finally:
+        connection.close()
+    if 400 <= status < 500:
+        raise HubError(502, msg('omp_did_not_take_the_answer'))
+    if status != 204:
+        raise OutcomeUnknown(msg('could_not_confirm_omp_delivery'))
+
+
+def on_screen(block_id, names):
+    """Whether the terminal shows one of these names, wherever its rows break. True too when Tern does not say."""
+    try:
+        seen = tern_run(tern_executable(), 'capture', block_id, '--surfaces', timeout=CHECK_LIMIT)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    shown = re.sub(r'[\s\u2500-\u259f|]+', '', seen.stdout)
+    return bool(seen.returncode) or any(name in shown for name in names)
+
+
+def type_line(block_id, line, commit):
+    """Type the line and press Enter."""
     executable = tern_executable()
     if not executable:
         raise HubError(409, msg('tern_is_not_installed'))
-    if os.name == 'nt' and len(subprocess.list2cmdline([executable, 'send', block_id, 'paste', prompt]).encode('utf-16-le')) // 2 >= 32767:
-        raise HubError(413, msg('the_review_is_too_long_for_one'))
     started = False
 
     @contextmanager
@@ -374,7 +441,7 @@ def send_to_tern(block_id, prompt, commit):
             started = True
 
     try:
-        pasted = tern_run(executable, 'send', block_id, 'paste', prompt, timeout=SEND_LIMIT, commit=starting)
+        pasted = tern_run(executable, 'send', block_id, 'paste', line, timeout=SEND_LIMIT, commit=starting)
         if pasted.returncode:
             # Only these two say that nothing was typed. Any other failure, such as a session that did not answer in time,
             # can come after the text.
@@ -383,13 +450,17 @@ def send_to_tern(block_id, prompt, commit):
             if TERN_NO_BLOCK.search(pasted.stderr):
                 raise HubError(502, msg('could_not_paste_the_prompt_into_tern'))
             raise OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the'))
-        time.sleep(.12)
-        if tern_run(executable, 'send', block_id, 'keys', 'Enter', timeout=SEND_LIMIT).returncode:
-            raise OutcomeUnknown(msg('check_the_tern_input_the_text_was'))
     except (OSError, subprocess.SubprocessError) as exc:
         if not started:
             raise HubError(502, msg('could_not_paste_the_prompt_into_tern')) from exc
         raise OutcomeUnknown(msg('could_not_confirm_tern_delivery_check_the')) from exc
+    time.sleep(.12)
+    try:
+        entered = tern_run(executable, 'send', block_id, 'keys', 'Enter', timeout=SEND_LIMIT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LineLeft(msg('could_not_confirm_tern_delivery_check_the')) from exc
+    if entered.returncode:
+        raise LineLeft(msg('check_the_tern_input_the_text_was'))
 
 
 def memo(value):
@@ -397,7 +468,8 @@ def memo(value):
 
 
 def question_lines(question, summary, choice, note):
-    """The answer to a question. It has to be enough for an AI that did not ask it, and never asks to be shown again."""
+    """The answer to a question, what the user said and picked first. It has to be enough for an AI that did not ask it,
+    and never asks to be shown again."""
     picked, recommended = choice['picked'], choice['recommended']
     if choice['answer_kind'] != 'chosen':
         how = '추천 그대로, 적은 말 있음' if note else '추천 그대로, 적은 말 없음'
@@ -411,13 +483,17 @@ def question_lines(question, summary, choice, note):
                                 NEXT_STEPS['approved'] if picked else '이 보기들로는 진행하지 마세요.')
     if note:
         yield f'직접 쓴 글: {memo(note)}'
-    yield f'질문: {memo(choice["question"])}'
-    yield f'물은 내용: {memo(summary)}'
+    chosen, others = [], []
     for option in choice['options']:
-        marks = ['선택' if option['key'] in picked else '미선택']
+        selected = option['key'] in picked
+        marks = ['선택' if selected else '미선택']
         if option['key'] in recommended:
             marks.append('추천 그대로' if choice.get('used_precheck') else '추천')
-        yield f'{option["key"]} {memo(option["label"])} ({", ".join(marks)})'
+        (chosen if selected else others).append(f'{option["key"]} {memo(option["label"])} ({", ".join(marks)})')
+    yield from chosen
+    yield f'질문: {memo(choice["question"])}'
+    yield f'물은 내용: {memo(summary)}'
+    yield from others
     if group := question['group']:
         title = f'「{label(group["title"])}」 ' if group['title'] else ''
         yield f'함께 물은 질문: {title}{group["count"]}개 중 {group["index"]}번째'
@@ -426,14 +502,14 @@ def question_lines(question, summary, choice, note):
 
 
 def choice_lines(choice, status):
+    """What was picked and said first."""
     if choice['options']:
         verdict = decision(status, choice)
         step = NEXT_STEPS.get(status) or ('고른 안을 바탕으로 적은 내용만 반영한 뒤 다시 보여 주세요.' if verdict.endswith('고치기')
                                          else '적은 내용을 반영한 뒤 다시 보여 주세요.')
         yield f'결정: {verdict}. {step}'
-    if choice.get('question'):
-        yield f'질문: {memo(choice["question"])}'
     notes = choice.get('option_notes', {})
+    chosen, others = [], []
     for option in choice['options']:
         key = option['key']
         selected = key in choice['picked']
@@ -443,12 +519,24 @@ def choice_lines(choice, status):
         else:
             verdict = f'({verdict})'
         note = memo(notes.get(key, ''))
-        yield f'{key} {memo(option["label"])} {verdict}' + (f': {note}' if note else '')
+        (chosen if selected or note else others).append(f'{key} {memo(option["label"])} {verdict}' + (f': {note}' if note else ''))
+    yield from chosen
     if choice.get('other') or choice.get('other_checked'):
         details = memo(choice['other'])
         yield '기타 (선택)' + (f': {details}' if details else '')
     if choice.get('reason'):
         yield f'이유: {memo(choice["reason"])}'
+    if choice.get('question'):
+        yield f'질문: {memo(choice["question"])}'
+    yield from others
+
+
+def build_line(reviews, copy):
+    """The one line typed into a terminal for a delivery. `copy` is the file with the whole text of these answers."""
+    names = [label(review['choice']['question'] if review.get('question') else review['path'].rsplit('/', 1)[-1]) for review in reviews]
+    shown = ', '.join(f'「{name if len(name) <= 40 else name[:40] + "…"}」' for name in names[:2])
+    more = f' 외 {len(names) - 2}건' if len(names) > 2 else ''
+    return f'[GameAssetHub] 사용자의 답 {len(names)}건: {shown}{more}. 이 파일을 끝까지 읽고 그에 맞춰 진행해 주세요: `{copy}`'
 
 
 def build_prompt(reviews, *, remaining_inbox=0, remaining_questions=0, unconfirmed=()):
@@ -480,6 +568,8 @@ def build_prompt(reviews, *, remaining_inbox=0, remaining_questions=0, unconfirm
         if question:
             lines.extend(f'   {line}' for line in question_lines(question, review['request_summary'], review['choice'], review['note']))
             continue
+        if note:
+            lines.append(f'   {note_label(review["status"])}: {note}')
         if choice := review.get('choice'):
             lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
         for idx, item in enumerate(review['attachments'], 1):
@@ -487,8 +577,6 @@ def build_prompt(reviews, *, remaining_inbox=0, remaining_questions=0, unconfirm
             ref = item.get('ref') or f'#{idx}'
             lines.append(f'   - [{ref}] {ATTACHMENT_LABELS[item["kind"]]}: {clean(item["absolute_path"])}'
                          + (f' ({attachment_note})' if attachment_note else ''))
-        if note:
-            lines.append(f'   {note_label(review["status"])}: {note}')
     if remaining_inbox:
         lines.extend(('', f'※ 검토 대기함에 아직 미확인 에셋 {remaining_inbox}건이 남아 있습니다. 위 검토 완료 항목만 먼저 반영해 주세요.'))
     if remaining_questions:
@@ -636,13 +724,24 @@ class AIBridge:
             return None
         raise HubError(409, msg('tern_is_not_installed' if lookup.state == 'missing' else gone))
 
-    def send(self, target, prompt, commit):
-        """Deliver to a destination from `confirm`. The step that cannot be called back is made inside `commit()`, once
-        everything else is ready. What `commit()` raises ends the delivery before that step.
+    @staticmethod
+    def omp_session(target):
+        return omp_session(target['id']) if target['provider'] == 'tern' else None
+
+    @staticmethod
+    def on_screen(target, names):
+        return on_screen(target['id'], names)
+
+    def send(self, target, prompt, commit, *, session=None):
+        """Deliver to a destination from `confirm`: to the omp `session` in it, or as the one line `prompt` in a terminal.
+        The step that cannot be called back is made inside `commit()`, once everything else is ready. What `commit()`
+        raises ends the delivery before that step.
 
         A HubError means that nothing was delivered, OutcomeUnknown that nobody knows.
         """
-        if target['provider'] == 'tern':
-            send_to_tern(target['id'], prompt, commit)
+        if session:
+            give_to_omp(session, prompt, commit)
+        elif target['provider'] == 'tern':
+            type_line(target['id'], prompt, commit)
         else:
             post_to_webhook(self.webhook[0], prompt, commit)

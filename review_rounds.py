@@ -32,7 +32,8 @@ LABELS = {
     'sent': '보냄, AI 확인 전',
     'acknowledged': 'AI가 받음',
     'handled': '처리 끝',
-    'closed': '새 요청이 와서 닫힘',
+    'closed': '새 판이 열려 닫힘',
+    'open': '새 의견, 아직 안 보냄',
     'corrected': '고침, 다시 보내야 함',
     'withdrawn': 'AI가 거둠',
 }
@@ -191,7 +192,10 @@ def round_state(record):
         else:
             state, when = 'waiting', requested
     elif not answered and record.get('status') not in ANSWERED_STATUSES:
-        return None
+        # A round the reviewer opened himself has no request that waits, so it says so itself.
+        if 'opened_at' not in record:
+            return None
+        state, when = 'open', record['opened_at']
     elif not sent:
         state, when = 'unsent', answered
     elif corrected:
@@ -209,7 +213,8 @@ def round_state(record):
 
 def inbox_state(info):
     """Where the review with this `round_state` belongs in the lists, or None."""
-    return info and (info['state'] if info['state'] in ('waiting', 'withdrawn') else 'reviewed')
+    # A round the reviewer opened waits for his words like a request does.
+    return info and {'waiting': 'waiting', 'open': 'waiting', 'withdrawn': 'withdrawn'}.get(info['state'], 'reviewed')
 
 
 def receipt(entry):
@@ -240,6 +245,14 @@ def unconfirmed_answers(reviews):
                 rows.append(dict(asset_id=asset_id, round=info['round'], answer_version=info['answered_at'],
                                  delivery=entry['number'], sent_at=info['sent_at'], target=target))
     return sorted(rows, key=lambda row: (row['sent_at'], row['asset_id']))
+
+
+def lines_left(reviews, block_id):
+    """The files named by lines that were typed into this Tern block without their Enter, as far as nobody has said since that
+    the answer is there. `line_left` of a delivery holds that name."""
+    rounds = (item for record in reviews.values() for item in (record, *record.get('history', ())))
+    return {entry['line_left'] for item in rounds for entry in deliveries(item)
+            if entry.get('line_left') and entry['target']['id'] == block_id and delivery_state(entry)[0] == 'unknown'}
 
 
 def overdue_answers(reviews):

@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import file_digest, sha256
+import hmac
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from textwrap import dedent
 import time
 from types import SimpleNamespace
@@ -67,6 +68,7 @@ def headless_edge(case, **options):
     case.browser = playwright.chromium.launch(channel='msedge', headless=True, **options)
     case.addClassCleanup(case.browser.close)
 from ai_bridge import AIBridge, Lookup, OutcomeUnknown, build_prompt, look_up, tern_executable, tern_run, tern_targets  # noqa: E402
+import ai_bridge  # noqa: E402
 from batch_tools import open_record  # noqa: E402
 from catalog import FILE_KINDS, IMAGE_SOURCES, Catalog, HubError, Paths, read_json  # noqa: E402
 from hub_config import project_identity  # noqa: E402
@@ -79,6 +81,9 @@ from review_rounds import overdue_answers, review_result, round_state  # noqa: E
 from server import (APP_PATH, AnswersChanged, MAX_IMAGE, MAX_TEXT, REVIEW_FILE, SETTINGS_FILE, TASTE_LOG,  # noqa: E402
                     blender_executable, create_server, valid_png)
 from thumbnails import BLEND_THUMB_RENDERER, MAX_THUMB, extract_blend_preview, preview_png, thumb_key  # noqa: E402
+
+# Nor does a test find the omp somebody is working with: the block names here can be real ones.
+ai_bridge.OMP_SESSIONS = HERE / 'no-omp-sessions'
 
 ART = 'Project/SourceArt'
 AUDIO = 'Project/SourceAudio'
@@ -876,6 +881,31 @@ def png(rgb, *, compressed=None, dimensions=(1, 1)):
             chunk(b'IDAT', compressed) + chunk(b'IEND', b''))
 
 
+# A JPEG and a WebP of one pixel each.
+JPEG = b64decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a'
+                 'HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIy'
+                 'MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIA'
+                 'AhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEB'
+                 'AAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKoAoQP/'
+                 '2Q==')
+WEBP = b64decode('UklGRjgAAABXRUJQVlA4ICwAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+5+S/+fmXy3750//G7tzLtQAAAA==')
+
+
+def riff_chunk(kind, payload):
+    return kind + struct.pack('<I', len(payload)) + payload + b'\0' * (len(payload) & 1)
+
+
+def riff_webp(*chunks):
+    body = b'WEBP' + b''.join(chunks)
+    return b'RIFF' + struct.pack('<I', len(body)) + body
+
+
+def animated_webp(frame=WEBP[12:]):
+    """Two frames of one pixel: VP8X with the animation flag, ANIM, and an ANMF around each picture chunk."""
+    moment = riff_chunk(b'ANMF', bytes(16) + frame)
+    return riff_webp(riff_chunk(b'VP8X', b'\x02' + bytes(9)), riff_chunk(b'ANIM', bytes(6)), moment, moment)
+
+
 class ImageSaveAPI(HTTPFixture):
     original = png((10, 20, 30))
     edited = png((255, 71, 87))
@@ -944,15 +974,8 @@ class ImageSaveAPI(HTTPFixture):
 
     def test_reference_photo_preserves_png_jpeg_and_webp(self):
         asset_id, source = self.source()
-        jpeg = b64decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a'
-                         'HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIy'
-                         'MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIA'
-                         'AhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEB'
-                         'AAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AKoAoQP/'
-                         '2Q==')
-        webp = b64decode('UklGRjgAAABXRUJQVlA4ICwAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+5+S/+fmXy3750//G7tzLtQAAAA==')
         for kind, data, mime, ext in (('reference', self.edited, 'image/png', '.png'),
-                                       ('photo', jpeg, 'image/jpeg', '.jpg'), ('reference', webp, 'image/webp', '.webp')):
+                                       ('photo', JPEG, 'image/jpeg', '.jpg'), ('reference', WEBP, 'image/webp', '.webp')):
             with self.subTest(mime=mime):
                 result = self.attach(asset_id, kind=kind, content_type=mime, data=data, note='빛 방향 참고')
                 item = result['attachment']
@@ -966,14 +989,39 @@ class ImageSaveAPI(HTTPFixture):
                 self.assertNotIn('source', item)
         self.assertEqual((self.root / source).read_bytes(), self.original)
 
+    def test_attachment_takes_what_a_browser_shows_and_names_it_by_its_bytes(self):
+        # BUG: a Samsung photo, which goes on after the JPEG end marker, and a WebP saved as .jpg were refused.
+        asset_id, _ = self.source()
+        for name, data, sent, ext in (
+                ('jpeg with a trailer', JPEG + b'\0\0SEFH\0\0SEFT', 'image/jpeg', '.jpg'),
+                ('webp called jpeg', WEBP, 'image/jpeg', '.webp'),
+                ('jpeg without a type', JPEG, 'application/octet-stream', '.jpg'),
+                ('png with a tail', self.edited + b'tail', 'image/png', '.png'),
+                ('webp with a tail', WEBP + b'tail', 'image/webp', '.webp'),
+                ('animated webp', animated_webp(), 'image/webp', '.webp')):
+            with self.subTest(name):
+                path = self.attach(asset_id, data=data, content_type=sent)['attachment']['path']
+                self.assertTrue(path.endswith(ext), path)
+                self.assertEqual((self.root / path).read_bytes(), data)
+
     def test_attachment_rejects_invalid_data_and_paths(self):
         asset_id, source = self.source()
-        for invalid in (b'not an image', self.edited[:-12], self.edited[:-1] + b'\x00',
-                        png((), compressed=b'not deflate'), png((), compressed=zlib.compress(b'\x00\x01'))):
-            self.attach(asset_id, data=invalid, expected=400)
-        for mime in ('image/jpeg', 'image/webp'):
-            self.attach(asset_id, content_type=mime, expected=400)
-        self.attach(asset_id, content_type='image/gif', expected=415)
+        # A phone photo cut off in transfer still holds the end marker of the small picture inside its header.
+        cut_photo = JPEG[:2] + b'\xff\xe1\x00\x06\xff\xd9ab' + JPEG[2:-20]
+        for name, invalid in (
+                ('cut png', self.edited[:-12]), ('wrong png checksum', self.edited[:-1] + b'\x00'),
+                ('not deflate', png((), compressed=b'not deflate')),
+                ('too few pixels', png((), compressed=zlib.compress(b'\x00\x01'))),
+                ('too many pixels', png((), compressed=zlib.compress(b'\0'), dimensions=(20000, 20000))),
+                ('cut jpeg', JPEG[:-20]), ('cut phone photo', cut_photo), ('jpeg start only', b'\xff\xd8\xff\xd9'),
+                ('cut webp', WEBP[:-4]), ('cut animation', animated_webp()[:-4]),
+                ('webp size inside its picture', WEBP[:4] + struct.pack('<I', len(WEBP) - 12) + WEBP[8:]),
+                ('webp without a picture', riff_webp(riff_chunk(b'VP8X', bytes(10)))),
+                ('animation without a picture', animated_webp(riff_chunk(b'ALPH', bytes(2))))):
+            with self.subTest(name):
+                self.attach(asset_id, data=invalid, expected=400)
+        for other in (b'not an image', b'GIF89a\x01\0\x01\0\0\0\0;', b'\0\0\0\x18ftypheic' + bytes(12)):
+            self.attach(asset_id, data=other, expected=415)
         self.attach(asset_id, expected=413, headers={'Content-Length': str(MAX_IMAGE + 1)})
         self.attach(asset_id, expected=403, headers={'X-Asset-Hub': ''})
         self.attach(asset_id, source=source.replace('/Concept/', '/../Concept/'), expected=403)
@@ -2324,9 +2372,9 @@ class Localization(unittest.TestCase):
         # Existing AI payload text, human-readable log output, and one tokenizer
         # example are not interface strings. Scope each exception to its owner.
         allowed = {
-            'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'question_lines', 'build_prompt'}),
+            'ai_bridge.py': (r'^(?:(?:STATUS|ATTACHMENT)_LABELS|NEXT_STEPS)\s*=', {'choice_lines', 'question_lines', 'build_line', 'build_prompt'}),
             'mcp_server.py': (r"""\s*'(?:round|answer_version)':\s.*description=""", set()),
-            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sending|unknown|sent|acknowledged|handled|closed|corrected|withdrawn)':""", {'answer_options', 'decision', 'note_label'}),
+            'review_rounds.py': (r"""\s*'(?:waiting|unsent|sending|unknown|sent|acknowledged|handled|closed|open|corrected|withdrawn)':""", {'answer_options', 'decision', 'note_label'}),
             'server.py': (r'\s*raise OSError\(', {'taste_markdown', 'review_handoff'}),
             'review-round.js': (r'\s*// Korean particles may follow', set()),
         }
@@ -4020,6 +4068,85 @@ class PreviewBrowser(HTTPFixture):
         expect(reason).to_have_value('아직 안 보낸 답')
         self.assertEqual(self.errors, [])
 
+    def test_a_finished_review_offers_a_new_one_which_shows_at_once_as_not_sent(self):
+        from playwright.sync_api import expect
+
+        image = png((60, 90, 120))
+        panel, shots = self.page.locator('#review-panel'), Path(gettempdir())
+
+        def answered(name):
+            path = f'{ART}/Props/{name}/Review.png'
+            fixture(self.root, path, image)
+            asset_id = f'Props/{name}'
+            self.get('/api/assets')
+            self.request('/api/review-inbox', 'POST', dict(items=[dict(asset_id=asset_id, file=path, summary='확인')]))
+            self.post_review(dict(asset_id=asset_id, status='approved', notes='first answer'))
+            delivery, _ = self.request('/api/ai/send', 'POST', dict(status='inbox_reviewed', dry_run=True))
+            self.request('/api/ai/send', 'POST', dict(mark_sent=True, review_versions=delivery['review_versions']))
+            return asset_id, path
+
+        def show(path):
+            self.page.goto('about:blank')
+            self.open_preview(path)
+            self.page.locator('#review-tab').click()
+
+        def finish(asset_id):
+            info = self.get('/api/review', id=asset_id)['round_state']
+            self.server.hub.acknowledge_review(asset_id, 1, info['answered_at'], 'handled', '반영했어요')
+
+        asset_id, path = answered('NewRound')
+        show(path)
+        expect(panel.locator('.round-badge[data-round-state="sent"]')).to_be_visible()
+        expect(panel.get_by_role('button', name='답변 고치기')).to_be_visible()
+        expect(panel.get_by_role('button', name='새 의견 남기기')).to_be_visible()
+        panel.screenshot(path=shots / 'assethub-round-sent.png')
+
+        finish(asset_id)
+        show(path)
+        expect(panel.locator('.round-badge[data-round-state="handled"]')).to_be_visible()
+        expect(panel.get_by_role('button', name='답변 고치기')).to_have_count(0)
+        new = panel.get_by_role('button', name='새 의견 남기기')
+        expect(new).to_have_class(re.compile(r'\bprimary\b'))
+        panel.screenshot(path=shots / 'assethub-round-handled.png')
+        new.focus()
+        self.page.keyboard.press('Enter')
+        opened = panel.locator('.round-badge[data-round-state="open"]')
+        expect(opened).to_contain_text('판 2 · 새 의견, 아직 안 보냄')
+        notes = panel.locator('textarea[data-choice-field=""]')
+        expect(panel.locator('.review-buttons button').first).to_be_focused()
+        expect(notes).to_have_value('')
+        expect(panel.get_by_role('button', name='리뷰 저장', exact=True)).to_be_visible()
+
+        cancel = panel.get_by_role('button', name='새 의견 취소')
+        panel.locator('.review-note-add').click()
+        notes.fill('아직')
+        expect(cancel).to_be_disabled()
+        notes.fill('')
+        cancel.click()
+        expect(panel.locator('.round-badge[data-round-state="handled"]')).to_contain_text('판 1')
+        expect(new).to_be_focused()
+        expect(cancel).to_have_count(0)
+
+        # A picture first: it lands in a new round, which the page shows as open and not sent.
+        asset_id, path = answered('NewPicture')
+        finish(asset_id)
+        show(path)
+        expect(new).to_be_visible()
+        self.page.evaluate("""bytes => {
+            const data = new DataTransfer();
+            data.items.add(new File([new Uint8Array(bytes)], 'a.png', {type: 'image/png'}));
+            document.body.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true}));
+        }""", list(image))
+        self.page.locator('#reference-attach').click()
+        expect(opened).to_contain_text('새 의견, 아직 안 보냄')
+        expect(panel.locator('#review-attachment-strip img')).to_have_count(1)
+        expect(notes).to_have_value('#1 ')
+        expect(panel.locator('#review-save-status')).not_to_contain_text('저장함')
+        panel.screenshot(path=shots / 'assethub-round-new.png')
+        history = self.get('/api/review', id=asset_id)['history']
+        self.assertEqual([entry['notes'] for entry in history if entry.get('kind') == 'round'], ['first answer'])
+        self.assertEqual(self.errors, [])
+
     def test_delivered_round_keeps_answer_form_visible_but_inert(self):
         from playwright.sync_api import expect
 
@@ -5036,11 +5163,7 @@ class PreviewBrowser(HTTPFixture):
 
     def ask(self, *questions, pane='21', **fields):
         """Questions of an AI in a Tern pane that is still open, and the page that shows the first one."""
-        self.tern = FakeTern(tern_fixture(self.root))
-        for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', self.tern.run),
-                     patch('ai_bridge.windows_processes', return_value={})):
-            fake.start()
-            self.addCleanup(fake.stop)
+        self.tern, self.given = omp_sessions(self)
         # Asked in one call they are a group, so without a group title each one is asked by itself.
         for asked in [questions] if fields else [[one] for one in questions]:
             self.server.hub.ask_questions(list(asked), requester_id=pane, **fields)
@@ -5057,12 +5180,9 @@ class PreviewBrowser(HTTPFixture):
     def drafts(self, name):
         return [draft['answer']['notes'] for draft in self.record(name).get('drafts', [])]
 
-    def pasted(self):
-        return [(call[1], call[3]) for call in self.tern.calls if call[0] == 'send' and call[2] == 'paste']
-
     def answers(self):
         """Every delivery with its block and the questions it answers."""
-        return [(pane, re.findall(r'질문 이름: question:(\S+)', text)) for pane, text in self.pasted()]
+        return [(pane, re.findall(r'질문 이름: question:(\S+)', text)) for pane, text in self.given]
 
     def delivered(self, name):
         self.until(lambda: self.record(name)['round_state']['state'] == 'sent')
@@ -5114,8 +5234,8 @@ class PreviewBrowser(HTTPFixture):
         expect(self.page.locator('#stage-surface')).to_be_hidden()
         form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('kept')
-        self.assertEqual([pane for pane, _ in self.pasted()], ['21'])
-        self.assertIn('추천 그대로', self.pasted()[0][1])
+        self.assertEqual([pane for pane, _ in self.given], ['21'])
+        self.assertIn('추천 그대로', self.given[0][1])
 
         form = self.open_question('none')
         none.check()
@@ -5128,7 +5248,7 @@ class PreviewBrowser(HTTPFixture):
         self.until(lambda: self.record('none')['round_state']['deliverable'])
         choice = self.record('none')['choice']
         self.assertEqual((choice['picked'], choice['other_checked'], self.record('none')['notes']), ([], True, '고치지 않는 쪽이 좋아요'))
-        self.assertEqual(len(self.pasted()), 1)
+        self.assertEqual(len(self.given), 1)
         # The saved answer stays on show and can still be sent.
         expect(self.page.locator('#inbox-cards [data-asset="question:none"]')).to_have_attribute('data-state', 'saved')
         form.get_by_role('button', name='저장하고 바로 전달').click()
@@ -5232,15 +5352,15 @@ class PreviewBrowser(HTTPFixture):
             now.get_by_role('button', name='답 저장').click()
         expect(now.locator('summary>strong')).to_have_text('chair?')
         expect(form.locator('.question-row').nth(1).locator('>summary')).to_contain_text('답함: 세 단계')
-        self.assertEqual(self.pasted(), [])
+        self.assertEqual(self.given, [])
         self.page.reload()
         expect(now.locator('summary>strong')).to_have_text('chair?')
         now.get_by_role('button', name='답 저장').click()
         expect(progress).to_have_text('3개 중 3개 답함')
-        self.assertEqual(self.pasted(), [])
+        self.assertEqual(self.given, [])
         form.get_by_role('button', name='저장한 답 3개 전달').click()
         self.delivered('chair')
-        (pane, prompt), = self.pasted()
+        (pane, prompt), = self.given
         self.assertEqual((pane, [f'question:{name}' in prompt for name in names]), ('21', [True] * 3))
         expect(self.page.locator('#review-empty')).to_be_visible()
 
@@ -5249,7 +5369,7 @@ class PreviewBrowser(HTTPFixture):
         now.get_by_role('button', name='답 저장').click()
         form.get_by_role('button', name='저장한 답 1개 전달').click()
         self.delivered('clock-2')
-        self.assertIn('question:clock-2', self.pasted()[0][1])
+        self.assertIn('question:clock-2', self.given[0][1])
         expect(form.locator('.question-progress')).to_have_text('3개 중 1개 답함')
         expect(now.locator('summary>strong')).to_have_text('sign?')
         self.assertEqual([self.record(f'{name}-2')['round_state']['state'] for name in names], ['sent', 'waiting', 'waiting'])
@@ -5277,7 +5397,7 @@ class PreviewBrowser(HTTPFixture):
         self.until(lambda: self.record('door')['choice'].get('picked') == ['B'])
         self.open_question('wall').get_by_role('button', name='답 저장').click()
         self.until(lambda: self.record('wall')['round_state']['deliverable'])
-        self.assertEqual(self.pasted(), [])
+        self.assertEqual(self.given, [])
         send_all.click()
         self.delivered('wall')
         self.assertEqual([(pane, sorted(names)) for pane, names in self.answers()], [('21', ['door', 'wall'])])
@@ -5303,11 +5423,11 @@ class PreviewBrowser(HTTPFixture):
         send = form.get_by_role('button', name='저장하고 바로 전달')
         send.click()
         expect(form.get_by_role('status')).to_contain_text('질문한 AI 대화가 닫혀 있습니다')
-        self.assertEqual((self.pasted(), self.record('gone')['round_state']['state']), ([], 'unsent'))
+        self.assertEqual((self.given, self.record('gone')['round_state']['state']), ([], 'unsent'))
         target.select_option('26')
         send.click()
         self.delivered('gone')
-        self.assertEqual([pane for pane, _ in self.pasted()], ['26'])
+        self.assertEqual([pane for pane, _ in self.given], ['26'])
 
     def test_a_chosen_session_is_only_for_the_round_it_was_chosen_for(self):
         from playwright.sync_api import expect
@@ -5321,7 +5441,7 @@ class PreviewBrowser(HTTPFixture):
         expect(form.locator('.question-title')).to_have_text('한 번 더 물어요')
         form.get_by_role('button', name='저장하고 바로 전달').click()
         self.delivered('again')
-        self.assertEqual([pane for pane, _ in self.pasted()], ['26', '21'])
+        self.assertEqual([pane for pane, _ in self.given], ['26', '21'])
 
     def test_another_page_sends_an_answer_again_to_the_one_that_got_it(self):
         # BUG: a page that did not know of the user's choice in another one sent the answer to the session that asked.
@@ -5336,7 +5456,7 @@ class PreviewBrowser(HTTPFixture):
         self.queue_pictures('Lost')
         self.post_review(dict(asset_id='Props/Lost', status='approved'))
         self.request('/api/ai/send', 'POST', dict(target_id='21', status='actionable'))
-        panes = lambda: [pane for pane, _ in self.pasted()]
+        panes = lambda: [pane for pane, _ in self.given]
         self.assertEqual(panes(), ['26', '21'])
         context = self.browser.new_context(locale='ko-KR')
         self.addCleanup(context.close)
@@ -5452,7 +5572,7 @@ class PreviewBrowser(HTTPFixture):
         expect(self.page.locator('.sent-answer-head strong')).to_have_text('한 번 더 물어요')
         self.page.locator('.sent-answer summary', has_text='지난번에 쓰던 글').click()
         expect(self.page.locator('.sent-answer').get_by_text('폰에서 쓰다 만 글')).to_be_visible()
-        for _, prompt in self.pasted():
+        for _, prompt in self.given:
             self.assertNotIn('폰에서 쓰다 만 글', prompt)
         # Only the user takes it out.
         self.page.locator('.sent-answer').get_by_role('button', name='지우기').click()
@@ -6060,6 +6180,9 @@ class PreviewBrowser(HTTPFixture):
             self.page.locator('#mcp-setup summary').click()
             self.page.get_by_role('tab', name='Codex').click()
             expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'\[mcp_servers\.game-asset-hub\]'))
+            self.page.get_by_role('tab', name='omp 확장').click()
+            expect(self.page.locator('#mcp-location')).to_have_text('.omp/extensions/game-asset-hub.js')
+            expect(self.page.locator('#mcp-snippet')).to_have_value(re.compile(r'^export \{default\} from "'))
             self.page.locator('#hub-settings').click()
             self.page.locator('#pending').click()
             expect(self.page.locator('#inbox-send')).to_be_enabled()
@@ -7711,14 +7834,15 @@ LOCAL_AI = dict(id='21', provider='tern', label='Local AI', session='Work', tab=
 
 
 def ai_sessions(*targets):
-    """The hub finds these sessions, and the first one takes a delivery."""
+    """The hub finds these sessions, and the first one takes a delivery. In Tern they are omp with the hub's add-on."""
     return patch.multiple(AIBridge, targets=Mock(return_value=('answered', list(targets))),
-                          confirm=Mock(return_value=targets[0] if targets else None))
+                          confirm=Mock(return_value=targets[0] if targets else None),
+                          omp_session=Mock(side_effect=lambda target: target['provider'] == 'tern' or None))
 
 
 def sending(error=None):
     """Every session takes what it is sent, and then this happens."""
-    def send(target, prompt, commit):
+    def send(target, prompt, commit, **how):
         with commit():
             pass
         if error:
@@ -7737,7 +7861,7 @@ class FakeTern:
 
     def __init__(self, document, **shells):
         self.document, self.shells = document, shells
-        self.delays, self.failing, self.first, self.calls = {}, set(), {}, []
+        self.delays, self.failing, self.first, self.calls, self.screen = {}, set(), {}, [], ''
         # What happens in the last moment before a command starts, while its delivery is being stored.
         self.starting = {}
         # What a failing command says, and how many lookups ran at once.
@@ -7764,8 +7888,8 @@ class FakeTern:
             raise subprocess.TimeoutExpired(action, timeout)
         answer = (self.document if action == 'ls' else
                   dict(pane=args[0], child=dict(pid=self.shells[f'shell{args[0]}'])) if action == 'process' else None)
-        return SimpleNamespace(returncode=int(not self.failing.isdisjoint((action, step))), stdout=json.dumps(answer),
-                               stderr=self.complaint)
+        return SimpleNamespace(returncode=int(not self.failing.isdisjoint((action, step))), stderr=self.complaint,
+                               stdout=self.screen if action == 'capture' else json.dumps(answer))
 
     def pasted(self):
         return [call[3] for call in self.calls if call[0] == 'send' and call[2] == 'paste']
@@ -7782,6 +7906,22 @@ def tern_fixture(project):
         dict(id=20, program='pwsh.exe', live=True, cwd=str(project)),
     ])])],
                 detached=[dict(id=26, program='aider', live=True, cwd=str(project))])
+
+
+def omp_sessions(case):
+    """A Tern whose sessions are all omp with the hub's add-on, and what each was given: its block and the text."""
+    tern, given = FakeTern(tern_fixture(case.root)), []
+
+    def take(block, text, commit):
+        with commit():
+            given.append((block, text))
+
+    for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', tern.run),
+                 patch('ai_bridge.windows_processes', return_value={}), patch('ai_bridge.omp_session', lambda block: block),
+                 patch('ai_bridge.give_to_omp', take)):
+        fake.start()
+        case.addCleanup(fake.stop)
+    return tern, given
 
 
 class AIBridgeTests(unittest.TestCase):
@@ -8004,6 +8144,69 @@ class AIBridgeTests(unittest.TestCase):
         begun.assert_not_called()
 
 
+class OmpAddOn(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for the omp add-on')
+    def test_it_serves_the_main_session_of_its_terminal_and_nobody_without_the_password(self):
+        script = r"""
+import assert from 'node:assert/strict';
+import {createHmac} from 'node:crypto';
+import {existsSync, readFileSync} from 'node:fs';
+import {homedir} from 'node:os';
+const {default: addOn} = await import(process.argv[1]);
+const servers = [], file = `${homedir()}/.gameassethub/omp/21.json`;
+globalThis.Bun = {sleep: ms => new Promise(done => setTimeout(done, ms)), serve(options) {
+  servers.push(options);
+  return {port: 4000 + servers.length, unref() {}, stop() { servers.splice(servers.indexOf(options), 1); }};
+}};
+globalThis.fetch = async url => servers[new URL(url).port - 4001]?.fetch(new Request(url)) ?? Promise.reject(new Error('closed'));
+process.env.TERN_PANE = '21';
+const omp = () => {
+  const events = {}, pi = {given: [], on: (name, run) => { events[name] = run; },
+    async sendUserMessage(...message) { if (pi.refuses) throw new Error('no session'); pi.given.push(message); }};
+  addOn(pi);
+  return {pi, start: ctx => events.session_start({}, {mode: 'tui', agent: {kind: 'main'}, ...ctx}),
+          end: ctx => events.session_shutdown({}, {agent: {kind: 'main'}, ...ctx})};
+};
+const one = omp();
+await one.start({agent: {kind: 'sub'}});
+await one.start({mode: 'print'});
+assert.equal(servers.length, 0);
+await one.start();
+await one.start();
+assert.equal(servers.length, 1);
+// An omp started by a command of the first one, in the same terminal.
+const inner = omp();
+await inner.start();
+await inner.start();
+inner.end({agent: {kind: 'sub'}});
+assert.deepEqual([servers.length, existsSync(file)], [1, false]);  // Nobody can say which of the two asked.
+inner.end();
+one.end({agent: {kind: 'sub'}});
+assert.deepEqual([servers.length, existsSync(file)], [1, true]);
+const {port, token} = JSON.parse(readFileSync(file, 'utf8'));
+assert.equal(await (await servers[0].fetch(new Request(`http://127.0.0.1:${port}/?abc`))).text(),
+             createHmac('sha256', token).update('abc').digest('hex'));
+const post = async (body, key = token) => (await servers[0].fetch(new Request(`http://127.0.0.1:${port}/`, {
+  method: 'POST', body, headers: {authorization: `Bearer ${key}`}}))).status;
+assert.equal(await post('{"text": "답"}', 'wrong'), 401);
+for (const wrong of ['{"text": ""}', '{"text": 1}']) assert.equal(await post(wrong), 400);
+assert.deepEqual(one.pi.given, []);
+assert.equal(await post('{"text": "답"}'), 204);
+assert.deepEqual(one.pi.given, [['답', {deliverAs: 'aside'}]]);
+one.pi.refuses = true;
+assert.equal(await post('{"text": "답"}'), 409);
+one.end();
+assert.deepEqual([servers.length, existsSync(file)], [0, false]);
+await inner.start();
+assert.equal(servers.length, 1);
+process.exit(0);
+"""
+        with TemporaryDirectory() as home:
+            result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script, (HERE / 'static/omp/game-asset-hub.js').as_uri()],
+                                    capture_output=True, timeout=60, env={**os.environ, 'HOME': home, 'USERPROFILE': home})
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+
 class TernDelivery(HTTPFixture):
     """The hub against a Tern that is slow, fails, or loses what it accepted."""
     alpha, beta = 'Props/Alpha', 'Props/Beta'
@@ -8051,9 +8254,17 @@ class TernDelivery(HTTPFixture):
         info = self.get('/api/review', id=asset_id)['round_state']
         self.server.hub.acknowledge_review(asset_id, info['round'], info['answered_at'], state, '확인했어요', delivery)
 
+    def told(self):
+        """The text of the file that each line so far names, as the AI in that terminal reads it."""
+        return [Path(re.search(r'`([^`]+)`$', line)[1]).read_text(encoding='utf-8') for line in self.tern.pasted()]
+
     def named_delivery(self, prompt=-1):
-        """The number an AI reads next to the first answer in what was pasted."""
-        return int(re.search(r'전달 번호: (\d+)', self.tern.pasted()[prompt])[1])
+        """The number an AI reads next to the first answer in what it was told."""
+        return int(re.search(r'전달 번호: (\d+)', self.told()[prompt])[1])
+
+    def steps(self):
+        """What was done in the terminals: each paste as its text, each key by its name."""
+        return [call[3] for call in self.tern.calls if call[0] == 'send']
 
     def delivery(self, asset_id):
         return next(row for row in self.get('/api/review-deliveries')['reviews'] if row['asset_id'] == asset_id)
@@ -8166,11 +8377,13 @@ class TernDelivery(HTTPFixture):
             self.assertTrue(self.delivery(self.alpha)['overdue'])
 
         self.save(self.beta, notes='second answer')
-        self.deliver()
         info = self.get('/api/review', id=self.alpha)['round_state']
-        named = [line for line in self.tern.pasted()[-1].splitlines() if self.alpha in line]
-        self.assertEqual(len(named), 1)
-        self.assertIn(f'판 {info["round"]} · 답변 버전: {info["answered_at"]}', named[0])
+        named = lambda: [line for line in self.deliver(dry_run=True)['prompt'].splitlines() if self.alpha in line]
+        self.assertEqual(named(), [])  # It may simply not have been read yet.
+        with self.late:
+            line, = named()
+        self.assertIn(f'판 {info["round"]} · 답변 버전: {info["answered_at"]}', line)
+        self.deliver()
         self.acknowledge(self.beta, 'handled')
         for name in ('get_hub_status', 'list_pending_reviews'):
             answer, = self.mcp(name)['unconfirmed_answers']
@@ -8182,7 +8395,7 @@ class TernDelivery(HTTPFixture):
         with self.late:
             again = self.resend_all()
             self.assertEqual((again['sent_count'], again['review_versions'].keys()), (1, {self.alpha}))
-            self.assertIn('first answer', self.tern.pasted()[-1])
+            self.assertIn('first answer', self.told()[-1])
             seen = self.delivery(self.alpha)
             self.acknowledge(self.alpha)
             self.assertEqual(self.overdue(), {})
@@ -8190,6 +8403,119 @@ class TernDelivery(HTTPFixture):
             self.assertEqual((row['receipt']['state'], row['receipt']['note']), ('acknowledged', '확인했어요'))
             self.assertEqual(self.resend(seen)['mode'], 'changed')
         self.assertEqual(self.mcp('get_hub_status')['unconfirmed_answers'], [])
+
+    def test_each_delivery_is_one_short_line_with_a_file_of_its_own(self):
+        # BUG: every answer pasted its whole text. The terminal turned a long one into an attachment that the Enter did not
+        # send, and the next ones piled up on it in the input line.
+        self.ask(self.alpha, self.beta)
+        self.save(self.alpha, notes='긴 글\n' * 500)
+        self.deliver()
+        # The AI there may have read the first line or not. It never says so when it has no connection to this hub.
+        self.save(self.beta, notes='둘째 답')
+        self.deliver()
+        self.edit(self.beta, notes='둘째 답, 고침')
+        self.deliver()
+        first, enter, second, _, third, _ = self.steps()
+        for line in (first, second, third):
+            self.assertEqual((enter, '\n' in line, len(line) < 500), ('Enter', False, True))
+        # Each file has what its own line announced: nothing is missing, and nothing is told a second time.
+        self.assertEqual([(text.count('긴 글'), text.count('둘째 답'), text.count('고침')) for text in self.told()],
+                         [(500, 0, 0), (0, 1, 0), (0, 1, 1)])
+
+    def test_nothing_is_typed_behind_a_line_whose_enter_failed(self):
+        def mark():
+            guards = {self.alpha: self.delivery(self.alpha)['guard']}
+            self.request('/api/ai/send', 'POST', dict(review_versions=guards, mark_sent=True))
+
+        # The user cleared the input, the AI got the line after all, or the user says that it did.
+        for freed, slow in ((lambda: setattr(self.tern, 'screen', 'something else'), 0), (lambda: self.acknowledge(self.alpha), 0), (mark, 60)):
+            with self.subTest(freed):
+                self.clear_reviews()
+                self.tern.calls.clear()
+                self.ask(self.alpha, self.beta)
+                self.save(self.alpha)
+                self.tern.failing, self.tern.delays = set() if slow else {'keys'}, {'keys': slow}  # Refused, or no reply in time.
+                with patch('ai_bridge.SEND_LIMIT', .2 if slow else 20):
+                    self.assertEqual(self.deliver()['mode'], 'unknown')
+                self.tern.delays = {}
+                line, = self.tern.pasted()
+                # The terminal breaks the line where its box ends.
+                self.tern.screen = ''.join(f'│ {line[at:at + 30]} │\n' for at in range(0, len(line), 30))
+                self.save(self.beta)
+                for failing in ({'capture'}, set()):  # Nor when Tern cannot show the screen.
+                    self.tern.failing = failing
+                    self.assertEqual(self.deliver(409)['error']['id'], 'an_earlier_line_waits_in_that_terminal')
+                self.resend(self.delivery(self.alpha), expected=409)
+                self.assertEqual((self.tern.pasted(), self.get('/api/review', id=self.beta)['round_state']['state']), ([line], 'unsent'))
+                freed()
+                self.assertEqual((self.deliver()['mode'], len(self.tern.pasted())), ('tern', 2))
+
+    def test_an_omp_with_the_add_on_gets_each_answer_without_its_input_line(self):
+        # BUG: omp turned a long paste into an attachment and left it unsent, and the user found them in his input line.
+        class Omp(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def do_GET(self):
+                self.reply(200, hmac.new(self.server.key, self.path[2:].encode(), 'sha256').hexdigest().encode())
+                self.close_connection = self.server.leaves
+
+            def do_POST(self):
+                self.server.posts += 1
+                text = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['text']
+                if self.headers['Authorization'] != 'Bearer secret':
+                    self.reply(401)
+                elif self.server.status:
+                    self.reply(self.server.status)
+                    if self.server.status == 204:
+                        self.server.got.append(text)
+                self.close_connection = True
+
+            def reply(self, status, body=b''):
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        omp = ThreadingHTTPServer(('127.0.0.1', 0), Omp)
+        self.addCleanup(omp.server_close)
+        thread = Thread(target=omp.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(omp.shutdown)
+        omp.key, omp.got, omp.posts, omp.leaves = b'secret', [], 0, False
+        with TemporaryDirectory() as scratch, patch('ai_bridge.OMP_SESSIONS', Path(scratch)):
+            entry = fixture(Path(scratch), '21.json', dict(port=omp.server_port, token='secret'))
+            state = lambda: self.get('/api/review', id=self.alpha)['round_state']['state']
+            self.save(self.alpha, notes='첫 답\n' * 300)
+            for status, code, after_it in ((409, 502, 'unsent'), (None, 200, 'unknown')):
+                with self.subTest(status):
+                    omp.status = status
+                    self.deliver(code)
+                    self.assertEqual((state(), omp.got), (after_it, []))
+            omp.status = 204
+            self.assertEqual(self.resend(self.delivery(self.alpha))['sent_count'], 1)
+            self.save(self.beta, notes='둘째 답')
+            self.deliver()
+            first, second = omp.got
+            self.assertEqual((first.count('첫 답'), '둘째 답' in first, second.count('둘째 답'), '첫 답' in second), (300, False, 1, False))
+            self.acknowledge(self.alpha)
+            self.assertEqual((state(), self.steps()), ('acknowledged', []))
+            # One that ends right after it was recognised: the answer does not go to whatever listens there next.
+            self.edit(self.alpha, notes='그사이')
+            posts, omp.leaves = omp.posts, True
+            self.assertEqual((self.deliver()['mode'], omp.posts), ('unknown', posts))
+            omp.leaves = False
+            # An omp that ended leaves its file, and the port may belong to another one by now.
+            self.edit(self.alpha, notes='셋째 답')
+            omp.key = b'another'
+            self.deliver()
+            entry.write_text('{"port": 1', encoding='utf-8')
+            self.edit(self.alpha, notes='넷째 답')
+            self.deliver()
+            self.assertEqual((len(omp.got), len(self.tern.pasted()), self.delivery(self.alpha)['receipt']['state']), (2, 2, 'sent'))
 
     def test_a_confirmation_that_comes_while_sending_again_wins(self):
         self.ask(self.alpha)
@@ -8258,6 +8584,100 @@ class TernDelivery(HTTPFixture):
                 self.assertEqual(shown(asset_id), ('acknowledged', 'Asset AI'))
                 self.assertEqual([other['receipt']['state'] for other in self.delivery(asset_id)['others']],
                                  [] if complaint else ['unknown'])
+
+    def attach(self, asset_id, shade):
+        query = urlencode(dict(asset_id=asset_id, kind='photo'))
+        return self.request('/api/save-markup?' + query, 'POST', png((shade, shade, shade)), {'Content-Type': 'image/png'},
+                            expected=201)[0]
+
+    def open_round(self, asset_id, number, expected=200):
+        body = dict(project=self.server.hub.identity, asset_id=asset_id, round=number)
+        return self.request('/api/review/round', 'POST', body, expected=expected)[0]
+
+    def finish(self, asset_id):
+        """An answer with a picture that the AI has finished, as the hub shows it then."""
+        self.ask(asset_id)
+        self.attach(asset_id, 10)
+        self.edit(asset_id, notes='first answer')
+        self.deliver()
+        self.acknowledge(asset_id, 'handled')
+        review = self.get('/api/review', id=asset_id)
+        self.assertEqual(review['round_state']['state'], 'handled')
+        return review
+
+    def assert_round_in_history(self, review, finished):
+        old = [entry for entry in review['history'] if entry.get('kind') == 'round'][-1]
+        for key in ('status', 'notes', 'markups', 'answered_at', 'sent_copy', 'handled_at'):
+            self.assertEqual(old.get(key), finished.get(key), key)
+        self.assertEqual((old['round'], old['round_state']['state']), (1, 'handled'))
+
+    def test_a_reviewer_starts_a_round_of_his_own_which_is_delivered_confirmed_and_closed_like_any(self):
+        finished = self.finish(self.alpha)
+        opened = self.open_round(self.alpha, 1)['review']
+        self.assertEqual((opened['round_state']['round'], opened['round_state']['state'], opened['status'], opened['notes']),
+                         (2, 'open', 'unreviewed', ''))
+        self.assertNotIn('review_request', opened)
+        self.assertNotIn('markups', opened)
+        self.assert_round_in_history(opened, finished)
+        self.open_round(self.alpha, 1, expected=409)  # A second press opens no other one.
+        self.open_round(self.alpha, 2, expected=409)  # Neither does one on the round that still takes words.
+        row, = self.get('/api/review-queue')['items']
+        self.assertEqual((row['asset_id'], row['inbox_state']), (self.alpha, 'waiting'))
+        self.assertEqual(self.deliver(dry_run=True)['queued_count'], 0)
+
+        saved = self.save(self.alpha, notes='second thoughts')
+        self.assertEqual((saved['round_state']['round'], saved['round_state']['state']), (2, 'unsent'))
+        self.open_round(self.alpha, 2, expected=409)  # What he has not sent yet is not put away.
+        self.assertEqual(self.deliver()['sent_count'], 1)
+        prompt = self.told()[-1]
+        self.assertIn(f'판 2 · 에셋 ID: {self.alpha}', prompt)
+        self.assertIn(f'답변 버전: {saved["round_state"]["answered_at"]}', prompt)
+        self.assertIn('second thoughts', prompt)
+        self.assertNotIn('first answer', prompt)
+        pending = next(row for row in self.mcp('list_pending_reviews')['reviews'] if row['asset_id'] == self.alpha)
+        self.assertEqual(pending['round_state']['round'], 2)
+        self.acknowledge(self.alpha)
+        read = self.mcp('get_asset_review', asset_id_or_path=self.alpha)['review']
+        self.assertEqual((read['round_state']['round'], read['round_state']['state'], read['notes']),
+                         (2, 'acknowledged', 'second thoughts'))
+
+        self.ask(self.alpha)
+        review = self.get('/api/review', id=self.alpha)
+        self.assertEqual((review['round_state']['round'], review['round_state']['state']), (3, 'waiting'))
+        self.assertEqual([(old['round'], old['round_state']['state']) for old in review['history'] if old.get('kind') == 'round'],
+                         [(1, 'handled'), (2, 'closed')])
+
+    def test_a_reviewer_takes_back_a_round_of_his_own_only_while_it_is_empty(self):
+        finished = self.finish(self.alpha)
+        cancel = dict(project=self.server.hub.identity, asset_id=self.alpha, round=2, cancel=True)
+        self.open_round(self.alpha, 1)
+        self.request('/api/review/round', 'POST', cancel)
+        review = self.get('/api/review', id=self.alpha)
+        self.assertEqual(review, finished)
+        self.request('/api/review/round', 'POST', cancel, expected=409)  # A second press takes nothing else back.
+
+        self.open_round(self.alpha, 1)
+        self.attach(self.alpha, 20)
+        self.request('/api/review/round', 'POST', cancel, expected=409)  # What he put into it is not thrown away.
+        self.assertEqual(self.get('/api/review', id=self.alpha)['round_state']['round'], 2)
+
+    def test_a_picture_attached_to_a_finished_answer_starts_the_next_round(self):
+        finished = self.finish(self.alpha)
+        reply = self.attach(self.alpha, 20)
+        opened = reply['review']
+        self.assertEqual((opened['round_state']['round'], opened['round_state']['state']), (2, 'open'))
+        self.assertEqual(reply['markups'], [reply['attachment']])
+        self.assert_round_in_history(opened, finished)
+        self.assertEqual(self.attach(self.alpha, 30)['review']['round_state']['round'], 2)
+        saved = self.edit(self.alpha, notes='#1 and #2')
+        self.assertEqual(len(saved['markups']), 2)
+        self.assertEqual(self.deliver()['sent_count'], 1)
+        self.assertIn(Path(reply['attachment']['path']).name, self.told()[-1])
+        self.assertNotIn(Path(finished['markups'][0]['path']).name, self.told()[-1])
+        self.acknowledge(self.alpha, 'handled')
+        review = self.get('/api/review', id=self.alpha)
+        self.assertEqual((review['round_state']['round'], review['round_state']['state']), (2, 'handled'))
+        self.assert_round_in_history(review, finished)
 
     def test_a_confirmation_that_comes_after_a_new_request_stays_with_its_own_round(self):
         # BUG: it was refused, so the history said for ever that the AI had not confirmed an answer it had.
@@ -8387,7 +8807,7 @@ class TernDelivery(HTTPFixture):
         self.assertEqual(self.deliver(review_versions={self.alpha: mine})['mode'], 'changed')
         self.assertEqual(self.tern.calls, [])  # Not even a look for a session.
         self.assertEqual(self.deliver(review_versions={self.alpha: theirs})['sent_count'], 1)
-        self.assertIn('theirs', self.tern.pasted()[0])
+        self.assertIn('theirs', self.told()[0])
         # The same request once more, as after a lost response, sends nothing.
         self.assertEqual(self.deliver(review_versions={self.alpha: theirs})['mode'], 'changed')
         self.assertEqual(len(self.tern.pasted()), 1)
@@ -8463,7 +8883,7 @@ class TernDelivery(HTTPFixture):
             # Never again by itself: only when the user says so.
             self.assertEqual(self.deliver()['mode'], 'empty')
             self.assertEqual(self.resend_all()['sent_count'], 1)
-        self.assertEqual([('precious' in prompt) for prompt in self.tern.pasted()], [True])
+        self.assertEqual([('precious' in prompt) for prompt in self.told()], [True])
         self.assertEqual(state(), 'sent')
 
     def test_a_delivery_with_an_unknown_outcome_is_never_repeated_by_itself(self):
@@ -8714,11 +9134,7 @@ class QuestionTests(HTTPFixture):
     def setUp(self):
         self.clear_reviews()
         self.hub = self.server.hub
-        self.tern = FakeTern(tern_fixture(self.root))
-        for fake in (patch('ai_bridge.tern_executable', return_value='tern'), patch('ai_bridge.tern_run', self.tern.run),
-                     patch('ai_bridge.windows_processes', return_value={})):
-            fake.start()
-            self.addCleanup(fake.stop)
+        self.tern, self.given = omp_sessions(self)
 
     def ask(self, *questions, pane='21', **fields):
         return self.hub.ask_questions([question(entry) if isinstance(entry, str) else entry for entry in questions],
@@ -8753,9 +9169,6 @@ class QuestionTests(HTTPFixture):
         path, query = ('/api/review-queue', dict(of='questions')) if scope == 'queue' else ('/api/review-inbox', dict(scope=scope, of='questions'))
         return {row['asset_id'].removeprefix('question:'): row for row in self.get(path, **query)['items']}
 
-    def pasted(self):
-        """Every delivery so far: the block it went to, and its text."""
-        return [(call[1], call[3]) for call in self.tern.calls if call[0] == 'send' and call[2] == 'paste']
 
     def test_one_of_three_questions_is_answered_sent_and_confirmed_alone(self):
         replies = mcp_exchange(self.command, [mcp_call(
@@ -8781,7 +9194,7 @@ class QuestionTests(HTTPFixture):
         self.assertEqual([name for name, row in self.rows().items() if row['round_state']['deliverable']], ['repair-steps'])
         sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable'))[0]
         self.assertEqual((sent['mode'], sent['sent_count'], sent['deliveries'][0]['requester_id']), ('tern', 1, '21'))
-        (pane, prompt), = self.pasted()
+        (pane, prompt), = self.given
         self.assertEqual(pane, '21')
         for text in ('질문 이름: question:repair-steps', '첫 줄입니다.', '둘째 줄입니다.', 'A 한 단계 (선택, 추천 그대로)', 'B 세 단계 (미선택)',
                      '「차고 규칙」 3개 중 1번째', '물은 대화: 차고 담당', '함께 물은 질문 가운데 2개는 아직'):
@@ -8834,10 +9247,10 @@ class QuestionTests(HTTPFixture):
         self.send('steps', target_id='26')
         guards = lambda: {name: self.get('/api/review', id=name)['round_state']['guard'] for name in (self.alpha, 'question:steps')}
         again = self.request('/api/ai/send', 'POST', dict(review_versions=guards()))[0]
-        self.assertEqual((again['sent_count'], [pane for pane, _ in self.pasted()]), (2, ['21', '26', '26', '21']))
+        self.assertEqual((again['sent_count'], [pane for pane, _ in self.given]), (2, ['21', '26', '26', '21']))
         self.send('steps', target_id='21')
         self.send('steps')
-        self.assertEqual([pane for pane, _ in self.pasted()][4:], ['21', '21'])
+        self.assertEqual([pane for pane, _ in self.given][4:], ['21', '21'])
         # Nobody knows where one went that was copied by hand, so only the user can say where it goes.
         self.answer('cost', picked=['A'])
         self.send('cost', mark_sent=True)
@@ -8845,17 +9258,17 @@ class QuestionTests(HTTPFixture):
         self.send('cost', target_id='26')
         self.tern.document = dict(sessions=[], detached=[])
         self.assertEqual(self.send('cost', expected=409)['error']['id'], 'the_last_receiver_is_gone')
-        self.assertEqual([pane for pane, _ in self.pasted()][6:], ['26'])
+        self.assertEqual([pane for pane, _ in self.given][6:], ['26'])
 
     def test_saved_answers_of_different_calls_arrive_as_one_delivery(self):
         self.ask('steps')
         self.ask('cost')
         for name in ('steps', 'cost'):
             self.answer(name, picked=['A'])
-        self.assertEqual(self.pasted(), [])
+        self.assertEqual(self.given, [])
         sent = self.send('steps', 'cost')
         self.assertEqual((sent['sent_count'], sent['inbox_sendable_count']), (2, 0))
-        (pane, prompt), = self.pasted()
+        (pane, prompt), = self.given
         self.assertEqual((pane, all(f'질문 이름: question:{name}' in prompt for name in ('steps', 'cost'))), ('21', True))
 
     def test_every_way_to_answer_says_what_the_user_did_and_never_asks_to_be_shown_again(self):
@@ -8874,7 +9287,7 @@ class QuestionTests(HTTPFixture):
                 self.assertEqual(record['status'], 'approved')
                 self.assertEqual(self.rows()[name]['choice']['answer_kind'], kind)
                 self.send(name)
-                prompt = self.pasted()[-1][1]
+                prompt = self.given[-1][1]
                 self.assertIn(f'결정: 정함 ({verdict})', prompt)
                 for text in ('고쳐서', '다시 보여', '수정요청'):
                     self.assertNotIn(text, prompt)
@@ -8990,7 +9403,7 @@ class QuestionTests(HTTPFixture):
         self.assertEqual(self.send('steps')['sent_count'], 1)
         self.assertFalse((self.root / STATE / TASTE_LOG).exists())
 
-    def test_answers_too_long_for_one_delivery_all_arrive_once(self):
+    def test_long_answers_arrive_together_and_whole(self):
         # To the session that asked, and to one the user chose because the other is closed.
         for asker, chosen, pane in (('21', {}, '21'), ('99', dict(target_id='26'), '26')):
             with self.subTest(pane=pane):
@@ -9000,9 +9413,9 @@ class QuestionTests(HTTPFixture):
                     self.answer(name, notes='글' * 4000)
                 sent = self.request('/api/ai/send?of=questions', 'POST', dict(status='actionable') | chosen)[0]
                 self.assertEqual(sent['sent_count'], 8)
-                found = [match for block, prompt in self.pasted() if block == pane
-                         for match in re.findall(r'질문 이름: question:(\S+)\n.*전달 번호: 1\n', prompt)]
-                self.assertEqual(sorted(found), names)
+                prompt, = (text for block, text in self.given if block == pane)
+                self.assertEqual(sorted(re.findall(r'질문 이름: question:(\S+)\n.*전달 번호: 1\n', prompt)), names)
+                self.assertEqual(prompt.count('글' * 4000), 8)
                 self.assertEqual({self.review(name)['round_state']['state'] for name in names}, {'sent'})
 
     def test_a_draft_that_changes_an_answer_goes_with_it_when_something_is_attached(self):
@@ -9087,14 +9500,14 @@ class QuestionTests(HTTPFixture):
         self.assertEqual({row['asset_ids'][0]: (row['mode'], (row['problem'] or {}).get('id')) for row in sent['deliveries']},
                          {'question:first': ('tern', None), 'question:second': ('tern', None), self.alpha: ('tern', None),
                           'question:gone': ('refused', 'the_ai_that_asked_is_gone'), 'question:nobody': ('no_target', None)})
-        where = {name: pane for pane, prompt in self.pasted() for name in re.findall(r'질문 이름: question:(\w+)', prompt)}
+        where = {name: pane for pane, prompt in self.given for name in re.findall(r'질문 이름: question:(\w+)', prompt)}
         self.assertEqual(where, {'first': '21', 'second': '26'})
-        self.assertFalse(any('질문' in prompt for _, prompt in self.pasted() if self.alpha in prompt))
+        self.assertFalse(any('질문' in prompt for _, prompt in self.given if self.alpha in prompt))
         self.assertEqual({name: row['round_state']['state'] for name, row in self.rows().items()}, {'gone': 'unsent', 'nobody': 'unsent'})
         # Alone it is an error, and the user can choose a session himself.
         self.assertEqual(self.send('gone', expected=409)['error']['id'], 'the_ai_that_asked_is_gone')
         self.assertEqual(self.send('gone', 'nobody', target_id='21')['sent_count'], 2)
-        self.assertEqual(self.pasted()[-1][0], '21')
+        self.assertEqual(self.given[-1][0], '21')
 
     def test_one_thing_that_does_not_fit_refuses_all_questions(self):
         options = question('x')['options']
@@ -9330,7 +9743,8 @@ class AIIntegration(HTTPFixture):
         self.assertEqual(draft['unsent_count'], 2)
         self.assertEqual(headers.get_content_type(), 'application/json')
         configs = self.get('/api/ai/mcp-config')
-        self.assertEqual(set(configs), {'omp', 'claude', 'codex', 'cursor'})
+        self.assertEqual(set(configs), {'omp', 'addon', 'claude', 'codex', 'cursor'})
+        self.assertTrue(Path(re.fullmatch(r'export \{default\} from "(.+)";\n', configs['addon'])[1]).is_file())
         self.assertIn('[mcp_servers.game-asset-hub]', configs['codex'])
         for client in ('omp', 'claude', 'cursor'):
             entry = json.loads(configs[client])['mcpServers']['game-asset-hub']
@@ -9351,7 +9765,7 @@ class AIIntegration(HTTPFixture):
             self.assertNotIn(BETA, preview['prompt'])
             dispatch.assert_not_called()
             sent = self.deliver(asset_ids=[self.alpha])
-            dispatch.assert_called_once_with(LOCAL_AI, ANY, ANY)
+            dispatch.assert_called_once_with(LOCAL_AI, ANY, ANY, session=True)
             # What was shown, and the number of this delivery. Only the line about that number differs.
             pasted, shown = (text.splitlines() for text in (dispatch.call_args.args[1].replace(' · 전달 번호: 1', ''), preview['prompt']))
             self.assertEqual([line for line in pasted if line not in shown], ['전달 번호는 `delivery`로 함께 넘겨 주세요.'])
@@ -9395,7 +9809,7 @@ class AIIntegration(HTTPFixture):
     def test_review_edited_during_delivery_stays_unsent(self):
         first = self.save(self.alpha, notes='old note')
 
-        def edit_while_sending(target, prompt, commit):
+        def edit_while_sending(target, prompt, commit, session):
             with commit():
                 pass
             self.assertEqual(target, LOCAL_AI)
@@ -9783,7 +10197,9 @@ class AIIntegration(HTTPFixture):
         self.assertIn('기타 (선택): 중간 두께', prompt)
         self.assertIn('멀리서도 보여요. #2', prompt)
         self.assertIn('[#1]', prompt)
-        self.assertGreater(prompt.index(note), prompt.index('[#2]'))
+        # What the user decided comes before what the AI had asked, and before the files.
+        self.assertLess(prompt.index(note), prompt.index('질문: '))
+        self.assertLess(prompt.index('A 둥근 모서리'), prompt.index('B 넓은 바닥'))
         self.assertEqual(Path(mcp_result(status)['config']['taste_log']), self.taste_log)
 
         self.save(self.alpha, 'hold', notes=note, base_updated_at=at, **answer)

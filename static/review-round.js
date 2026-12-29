@@ -307,7 +307,8 @@ function time(el, stamp, prefix) {
 
 const roundLabels = {waiting: 'new_request_awaiting_an_answer', unsent: 'answered_not_sent', sending: 'sending_now',
   unknown: 'delivery_unknown', sent: 'sent_not_confirmed',
-  acknowledged: 'received_by_ai', handled: 'completed', closed: 'closed_by_a_new_request', corrected: 'edited_resend_required'};
+  acknowledged: 'received_by_ai', handled: 'completed', closed: 'closed_by_a_new_round', corrected: 'edited_resend_required',
+  open: 'new_review_not_sent_yet'};
 export const roundLabel = info => $t('round', {p1: info.round, p2: $t(roundLabels[info.state])});
 // Nobody has said yet, or ever, that such an answer arrived, so nothing on the page calls it sent.
 const inDoubt = state => state === 'sending' || state === 'unknown';
@@ -322,7 +323,7 @@ export function roundBadge(el, info, {compact = false} = {}) {
   const details = [];
   if (info.requested_at) details.push(time(el, info.requested_at, $t('received')));
   if (info.sent_at) details.push(time(el, info.sent_at, inDoubt(info.sent_state) ? '' : $t('sent')));
-  if (info.at !== info.sent_at && info.at !== info.requested_at) details.push(time(el, info.at, $t('processed')));
+  if (info.state !== 'open' && info.at !== info.sent_at && info.at !== info.requested_at) details.push(time(el, info.at, $t('processed')));
   const stamps = details.filter(Boolean);
   if (stamps.length && !compact) {
     const line = el('div', 'round-times');
@@ -342,13 +343,15 @@ export function roundPresentation(info, reopened) {
   };
 }
 
-export function lockRound(el, form, edit, state) {
+export function lockRound(el, form, actions, state) {
   const region = el('div', 'locked-review');
   region.setAttribute('role', 'group');
   $attr(region, 'aria-label', $t('sent_answer_read_only'));
   form.classList.add('round-locked');
   form.inert = true;
-  region.append(el('strong', 'round-stamp', $t(inDoubt(state) ? roundLabels[state] : 'sent')), form, edit);
+  const row = el('div', 'actions round-actions');
+  row.append(...actions);
+  region.append(el('strong', 'round-stamp', $t(inDoubt(state) ? roundLabels[state] : 'sent')), form, row);
   return region;
 }
 

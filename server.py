@@ -4,7 +4,7 @@ import argparse
 from base64 import b64decode, b64encode
 import codecs
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from hashlib import blake2b, sha256
 import gzip
@@ -31,7 +31,8 @@ import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zlib
 
-from ai_bridge import AIBridge, ATTACHMENT_LABELS, OutcomeUnknown, STATUS_LABELS, build_prompt, choice_lines, question_lines
+from ai_bridge import (AIBridge, ATTACHMENT_LABELS, LineLeft, OutcomeUnknown, STATUS_LABELS, build_line, build_prompt,
+                       choice_lines, question_lines)
 from batch_tools import FileTools, Organization, checked_location, checked_path, open_record, version as file_version
 from catalog import (AUDIO, BROWSER_MEDIA, EFFECTS, FILES, IMAGES, IMAGE_SOURCES, INGEST, MODELS, VIDEO_TYPES,
                      LEGACY_LIBRARIES, Catalog, DiskInventory, FolderBrowser, HubError, Paths, is_text, read_json,
@@ -47,7 +48,7 @@ from language_packs import MAX_PLUGIN_ZIP, LanguagePacks, PluginStore
 from review_rounds import (ANSWERED_STATUSES, DELIVERABLE, FOLDED, IMAGE_REF, QUESTION, SENDABLE, add_delivery, add_to_delivery,
                            answer_kind, answer_time, answered_after_request, answer_options, attachment_snapshots, confirm_delivery,
                            change_drafts, decision, deliveries, delivery_state, drafts_follow, drafts_of, inbox_state, is_question,
-                           keep_deliveries, last_sent, next_delivery, note_label, other_attempts, overdue_answers, page_drafts,
+                           keep_deliveries, last_sent, lines_left, next_delivery, note_label, other_attempts, overdue_answers, page_drafts,
                            page_review, public_review, public_sent, question_fields, receipt, request_files, request_focus,
                            review_result, round_state, unconfirmed_answers, without_drafts)
 from thumbnails import (BLEND_THUMB_RENDERER, MAX_THUMB, ThumbnailCache, ThumbnailLocationError,
@@ -138,7 +139,7 @@ FROM_AFAR = {
             '/api/config', '/api/settings/languages', '/api/catalog/signature', '/api/assets', '/api/asset', '/api/ai/status',
             '/api/reviews', '/api/review-inbox', '/api/review-queue', '/api/review-deliveries', '/api/reviews/pending',
             '/api/reviews/handoff', '/api/review', '/api/engine-sync', '/api/notifications', '/api/notifications/waiting'},
-    'POST': {'/api/update/heartbeat', '/api/review', '/api/review/draft', '/api/reviews/batch', '/api/reviews/export', '/api/review-inbox/dismiss',
+    'POST': {'/api/update/heartbeat', '/api/review', '/api/review/draft', '/api/review/round', '/api/reviews/batch', '/api/reviews/export', '/api/review-inbox/dismiss',
              '/api/ai/send', '/api/save-markup', '/api/review-attachment', '/api/plugins/tags', '/api/collections', '/api/saved-filters',
              '/api/notifications/key', '/api/notifications/device', '/api/notifications/test'},
     'DELETE': {'/api/review-attachment', '/api/notifications/device'}}
@@ -272,7 +273,7 @@ def valid_png(data):
                     expected += rows * (1 + (columns * bits + 7) // 8)
             # Bound decoding work even for a highly compressed upload.
             if expected > 512 * 1024**2:
-                return False
+                raise HubError(400, msg('the_picture_has_too_many_pixels'))
         elif kind == b'IDAT':
             # Limit input and output per call so unconsumed_tail never copies a large payload.
             for start in range(offset + 8, end, CHUNK):
@@ -286,13 +287,16 @@ def valid_png(data):
                 except zlib.error:
                     return False
         elif kind == b'IEND':
-            return stream.eof and decoded == expected and size == 0 and end + 4 == len(data)
+            # What stands after the end is not part of the picture, and a browser leaves it alone too.
+            return stream.eof and decoded == expected and size == 0
         offset = end + 4
     return False
 
 
 def valid_jpeg(data):
-    if not data.startswith(b'\xff\xd8\xff') or not data.endswith(b'\xff\xd9'):
+    # Phones append their own data after the picture (Samsung ends a photo with 'SEFT'), so the end marker need not be last.
+    last = data.rfind(b'\xff\xd9')
+    if not data.startswith(b'\xff\xd8\xff') or last < 0:
         return False
     offset = 2
     frame = False
@@ -304,7 +308,7 @@ def valid_jpeg(data):
         marker = data[offset]
         size = struct.unpack_from('>H', data, offset + 1)[0]
         end = offset + 1 + size
-        if size < 2 or end >= len(data) - 2:
+        if size < 2 or end >= last:
             return False
         if marker in (0xc0, 0xc1, 0xc2):
             frame = size >= 11 and all(struct.unpack_from('>HH', data, offset + 4))
@@ -314,32 +318,59 @@ def valid_jpeg(data):
     return False
 
 
-def valid_webp(data):
-    if (len(data) < 20 or data[:4] != b'RIFF' or data[8:12] != b'WEBP' or
-            struct.unpack_from('<I', data, 4)[0] != len(data) - 8):
-        return False
-    offset = 12
-    image_data = False
-    while offset + 8 <= len(data):
+def webp_picture(data, offset, end, frames=True):
+    """Whether whole chunks fill data[offset:end] and hold a picture. An animation holds it in its frames."""
+    picture = False
+    while offset + 8 <= end:
         kind, size = struct.unpack_from('<4sI', data, offset)
         start = offset + 8
         offset = start + size + (size & 1)
-        if offset > len(data):
+        if offset > end:
             return False
         if kind == b'VP8 ' and size > 10 and data[start+3:start+6] == b'\x9d\x01\x2a':
-            image_data = True
+            picture = True
         elif kind == b'VP8L' and size > 5 and data[start] == 0x2f:
-            image_data = True
-    return image_data and offset == len(data)
+            picture = True
+        elif kind == b'ANMF' and frames:
+            # 16 bytes place and time the frame. A frame holds no frames.
+            if not webp_picture(data, start + 16, start + size, frames=False):
+                return False
+            picture = True
+    return picture and offset == end
+
+
+def valid_webp(data):
+    if len(data) < 20 or data[:4] != b'RIFF' or data[8:12] != b'WEBP':
+        return False
+    # The RIFF size says where the picture ends. A file may go on after that, but never stop before it.
+    end = 8 + struct.unpack_from('<I', data, 4)[0]
+    return end <= len(data) and webp_picture(data, 12, end)
 
 
 IMAGE_VALIDATORS = {'image/png': valid_png, 'image/jpeg': valid_jpeg, 'image/webp': valid_webp}
 
 
-def image_upload(body, length, content_type):
+def image_type(data):
+    """The stored type the first bytes claim, or None. That type's validator decides whether the rest holds up."""
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def image_upload(body, length, content_type=None):
+    """The uploaded picture, checked as content_type or else as what its own bytes say it is."""
     data = body.read(length)
-    if len(data) != length or not IMAGE_VALIDATORS[content_type](data):
-        raise HubError(400, msg('send_a_valid_image_file'))
+    if len(data) != length:
+        raise HubError(400, msg('the_picture_is_damaged_or_cut_off'))
+    content_type = content_type or image_type(data)
+    if content_type is None:
+        raise HubError(415, msg('only_png_jpeg_and_webp_images_can'))
+    if not IMAGE_VALIDATORS[content_type](data):
+        raise HubError(400, msg('the_picture_is_damaged_or_cut_off'))
     return data
 
 
@@ -817,19 +848,38 @@ def review_request_state(record):
     return 'waiting'
 
 
-def start_review_round(previous, req):
+def start_review_round(previous, req=None):
+    """The next round: for an AI's request, or without one the reviewer's own, after a round he can no longer change."""
     fields = review_fields(previous)
     history = previous.get('history', [])
     number = previous.get('round', 1)
+    started = req['requested_at'] if req else iso_time()
     if (previous.get('review_request') or fields['status'] in ANSWERED_STATUSES or fields['notes'] or previous.get('choice') or
             previous.get('markups') or deliveries(previous)):
         closed = {key: value for key, value in previous.items() if key not in ('history', 'drafts')}
-        closed.update(kind='round', round=number, archived_at=req['requested_at'])
+        closed.update(kind='round', round=number, archived_at=started)
         history = [*history, closed]
         number += 1
     return dict(status='unreviewed', notes='', tags=fields['tags'], starred=fields['starred'],
-                round=number, answered_at=None, sent_at=None, history=history, review_request=req,
+                round=number, answered_at=None, sent_at=None, history=history,
+                **({'review_request': req} if req else {'opened_at': started}),
                 **({'drafts': previous['drafts']} if 'drafts' in previous else {}))
+
+
+def cancel_review_round(record):
+    """The round before this one, as it was, if nothing at all has been put into this one. Otherwise None."""
+    if (record.get('status') in ANSWERED_STATUSES or record.get('notes') or record.get('choice') or record.get('markups') or
+            deliveries(record)):
+        return None
+    history = record.get('history', [])
+    index = next((index for index in reversed(range(len(history))) if history[index].get('kind') == 'round'), None)
+    if index is None:
+        return None
+    finished = {key: value for key, value in history[index].items() if key not in ('kind', 'archived_at')}
+    fields = review_fields(record)
+    # Tags and the star are the asset's own, so they stay as they are now.
+    return {**finished, 'tags': fields['tags'], 'starred': fields['starred'], 'history': history[:index],
+            **({'drafts': record['drafts']} if 'drafts' in record else {})}
 
 
 def review_event(previous, fields, *, answer_request_on_save=True, editing_answer=True):
@@ -903,6 +953,20 @@ def part_of(reviews, part):
 def page_counts(reviews, ids):
     """The counts for the page that these reviews are on. No page shows both kinds."""
     return review_counts(part_of(reviews, 'questions' if any(map(names_question, ids)) else 'assets'))
+
+
+# How long the texts for lines typed into terminals are kept, in seconds. An AI can come to its line days later.
+KEEP_COPIES = 30 * 86400
+
+
+def keep_copy(path, prompt):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(prompt + '\n', encoding='utf-8', newline='\n')
+    # One that somebody has open can go another time.
+    with suppress(OSError):
+        for old in path.parent.glob('*.md'):
+            if old.stat().st_mtime < time.time() - KEEP_COPIES:
+                old.unlink()
 
 
 class AnswersChanged(Exception):
@@ -1395,6 +1459,29 @@ class Hub:
                 warning = self.write_review_answers(reviews, (taste,) if taste else ())
             return record, page_counts(reviews, (asset_id,)), warning
 
+    def open_review_round(self, data):
+        """The reviewer starts a new round on an asset whose answer is on its way or with an AI, or with `cancel` takes back
+        one of his own that is still empty. `round` is the one he was looking at, so that a second press does not open or
+        take back another one."""
+        if data.get('project') != self.identity:
+            raise HubError(409, msg('this_page_belongs_to_another_project'))
+        asset = self.catalog().asset(data.get('asset_id'))
+        with self.review_transaction(write=True):
+            reviews = self.read_reviews()
+            previous = reviews.get(asset.id, {})
+            info = round_state(previous)
+            record = None
+            if info and data.get('round') == info['round']:
+                if data.get('cancel'):
+                    record = cancel_review_round(previous) if info['state'] == 'open' else None
+                elif info['state'] in FOLDED:
+                    record = start_review_round(previous)
+            if record is None:
+                raise HubError(409, msg('the_review_was_saved_elsewhere_copy_your'))
+            reviews[asset.id] = record
+            self.write_reviews(reviews)
+        return dict(review=page_review(record), **page_counts(reviews, (asset.id,)))
+
     def save_draft(self, data):
         """Keep what somebody is writing, so that another device can go on with it. It is no answer, and no AI gets it.
 
@@ -1871,26 +1958,28 @@ class Hub:
             raise HubError(400, msg('enter_an_attachment_note_of_up_to'))
         return dict(kind=kind, note=note.strip())
 
-    def save_attachment(self, query, body, length, content_type):
+    def save_attachment(self, query, body, length):
         asset = self.catalog().asset(query.get('asset_id'))
         fields = self.attachment_fields(query)
         source = query.get('source')
         if source is not None:
             relative_parts(source)
             fields['source'] = source
-        if content_type not in ATTACHMENT_EXT:
-            raise HubError(415, msg('only_png_jpeg_and_webp_images_can'))
-        data = image_upload(body, length, content_type)
+        # The bytes name the type: a picture saved from the web often carries another type's extension.
+        data = image_upload(body, length)
         with self.review_transaction(write=True):
             folder, info = checked_location(self.paths.markup_dir, self.paths.state_dir, allow_missing=True)
             if info is not None and not stat.S_ISDIR(info.st_mode):
                 raise HubError(403, msg('attachments_must_be_saved_in_a_real'))
             reviews = self.read_reviews()
             previous = reviews.get(asset.id, {})
+            # A finished answer stays as it is: what is attached after it belongs to a new round.
+            if (round_state(previous) or {}).get('state') == 'handled':
+                previous = start_review_round(previous)
             folder.mkdir(parents=True, exist_ok=True)
             slug = safe_name(re.sub(r'[^\w-]+', '_', asset.id)[:80])
             stem = f'{slug}_{datetime.now():%Y%m%d_%H%M%S}'
-            extension = ATTACHMENT_EXT[content_type]
+            extension = ATTACHMENT_EXT[image_type(data)]
             names = (f'{stem}{extension}' if i == 1 else f'{stem}_{i:02d}{extension}' for i in range(1, 10000))
             with staged_image(folder, data) as temp:
                 path = numbered_file(temp, folder, names)
@@ -2003,7 +2092,8 @@ class Hub:
             if state == 'waiting' and status != 'inbox':
                 continue
             if status == 'inbox':
-                if state in (None, 'withdrawn'):
+                # A round the reviewer opened asks nothing of him.
+                if state in (None, 'withdrawn') or lifecycle['state'] == 'open':
                     continue
             elif status == 'inbox_reviewed':
                 if state != 'reviewed' or unsent_only and not lifecycle['deliverable']:
@@ -2069,15 +2159,16 @@ class Hub:
                 self.write_reviews(reviews)
             return count, page_counts(reviews, guards)
 
-    def settle(self, numbers, outcome):
-        """Store what became of these attempts, {asset_id: (round, number)}. Returns whether one is in doubt, and the counts."""
+    def settle(self, numbers, outcome, **more):
+        """Store what became of these attempts, {asset_id: (round, number)}, and `more` with it. Returns whether one is in
+        doubt, and the counts."""
         doubt = False
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
             for asset_id, (number, attempt) in numbers.items():
                 # The user may have cleared the answer in the meantime, or a new request may have closed its round.
                 item = self.round_of(reviews[asset_id], number)
-                add_to_delivery(item, attempt, outcome=outcome)
+                add_to_delivery(item, attempt, outcome=outcome, **more)
                 doubt |= next(delivery_state(entry)[0] == 'unknown' for entry in deliveries(item) if entry['number'] == attempt)
             self.write_reviews(reviews)
             return doubt, page_counts(reviews, numbers)
@@ -2087,11 +2178,12 @@ class Hub:
         return next((item for item in (record, *(old for old in record.get('history', []) if old.get('kind') == 'round'))
                      if item.get('round', 1) == number), None)
 
-    def deliver(self, draft, target):
-        """Send the text of `draft` as long as its answers are what they were: the reply with the outcome in `mode`."""
+    def deliver(self, rows, reviews, target, *, waiting):
+        """Send these answers as long as they are what they were: the reply with the outcome in `mode`."""
+        draft = self.delivery_draft(rows, reviews, waiting=waiting)
         guards = draft['review_versions']
         place = {key: target[key] for key in ('provider', 'id', 'label', 'session', 'tab')}
-        numbers, outcome, problem = {}, 'sent', None
+        numbers, outcome, problem, more, copy = {}, 'sent', None, {}, None
 
         @contextmanager
         def commit():
@@ -2104,6 +2196,8 @@ class Hub:
                     states = {asset_id: round_state(reviews.get(asset_id, {})) for asset_id in guards}
                     if any(not info or info['guard'] != guards[asset_id] for asset_id, info in states.items()):
                         raise AnswersChanged
+                    if copy:
+                        keep_copy(copy, draft['prompt'])
                     stamp = iso_time()
                     begun = {asset_id: (info['round'], add_delivery(reviews[asset_id], stamp, place, outcome='started'))
                              for asset_id, info in states.items()}
@@ -2114,16 +2208,27 @@ class Hub:
                 yield
 
         try:
-            self.bridge.send(target, draft['prompt'], commit)
+            if session := self.bridge.omp_session(target):
+                self.bridge.send(target, draft['prompt'], commit, session=session)
+            elif target['provider'] == 'tern':
+                if (left := lines_left(self.reviews(), target['id'])) and self.bridge.on_screen(target, left):
+                    raise HubError(409, msg('an_earlier_line_waits_in_that_terminal'))
+                # A file of its own for every line: nothing in it was announced by another one.
+                copy = self.paths.state_dir / 'terminal-answers' / f'{secrets.token_hex(8)}.md'
+                self.bridge.send(target, build_line(rows, copy), commit)
+            else:
+                self.bridge.send(target, draft['prompt'], commit)
         except AnswersChanged:
             return self.nothing_sent('changed', guards)
         except OutcomeUnknown as exc:
             outcome, problem = 'unknown', exc.message
+            if isinstance(exc, LineLeft):
+                more['line_left'] = copy.name
         except HubError:
             if numbers:
                 self.settle(numbers, 'refused')
             raise
-        doubt, counts = self.settle(numbers, outcome)
+        doubt, counts = self.settle(numbers, outcome, **more)
         result = {**draft, **counts, 'target_label': target['label']}
         # An AI that confirms while its terminal keeps silent has the answers.
         return {**result, 'mode': 'unknown', 'problem': problem} if doubt else {
@@ -2143,19 +2248,24 @@ class Hub:
             return public_review(item)
 
     @staticmethod
-    def delivery_draft(rows, reviews, *, waiting, copied=False):
-        """The reply for these rows before anything is sent. The text names the attempt each answer goes out with, which
-        holds as long as its guard does. One that is copied gets no number before the user says that he delivered it."""
+    def delivery_text(rows, reviews, *, waiting, copied=False):
+        """The text names the attempt each answer goes out with, which holds as long as its guard does. One that is copied
+        gets no number before the user says that he delivered it."""
         if not copied:
             rows = [{**row, 'delivery': next_delivery(reviews[row['asset_id']])} for row in rows]
-        guards = {row['asset_id']: row['round_state']['guard'] for row in rows}
         groups = {row['question']['group']['id'] for row in rows if row.get('question') and row['question']['group']}
         open_questions = [record['review_request'] for record in reviews.values()
                           if is_question(record) and review_request_state(record) == 'waiting']
-        prompt = build_prompt(rows, remaining_inbox=page_counts(reviews, ())['inbox_waiting_count'] if waiting else 0,
-                              remaining_questions=sum(bool(req['group']) and req['group']['id'] in groups for req in open_questions),
-                              unconfirmed=[answer for answer in unconfirmed_answers(reviews) if answer['asset_id'] not in guards])
-        return dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=prompt,
+        # An answer that was sent a moment ago may simply not have been read yet. Naming it here would tell it twice.
+        late = overdue_answers(reviews).keys() - {row['asset_id'] for row in rows}
+        return build_prompt(rows, remaining_inbox=page_counts(reviews, ())['inbox_waiting_count'] if waiting else 0,
+                            remaining_questions=sum(bool(req['group']) and req['group']['id'] in groups for req in open_questions),
+                            unconfirmed=[answer for answer in unconfirmed_answers(reviews) if answer['asset_id'] in late])
+
+    def delivery_draft(self, rows, reviews, **how):
+        """The reply for these rows before anything is sent."""
+        guards = {row['asset_id']: row['round_state']['guard'] for row in rows}
+        return dict(ok=True, sent_count=0, queued_count=len(rows), target_label=None, prompt=self.delivery_text(rows, reviews, **how),
                     review_versions=guards, **page_counts(reviews, guards))
 
     def nothing_sent(self, mode, ids):
@@ -2199,23 +2309,26 @@ class Hub:
                 chosen = reviews if ids else part_of(reviews, part)
                 rows = [row for row in self.review_rows(status, unsent_only=unsent_only, asset_ids=ids, reviews=chosen, include_choice=True)
                         if row['round_state'] and row['round_state']['deliverable']]
-            draft = self.delivery_draft(rows, reviews, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'), copied=dry_run)
+            waiting = bool(guards) or status in ('inbox_reviewed', 'actionable')
             if dry_run or not rows:
-                return dict(draft, mode='dry_run' if dry_run else 'empty')
+                return dict(self.delivery_draft(rows, reviews, waiting=waiting, copied=dry_run), mode='dry_run' if dry_run else 'empty')
             if any(row.get('question') for row in rows) or target_id is None and any(not row['round_state']['deliverable'] for row in rows):
-                return self.send_apart(rows, reviews, target_id, waiting=bool(guards) or status in ('inbox_reviewed', 'actionable'))
-            # These answers and no others go to the session that is confirmed for them.
-            target = self.bridge.confirm(target_id, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
-            return self.deliver(draft, target) if target else dict(draft, mode='no_target')
+                return self.send_apart(rows, reviews, target_id, waiting=waiting)
+            return self.send_to(rows, reviews, waiting=waiting, target_id=target_id)
         finally:
             self.dispatch_lock.release()
+
+    def send_to(self, rows, reviews, *, waiting, target_id=None, **gone):
+        """These answers and no others go to the session that is confirmed for them, if there is one."""
+        target = self.bridge.confirm(target_id, self.requester(reviews[row['asset_id']] for row in rows), **gone)
+        return self.deliver(rows, reviews, target, waiting=waiting) if target else dict(
+            self.delivery_draft(rows, reviews, waiting=waiting), mode='no_target')
 
     def send_apart(self, rows, reviews, target_id, *, waiting):
         """Send answers that need not have the same way. All go to `target_id` when the page names one. Without it, one that
         was sent before goes to the receiver of its last delivery, one to a question to the session that asked, each in one
         delivery for each session, and picture reviews go to theirs as always. An answer whose session is closed, or was
         never known, stays where it is: the user chooses another one.
-        Answers to one session that are too long for one delivery go in several.
 
         `deliveries` in the reply says what became of each. A single one that is refused is an error, as in `ai_send`.
         """
@@ -2232,29 +2345,21 @@ class Hub:
             gone['chosen'] = gone['asker']
         for row in rows:
             groups.setdefault(way(row), []).append(row)
-        replies, work = [], list(groups.items())
-        while work:
-            place, answers = work.pop(0)
-            kind, session = place
-            draft = self.delivery_draft(answers, reviews, waiting=waiting)
+        replies = []
+        for (kind, session), answers in groups.items():
             try:
                 if kind == 'reviews':
-                    target = self.bridge.confirm(None, self.requester(reviews[asset_id] for asset_id in draft['review_versions']))
+                    reply = self.send_to(answers, reviews, waiting=waiting)
                 elif session:
-                    target = self.bridge.confirm(session, **({'gone': gone[kind]} if kind in gone else {}))
+                    reply = self.send_to(answers, reviews, waiting=waiting, target_id=session, **({'gone': gone[kind]} if kind in gone else {}))
                 elif kind == 'receiver':
                     raise HubError(409, msg('the_last_receiver_is_unknown'))
                 else:
-                    target = None
-                reply = self.deliver(draft, target) if target else dict(draft, mode='no_target')
+                    reply = dict(self.delivery_draft(answers, reviews, waiting=waiting), mode='no_target')
             except HubError as exc:
-                if exc.status == 413 and kind != 'reviews' and len(answers) > 1:
-                    half = len(answers) // 2
-                    work[:0] = (place, answers[:half]), (place, answers[half:])
-                    continue
-                if not replies and not work:
+                if len(groups) == 1:
                     raise
-                reply = dict(draft, mode='refused', problem=exc.message)
+                reply = dict(self.delivery_draft(answers, reviews, waiting=waiting), mode='refused', problem=exc.message)
             replies.append(dict(reply, asset_ids=[row['asset_id'] for row in answers], requester_id=session if kind == 'asker' else None))
         deliveries = [{key: reply.get(key) for key in ('asset_ids', 'requester_id', 'mode', 'sent_count', 'target_label', 'problem')}
                       for reply in replies]
@@ -2818,6 +2923,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, hub.plugin_tags(self.read_body()))
                 elif path == '/api/review/draft':
                     self.send_json(200, hub.save_draft(self.read_body()))
+                elif path == '/api/review/round':
+                    self.send_json(200, hub.open_review_round(self.read_body()))
                 elif path == '/api/review':
                     record, counts, warning = hub.save_review(self.read_body())
                     response = page_review(record)
@@ -2875,8 +2982,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise HubError(415, msg('a_binary_file_request_is_required'))
                     self.send_json(201, hub.upload(query, self.rfile, self.length(MAX_UPLOAD)))
                 elif path == '/api/save-markup':
-                    self.send_json(201, hub.save_attachment(query, self.rfile, self.length(MAX_IMAGE),
-                                                            self.headers.get_content_type()))
+                    self.send_json(201, hub.save_attachment(query, self.rfile, self.length(MAX_IMAGE)))
                 elif path == '/api/save-image':
                     status = 200 if query.get('mode') == 'overwrite' else 201
                     self.send_json(status, hub.save_image(query, self.rfile, self.length(MAX_IMAGE),

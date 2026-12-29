@@ -10,7 +10,7 @@ import {listTrouble, makeReviewQueue, queueRow} from './review-inbox.js';
 
 const $ = id => document.getElementById(id);
 const clients = {
-  omp: ['omp', '.omp/mcp.json'], claude: ['Claude Code', '.mcp.json'],
+  omp: ['omp', '.omp/mcp.json'], addon: [$t('omp_addon'), '.omp/extensions/game-asset-hub.js'], claude: ['Claude Code', '.mcp.json'],
   codex: ['Codex', '~/.codex/config.toml'], cursor: ['Cursor', '.cursor/mcp.json'],
 };
 const targetPreference = 'asset-hub-ai-target';
@@ -420,7 +420,7 @@ export function makeAIDelivery({
     settingsStatus(copied ? message : $t('copy_the_selected_text_manually'));
     if (!copied) { field.focus(); field.select(); }
   }
-  mcpCopy.onclick = () => copySetting(snippet, $t('mcp_settings_copied'));
+  mcpCopy.onclick = () => copySetting(snippet, client === 'addon' ? $t('omp_addon_copied') : $t('mcp_settings_copied'));
   jsonCopy.onclick = () => copySetting(jsonText, $t('review_json_copied'));
 
   settings.onbeforetoggle = event => {

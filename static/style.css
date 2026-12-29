@@ -999,7 +999,7 @@ img[data-inspect-hidden]{visibility:hidden}
 .round-times {font-size:10px}
 .round-times time {white-space:nowrap}
 .round-badge p,.sent-round p {margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.round-badge:is([data-round-state=waiting],[data-round-state=corrected],[data-round-state=unknown]) {--round-color:var(--hold)}
+.round-badge:is([data-round-state=waiting],[data-round-state=open],[data-round-state=corrected],[data-round-state=unknown]) {--round-color:var(--hold)}
 .round-badge:is([data-round-state=sending],[data-round-state=sent],[data-round-state=acknowledged]) {--round-color:var(--accent-text)}
 .round-badge[data-round-state=handled] {--round-color:var(--ok)}
 .round-compact {display:inline-block;width:fit-content;max-width:100%;padding:1px 4px;border:1px solid var(--round-color,var(--border));border-radius:6px;font-size:10px;line-height:1.2}
@@ -1009,7 +1009,7 @@ img[data-inspect-hidden]{visibility:hidden}
 .round-form,.locked-review{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}
 .round-locked{filter:grayscale(1);opacity:.68}
 .round-stamp{width:fit-content;color:var(--muted);border:1px solid currentColor;border-radius:3px;padding:1px 4px;font-size:11px}
-.round-edit{justify-self:start;margin-top:4px;font-size:12px}
+.round-actions{flex-wrap:wrap;margin-top:4px;font-size:12px}
 .locked-option-note{margin:0 0 4px;white-space:pre-wrap;overflow-wrap:anywhere}
 .sent-options{margin:4px 0;padding:0;list-style:none}
 .round-question{font-weight:600}

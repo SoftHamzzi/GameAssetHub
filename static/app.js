@@ -9,7 +9,7 @@ import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, draftAnswer, draftFields, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
-import {filterImageFiles, insertImageRef, makeReviewAttachments} from './review-attachments.js';
+import {readImageFiles, fileError, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 import {isPlaying, lockRound, markPlaying, optionRecommendation, paintPictureNotes, requestPictures, requestRow, requestWords, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
 import {answerOptions, decisionText, reviewResult, settleResult} from './review-result.js';
@@ -173,7 +173,7 @@ const studio = makeImageStudio({
   compare: compare.control,
   save(assetId, file, mode, blob) {
     if (mode === 'markup') {
-      return changeAttachments(assetId, () => attachments.upload(assetId, blob,
+      return changeReview(assetId, () => attachments.upload(assetId, blob,
         file.attachment ?? {kind: 'image_markup', source: file.path}));
     }
     const query = new URLSearchParams({path: file.path, mode, version: file.version});
@@ -239,7 +239,7 @@ const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, n
     if (drafts.writing(id)) dropChoiceRef($('review-panel'), number);
     else inspector.updateReview(detail);
   },
-  change: changeAttachments, owner: () => {
+  change: changeReview, owner: () => {
     const modal = activeModal();
     if (modal?.id === 'image-studio') return studio.owner();
     return !modal || modal === modelDialog ? attachmentOwner(selectedFile) : null;
@@ -1031,22 +1031,32 @@ function queueReviewWrite(work) {
 function writeReview(work) {
   return queueReviewWrite(work).catch(error => notify(errorText(error), true));
 }
-async function changeAttachments(id, work, redraw = true) {
+// A change to a review outside its form: an attachment, or a new round.
+async function changeReview(id, work, redraw = true) {
   if (reviewWrite || catalogReading) throw new $MessageError($t('wait_for_the_current_load_or_save'));
   return queueReviewWrite(async () => {
     if (detail?.id === id && !attachmentsAtSave.has(id)) attachmentsAtSave.set(id, detail.review.markups ?? []);
+    const state = detail?.id === id ? detail.review.round_state?.state : undefined;
     const result = await drafts.hold(id, work);
+    // What the finished round had attached is in the history: the new one started with nothing.
+    if (state !== 'open' && result.review.round_state?.state === 'open') attachmentsAtSave.set(id, []);
+    // And what a cancelled round had says nothing about the finished one that is back.
+    else if (state === 'open' && result.review.round_state?.state !== 'open') attachmentsAtSave.delete(id);
     aiDelivery.setCounts(result); applyReview(id, result.review);
     drafts.learn(id, result.review.drafts);
     drafts.follow(id, result.previous_answered_at, result.review.round_state?.answered_at ?? null);
     // A form without edits has no stored draft but saves from the same base.
     const form = reviewForm?.id === id ? reviewForm.draft : null;
-    if (form?.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
+    if (form && form.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
     if (detail?.id === id) {
       detail.review = result.review;
       const list = $('review-markups');
-      if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
-      if (reviewForm?.id === id) reviewForm.refresh();
+      // Another state is another form: a locked one opens, or a new round begins.
+      if (state !== result.review.round_state?.state) inspector.updateReview(detail);
+      else {
+        if (redraw && list) attachments.render(list, detail, $('review-attachment-strip'));
+        if (reviewForm?.id === id) reviewForm.refresh();
+      }
     }
     return result;
   });
@@ -1153,10 +1163,26 @@ function reviewSection(data) {
   // one without it was written with the attachments as they were saved.
   if (kept?.attachments) attachmentsAtSave.set(data.id, kept.attachments);
   else if (kept) attachmentsAtSave.delete(data.id);
-  // An answer that somebody was changing stays open for it.
-  const reopened = info?.answered_at && (Boolean(kept) || info.answered_at === roundEdits.get(data.id));
+  // An answer that somebody was changing stays open for it, until the AI has finished it.
+  const finished = info?.state === 'handled';
+  const reopened = !finished && info?.answered_at && (Boolean(kept) || info.answered_at === roundEdits.get(data.id));
   const {locked, banner} = roundPresentation(info, reopened);
   if (banner) box.append(roundBadge(el, banner));
+  // A round he opened himself can be taken back as long as it is empty.
+  const cancel = info?.state !== 'open' ? null : button($t('cancel_new_review'), async () => {
+    cancel.disabled = true;
+    try {
+      await changeReview(data.id, () => api('/api/review/round',
+        jsonPost({asset_id: data.id, round: info.round, cancel: true, project: drafts.project()})));
+      $('review-panel').querySelector('.round-new')?.focus();
+      await browser.reread({choose: false}).catch(() => {}); renderRail();
+    } catch (error) { notify(errorText(error), true); paintStamp(); }
+  }, 'quiet round-cancel');
+  if (cancel) {
+    const row = el('div', 'actions');
+    row.append(cancel);
+    box.append(row);
+  }
   const form = el('div', 'round-form');
   const shown = locked ? data.review.sent_copy ?? data.review : data.review;
   const answered = Boolean(info?.answered_at), request = requestOf(shown);
@@ -1166,12 +1192,25 @@ function reviewSection(data) {
   reply.append(el('h3', 'review-heading', $t('my_answer')));
   if (locked) {
     reply.append(...view.lockedLinks(request.options));
-    reply.append(lockRound(el, form, button($t('edit_answer'), () => {
-      roundEdits.set(data.id, info.answered_at);
-      inspector.updateReview(data);
+    const focusForm = () => {
       const panel = $('review-panel'), input = choiceInput(panel);
       (input?.checkVisibility({visibilityProperty: true}) ? input : panel.querySelector('.review-buttons button')).focus();
-    }, 'quiet round-edit'), info.state));
+    };
+    const anew = button($t('leave_a_new_review'), async () => {
+      anew.disabled = true;
+      try {
+        await changeReview(data.id, () => api('/api/review/round', jsonPost({asset_id: data.id, round: info.round, project: drafts.project()})));
+        focusForm();
+        await browser.reread({choose: false}).catch(() => {}); renderRail();
+      } catch (error) { notify(errorText(error), true); anew.disabled = false; }
+    }, finished ? 'primary round-new' : 'quiet round-new');
+    // A finished answer is history: only one that is still open to the AI can be changed.
+    const edit = finished ? [] : [button($t('edit_answer'), () => {
+      roundEdits.set(data.id, info.answered_at);
+      inspector.updateReview(data);
+      focusForm();
+    }, 'quiet round-edit')];
+    reply.append(lockRound(el, form, [...edit, anew], info.state));
   } else {
     const delivered = sentRound({el, fileURL, pictures}, data.review.sent_copy);
     if (delivered) extras.append(delivered);
@@ -1191,7 +1230,7 @@ function reviewSection(data) {
   const draft = kept && !locked ? Object.assign(pen.form ?? fresh(), {tags: [...data.review.tags ?? []], base_updated_at: data.review.updated_at ?? null},
     draftFields(structuredClone(kept.answer))) : fresh();
   if (!locked && (kept || stored === 'unreviewed')) settleResult(draft);
-  const waiting = () => data.review.round_state?.state === 'waiting';
+  const waiting = () => ['waiting', 'open'].includes(data.review.round_state?.state);
   const unsaved = () => {
     const pending = draft.pendingTag.trim();
     const tags = pending && !draft.tags.includes(pending) ? [...draft.tags, pending] : draft.tags;
@@ -1201,6 +1240,7 @@ function reviewSection(data) {
   function paintStamp() {
     const saved = Boolean(draft.base_updated_at) && !waiting();
     const written = drafts.now(data.id), dirty = written || saved && unsaved() || unfinishedAnswer(data.review);
+    if (cancel) cancel.disabled = Boolean(written || data.review.notes || data.review.choice || data.review.markups?.length);
     box.dataset.answer = dirty ? 'edited' : data.review.round_state?.deliverable ? 'saved' : '';
     stamp.dataset.saved = String(!dirty && saved); stamp.dataset.error = false;
     $text(stamp, written && drafts.state(data.id) === 'draft_only_here' ? $t('draft_only_here') : dirty ? $t('unsaved_changes') : saved ? savedReviewMessage() : $t('not_saved_yet'));
@@ -1245,20 +1285,22 @@ function reviewSection(data) {
   renderResult();
   const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
   async function attachIntoChoice(files, key, caret) {
-    const images = filterImageFiles(files);
-    if (!images.length) { notify($t('only_png_jpeg_or_webp_images_up'), true); return; }
-    const refs = [];
     remember();
+    const {images, large, unopened} = await readImageFiles(files);
+    const skipped = [large && $t('only_png_jpeg_or_webp_images_up'), unopened].filter(Boolean);
+    if (!images.length) { notify(joined(skipped, ' '), true); return; }
+    const refs = [];
+    let file;
     try {
-      for (const file of images) {
-        const result = await changeAttachments(data.id, () => attachments.upload(data.id, file, {kind: 'photo'}));
+      for (file of images) {
+        const result = await changeReview(data.id, () => attachments.upload(data.id, file, {kind: 'photo'}));
         refs.push(`#${result.markups.length}`);
       }
       if (detail?.id === data.id && refs.length) {
         insertImageRef(choiceInput($('review-panel'), key), refs, caret);
-        notify($t('photos_attached', {p1: refs.join(', ')}));
+        notify(joined([$t('photos_attached', {p1: refs.join(', ')}), ...skipped], ' · '), skipped.length > 0);
       }
-    } catch (error) { notify(errorText(error), true); }
+    } catch (error) { notify(fileError(file, error), true); }
   }
   $prop(tagInput, 'placeholder', $t('add_tag_e_g_material')); tagInput.maxLength = 32; $attr(tagInput, 'aria-label', $t('review_tags'));
   tagInput.value = draft.pendingTag;

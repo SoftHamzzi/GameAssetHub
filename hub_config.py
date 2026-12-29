@@ -60,6 +60,9 @@ def mcp_snippets(root, config_path=None, **overrides):
                 f'{key} = {json.dumps(value, ensure_ascii=False)}' for key, value in entry.items()) + '\n'
         else:
             snippets[client] = json.dumps(config, ensure_ascii=False, indent=2) + '\n'
+    # One file of the project loads the add-on from here, so an update of the hub updates it too.
+    addon = (HOME / 'static/omp/game-asset-hub.js').as_posix()
+    snippets['addon'] = f'export {{default}} from {json.dumps(addon, ensure_ascii=False)};\n'
     return snippets
 
 

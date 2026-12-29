@@ -1,14 +1,49 @@
-import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live, errorText} from './i18n.js';
+import {t as $t, text as $text, prop as $prop, attr as $attr, option as $option, live as $live, joined, errorText} from './i18n.js';
 import {setIconButton} from './actions-menu.js';
 import {afar} from './touch.js';
 
 export const attachmentKinds = {reference: $t('reference'), photo: $t('photo'), image_markup: $t('image_markup'), '3d_sketch': $t('3d_sketch')};
-const types = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'};
 const maxSize = 40 * 1024 ** 2;
 const $ = id => document.getElementById(id);
 
-export function filterImageFiles(files) {
-  return [...(files ?? [])].filter(file => file && file.size > 0 && file.size <= maxSize && Object.hasOwn(types, file.type));
+// The hub stores PNG, JPEG and WebP and tells them apart by their first bytes; a name and a browser type can say anything.
+function stored(head) {
+  const at = (offset, mark) => [...mark].every((char, index) => head[offset + index] === char.charCodeAt(0));
+  return at(0, '\x89PNG\r\n\x1a\n') || at(0, '\xff\xd8\xff') || at(0, 'RIFF') && at(8, 'WEBP');
+}
+
+// The file as the hub takes it: any other picture this browser can open goes as PNG. Throws for one it cannot open.
+async function asStored(file) {
+  if (stored(new Uint8Array(await file.slice(0, 12).arrayBuffer()))) return file;
+  const picture = await createImageBitmap(file), canvas = document.createElement('canvas');
+  canvas.width = picture.width; canvas.height = picture.height;
+  canvas.getContext('2d').drawImage(picture, 0, 0);
+  picture.close();
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('The canvas cannot hold this picture.');
+  return new File([blob], file.name, {type: blob.type});
+}
+
+// Picked, dropped or pasted files as pictures to upload: whether one was too large, and which would not open.
+// The list is copied before the first await, as a drop or a file picker empties its own.
+export async function readImageFiles(files) {
+  const images = [], closed = [];
+  let large = false;
+  for (const file of [...(files ?? [])]) {
+    if (file.size > maxSize) { large = true; continue; }
+    try {
+      const image = await asStored(file);
+      if (image.size > maxSize) large = true; else images.push(image);
+    } catch { closed.push(file.name || $t('clipboard_image')); }
+  }
+  const unopened = closed.length ? $t('this_browser_cannot_open_as_a_picture', {p1: joined(closed, ', ')}) : null;
+  return {images, large, unopened};
+}
+
+// A refusal names the file it is about.
+export function fileError(file, error) {
+  const name = file.name || $t('clipboard_image'), reason = errorText(error);
+  return $live(() => `${name}: ${reason}`);
 }
 
 export function clipboardImages(event) {
@@ -87,14 +122,18 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
   const state = $('reference-status');
   let incoming = [], assetId, pickerOwner;
   function pick(id) { pickerOwner = id; picker.click(); }
-  function receive(files, id) {
+  async function receive(files, id) {
     if (!files.length || dialog.open) return;
     if (!id) { notify($t('select_an_asset_before_attaching_photos'), true); return; }
-    incoming = filterImageFiles(files);
-    if (!incoming.length) { notify($t('choose_png_jpeg_or_webp_images_up'), true); return; }
+    const {images, large, unopened} = await readImageFiles(files);
+    if (dialog.open) return;
+    const tooLarge = large && (images.length ? $t('unsupported_files_and_files_above_40_mib') : $t('choose_png_jpeg_or_webp_images_up'));
+    const skipped = joined([tooLarge, unopened].filter(Boolean), ' ');
+    if (!images.length) { notify(skipped, true); return; }
+    incoming = images;
     assetId = id;
     $('reference-files').replaceChildren(...incoming.map(file => el('li', '', file.name || $t('clipboard_image'))));
-    $text(state, incoming.length < files.length ? $t('unsupported_files_and_files_above_40_mib') :
+    $text(state, large || unopened ? skipped :
       incoming.length > 1 ? $t('you_can_attach_multiple_images_at_once') : '');
     attach.disabled = close.disabled = false; sketch.disabled = incoming.length !== 1;
     kind.value = 'reference'; dialog.showModal();
@@ -121,17 +160,19 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
   attach.onclick = async () => {
     attach.disabled = close.disabled = sketch.disabled = kind.disabled = true;
     const refs = [];
+    let file;
     try {
       const target = assetId, attachment = {kind: kind.value};
       while (incoming.length) {
-        const result = await change(target, () => upload(target, incoming[0], attachment));
+        file = incoming[0];
+        const result = await change(target, () => upload(target, file, attachment));
         incoming.shift(); refs.push(`#${result.markups.length}`);
         $('reference-files').firstElementChild.remove();
       }
       dialog.close();
       onAttached(target, refs);
       notify($t('images_attached_to_review', {p1: refs.join(', ')}));
-    } catch (error) { $text(state, errorText(error)); }
+    } catch (error) { $text(state, fileError(file, error)); }
     finally { attach.disabled = close.disabled = kind.disabled = false; sketch.disabled = incoming.length !== 1; }
   };
   sketch.onclick = () => {
