@@ -38,13 +38,17 @@ export function fingers(host, {start = () => {}, zoom, tap, swipe, signal}) {
     return {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, apart: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))};
   }
   on('pointerdown', event => {
-    if (event.pointerType === 'mouse' || held.size > 1) return;
+    if (event.pointerType === 'mouse') return;
+    // The first finger to land. One whose end was never told would make every later drag a pinch.
+    if (event.isPrimary) held.clear();
+    if (held.size > 1) return;
     held.set(event.pointerId, place(event));
     first = held.size === 1 ? {...place(event), at: event.timeStamp} : null;
     if (held.size < 2) return;
     event.stopImmediatePropagation();
-    try { host.setPointerCapture(event.pointerId); } catch { /* The finger has already left. */ }
     start(); last = between();
+    // `start` may have let the first finger go. The surface keeps both, wherever they are lifted.
+    for (const id of held.keys()) try { host.setPointerCapture(id); } catch { /* The finger has already left. */ }
   });
   on('pointermove', event => {
     if (!held.has(event.pointerId)) return;

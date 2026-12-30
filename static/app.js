@@ -9,7 +9,7 @@ import {makeBatchTools} from './batch-tools.js';
 import {makeBrowser} from './studio-browser.js';
 import {makeStage} from './studio-stage.js';
 import {choiceDraft, choiceFields, choiceInput, draftAnswer, draftFields, dropChoiceRef, makeInspector, reviewChoice, reviewNote} from './studio-inspector.js';
-import {readImageFiles, fileError, insertImageRef, makeReviewAttachments} from './review-attachments.js';
+import {attachmentLinks, insertImageRef, makeReviewAttachments} from './review-attachments.js';
 import {makeAIDelivery} from './ai-delivery.js';
 import {isPlaying, lockRound, markPlaying, optionRecommendation, paintPictureNotes, requestPictures, requestRow, requestWords, reviewSaveButtons, roundBadge, roundLabel, roundPresentation, sentRound, unfinishedAnswer, unsavedAnswer} from './review-round.js';
 import {answerOptions, decisionText, reviewResult, settleResult} from './review-result.js';
@@ -189,7 +189,7 @@ const studio = makeImageStudio({
       if (detail?.id === assetId) {
         insertImageRef(choiceInput($('review-panel'), target?.id === assetId ? target.key : undefined),
           ref, target?.id === assetId ? target.caret : null);
-      }
+      } else questions.insertRefs(assetId, ref);
       // A sketch started from an answer field goes back to it.
       return target ? 'close' : null;
     }
@@ -233,15 +233,18 @@ const attachments = makeReviewAttachments({el, button, fileURL, api, jsonPost, n
   note: () => choiceInput($('review-panel')),
   onAttached(id, refs) {
     if (detail?.id === id) insertImageRef(choiceInput($('review-panel')), refs);
+    else questions.insertRefs(id, refs);
   },
   onRemoved(id, number) {
-    if (detail?.id !== id) return;
+    if (detail?.id !== id) { questions.dropRef(id, number); return; }
     if (drafts.writing(id)) dropChoiceRef($('review-panel'), number);
     else inspector.updateReview(detail);
   },
+  nobody: questionsOnly ? $t('open_a_question_before_attaching') : $t('select_an_asset_before_attaching_photos'),
   change: changeReview, owner: () => {
     const modal = activeModal();
     if (modal?.id === 'image-studio') return studio.owner();
+    if (questionsOnly) return modal ? null : questions.current();
     return !modal || modal === modelDialog ? attachmentOwner(selectedFile) : null;
   }});
 const modelActive = () => stage.modelActive();
@@ -856,7 +859,7 @@ async function takeOverOldDrafts() {
     if (left.length) window[kind].setItem(key, JSON.stringify({...old, drafts: left})); else window[kind].removeItem(key);
   }
 }
-const questions = makeQuestions({el, button, api, fileURL, drafts, delivery: () => aiDelivery, write: queueReviewWrite,
+const questions = makeQuestions({el, button, api, fileURL, drafts, attachments, dropZone, delivery: () => aiDelivery, write: queueReviewWrite,
   busy: () => Boolean(reviewWrite), openPicture: openQuestionPicture});
 let unsentReviews = 0;
 const aiDelivery = makeAIDelivery({questionsOnly, api, connection, jsonPost, el, button, pressed, dot, fileURL, copy, notify, preference, statuses, review: reviewMode,
@@ -962,8 +965,9 @@ async function readCatalog(manual = false) {
 }
 async function openQuestions() {
   try {
-    const {project, title} = await api('/api/config');
+    const {project, title, markup_prefix} = await api('/api/config');
     catalogRead.settle();
+    markupPrefix = markup_prefix;
     $prop(document, 'title', title || 'GameAssetHub');
     drafts.start(project);
     opened = true;
@@ -1045,6 +1049,8 @@ async function changeReview(id, work, redraw = true) {
     aiDelivery.setCounts(result); applyReview(id, result.review);
     drafts.learn(id, result.review.drafts);
     drafts.follow(id, result.previous_answered_at, result.review.round_state?.answered_at ?? null);
+    // A question shows all of itself in its form and its row, so both are read again.
+    if (questionsOnly) { questions.reviewChanged(id, result); aiDelivery.refreshList(); }
     // A form without edits has no stored draft but saves from the same base.
     const form = reviewForm?.id === id ? reviewForm.draft : null;
     if (form && form.base_updated_at === result.previous_updated_at) form.base_updated_at = result.review.updated_at;
@@ -1128,18 +1134,7 @@ function pastReviewRounds(history, pictures) {
     if (choice?.other || choice?.other_checked) round.append(el('p', '', $t('other', {p1: choice.other ? `: ${choice.other}` : $t('selected_2')})));
     if (choice?.reason) round.append(el('p', '', $t('reason', {p1: choice.reason})));
     if (entry.notes) round.append(reviewNote(el, entry.notes, entry.status));
-    if (entry.markups?.length) {
-      const files = el('div', 'attachment-chips');
-      for (const [index, item] of entry.markups.entries()) {
-        const ref = `#${index + 1}`;
-        const link = el('a', 'attachment-thumb'), image = el('img');
-        link.href = fileURL(item.path); link.target = '_blank'; link.rel = 'noopener';
-        $prop(link, 'title', $live(() => `${ref} ${item.note || $t('open_attached_image')}`));
-        image.src = link.href; $prop(image, 'alt', link.title); image.loading = 'lazy';
-        link.append(image); files.append(link);
-      }
-      round.append(files);
-    }
+    if (entry.markups?.length) round.append(attachmentLinks({el, fileURL}, entry.markups));
     past.append(round);
   }
   return past;
@@ -1284,23 +1279,13 @@ function reviewSection(data) {
   }
   renderResult();
   const strip = el('div', 'attachment-chips'); strip.id = 'review-attachment-strip';
-  async function attachIntoChoice(files, key, caret) {
+  function attachIntoChoice(files, key, caret) {
     remember();
-    const {images, large, unopened} = await readImageFiles(files);
-    const skipped = [large && $t('only_png_jpeg_or_webp_images_up'), unopened].filter(Boolean);
-    if (!images.length) { notify(joined(skipped, ' '), true); return; }
-    const refs = [];
-    let file;
-    try {
-      for (file of images) {
-        const result = await changeReview(data.id, () => attachments.upload(data.id, file, {kind: 'photo'}));
-        refs.push(`#${result.markups.length}`);
-      }
-      if (detail?.id === data.id && refs.length) {
-        insertImageRef(choiceInput($('review-panel'), key), refs, caret);
-        notify(joined([$t('photos_attached', {p1: refs.join(', ')}), ...skipped], ' · '), skipped.length > 0);
-      }
-    } catch (error) { notify(fileError(file, error), true); }
+    return attachments.addPhotos(data.id, files, refs => {
+      if (detail?.id !== data.id) return false;
+      insertImageRef(choiceInput($('review-panel'), key), refs, caret);
+      return true;
+    });
   }
   $prop(tagInput, 'placeholder', $t('add_tag_e_g_material')); tagInput.maxLength = 32; $attr(tagInput, 'aria-label', $t('review_tags'));
   tagInput.value = draft.pendingTag;

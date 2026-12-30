@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.0] - 2026-12-30
+
+- **Pictures in answers to questions.** Every open question takes pictures the way an asset review does: pick a file, drop it on the answer or paste it. Each picture has a number you can put into your text, a kind and a one-line memo, and opens large. A picture alone is an answer. Your AI gets the pictures with the answer.
+- **A picture no longer zooms while one finger drags it.** In the large picture view on a tablet or a PC with a touch screen, a pinch whose first finger was lifted beside the picture was never counted as over. Every drag after it was read as a pinch until the page was opened again.
+
+**When you update:**
+
+- Restart the hub, then **start your AI sessions again**. A session that was open before runs the old tools and does not get the pictures when it reads an answer to a question with `get_asset_review`.
+- If you added a language yourself, press **Export entries to update** in **Settings → Display** and fill in the new texts. Until then the hub uses your system language.
+
 ## [1.7.2] - 2026-12-29
 
 ### Answers reach your AI

@@ -467,7 +467,7 @@ def memo(value):
     return clean(value).strip().replace('\n', '\n   ')
 
 
-def question_lines(question, summary, choice, note):
+def question_lines(question, summary, choice, note, attachments):
     """The answer to a question, what the user said and picked first. It has to be enough for an AI that did not ask it,
     and never asks to be shown again."""
     picked, recommended = choice['picked'], choice['recommended']
@@ -476,10 +476,11 @@ def question_lines(question, summary, choice, note):
     elif choice.get('other_checked'):
         how = '이 중에 없다고 답함'
     elif not picked:
-        how = '보기를 고르지 않고 글로 답함'
+        how = '보기를 고르지 않고 글로 답함' if note else '보기를 고르지 않고 사진으로 답함'
     else:
         how = '추천과 같은 보기를 직접 고름' if set(picked) == set(recommended) else '추천과 다르게 직접 고름'
     yield f'결정: 정함 ({how}). ' + ('직접 쓴 글을 먼저 읽고 그에 맞춰 진행해 주세요.' if note else
+                                '붙인 사진을 먼저 보고 그에 맞춰 진행해 주세요.' if attachments else
                                 NEXT_STEPS['approved'] if picked else '이 보기들로는 진행하지 마세요.')
     if note:
         yield f'직접 쓴 글: {memo(note)}'
@@ -566,12 +567,13 @@ def build_prompt(reviews, *, remaining_inbox=0, remaining_questions=0, unconfirm
             lines.append(f'   답변 버전: {info["answered_at"] or "(기록 없음)"}'
                          + (f' · 전달 번호: {review["delivery"]}' if 'delivery' in review else ''))
         if question:
-            lines.extend(f'   {line}' for line in question_lines(question, review['request_summary'], review['choice'], review['note']))
-            continue
-        if note:
-            lines.append(f'   {note_label(review["status"])}: {note}')
-        if choice := review.get('choice'):
-            lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
+            lines.extend(f'   {line}' for line in question_lines(question, review['request_summary'], review['choice'], review['note'],
+                                                                 review['attachments']))
+        else:
+            if note:
+                lines.append(f'   {note_label(review["status"])}: {note}')
+            if choice := review.get('choice'):
+                lines.extend(f'   {line}' for line in choice_lines(choice, review['status']))
         for idx, item in enumerate(review['attachments'], 1):
             attachment_note = label(item.get('note'))
             ref = item.get('ref') or f'#{idx}'

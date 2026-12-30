@@ -5266,6 +5266,122 @@ class PreviewBrowser(HTTPFixture):
         self.assertEqual(self.record('several')['choice']['picked'], ['A', 'B'])
         self.assertEqual(self.errors, [])
 
+    def test_pictures_join_an_answer_in_words_by_picker_drop_paste_and_sketch(self):
+        from playwright.sync_api import expect
+
+        picture = dict(name='a.png', mimeType='image/png', buffer=png((10, 20, 30)))
+        form = self.ask(question('first'), question('second'), question('third', multiple=True, recommended=['A']), group_title='묶음')
+        page = self.page
+        first, second, third = (form.locator('.question-row').nth(index) for index in range(3))
+        fields = {row: row.locator('.question-words textarea') for row in (first, second, third)}
+        chips = {row: row.locator('.question-attachments>.attachment-chips img') for row in (first, second, third)}
+
+        def bring(target, kind):
+            target.evaluate("""(node, [bytes, kind]) => {
+                const data = new DataTransfer();
+                data.items.add(new File([new Uint8Array(bytes)], 'b.png', {type: 'image/png'}));
+                node.dispatchEvent(kind === 'drop' ? new DragEvent('drop', {dataTransfer: data, bubbles: true, cancelable: true}) :
+                    new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+            }""", [list(png((40, 50, 60))), kind])
+
+        def choose(row, button):
+            row.locator('.attachment-drop>summary').click()
+            with page.expect_file_chooser() as chooser:
+                row.locator('.attachment-drop button').nth(button).click()
+            chooser.value.set_files(picture)
+
+        def settle():
+            # A change of pictures has the form read again; what is typed next belongs in the new one.
+            page.wait_for_timeout(700)
+
+        # Words and picks of this and of another question are there before and after.
+        second.locator('summary').first.click()
+        fields[second].fill('두 번째는 이렇게')
+        first.locator('summary').first.click()
+        fields[first].fill('손잡이는 ')
+        first.get_by_role('radio', name='세 단계').check()
+        choose(first, 1)
+        page.locator('#reference-attach').click()
+        expect(chips[first]).to_have_count(1)
+        expect(fields[first]).to_have_value('손잡이는 #1 ')
+        bring(fields[first], 'drop')
+        expect(chips[first]).to_have_count(2)
+        bring(fields[first], 'paste')
+        expect(chips[first]).to_have_count(3)
+        # Pasted or dropped anywhere else, it asks what it is and goes to the question that is open.
+        bring(page.locator('body'), 'paste')
+        page.locator('#reference-attach').click()
+        expect(chips[first]).to_have_count(4)
+        bring(first.locator('.attachment-drop'), 'drop')
+        page.locator('#reference-attach').click()
+        expect(chips[first]).to_have_count(5)
+        expect(fields[first]).to_have_value('손잡이는 #1 #2 #3 #4 #5 ')
+        expect(first.get_by_role('radio', name='세 단계')).to_be_checked()
+        # Removing one takes its number out of the words and moves the later ones down.
+        first.locator('.attachment-remove').nth(1).click()
+        expect(chips[first]).to_have_count(4)
+        expect(fields[first]).to_have_value('손잡이는 #1 #2 #3 #4 ')
+        settle()
+        fields[first].fill('손잡이는 ')
+        first.locator('.question-attachments>.attachment-chips .attachment-ref').nth(2).click()
+        expect(fields[first]).to_have_value('손잡이는 #3 ')
+        # Kind and memo, and the large view.
+        manage = first.locator('.attachment-manage')
+        manage.locator(':scope>summary').click()
+        manage.locator('.attachment-edit input').first.fill('이 모양')
+        manage.locator('.attachment-edit button').first.click()
+        self.until(lambda: self.record('first')['markups'][0]['note'] == '이 모양')
+        expect(manage).to_have_attribute('open', '')
+        first.locator('.question-attachments>.attachment-chips .attachment-thumb').first.click()
+        expect(page.locator('#image-studio')).to_be_visible()
+        page.locator('#studio-close').click()
+        # A sketch over a picked file.
+        choose(first, 0)
+        page.locator('#reference-sketch').click()
+        expect(page.locator('#studio-resolution')).to_contain_text('px')
+        page.locator('#studio-markup').click()
+        expect(chips[first]).to_have_count(5)
+        page.locator('#studio-close').click()
+        expect(fields[first]).to_have_value('손잡이는 #3 #5 ')
+        expect(first.get_by_role('radio', name='세 단계')).to_be_checked()
+        first.get_by_role('button', name='답 저장').click()
+        self.until(lambda: self.record('first')['round_state']['deliverable'])
+        self.assertEqual((self.record('first')['notes'], self.record('first')['choice']['picked']), ('손잡이는 #3 #5', ['B']))
+
+        # Saving opened the next one, which still says what was typed.
+        expect(fields[second]).to_be_visible()
+        expect(fields[second]).to_have_value('두 번째는 이렇게')
+
+        # A picture alone is an answer, and without it the form is empty again.
+        third.locator('summary').first.click()
+        third.get_by_role('checkbox', name='한 단계').uncheck()
+        save = third.get_by_role('button', name='저장하고 바로 전달')
+
+        bring(third.locator('.attachment-drop'), 'drop')
+        page.locator('#reference-attach').click()
+        expect(chips[third]).to_have_count(1)
+        settle()
+        fields[third].fill('')
+        third.locator('.attachment-remove').click()
+        expect(chips[third]).to_have_count(0)
+        settle()
+        save.click()
+        expect(form).to_contain_text('보기를 고르거나, 글로 답하거나, 사진을 붙이세요.')
+        self.assertEqual(self.record('third')['round_state']['state'], 'waiting')
+        bring(fields[third], 'paste')
+        expect(chips[third]).to_have_count(1)
+        settle()
+        fields[third].fill('')
+        save.click()
+        self.delivered('third')
+        self.assertIn('[#1] 사진:', self.given[-1][1])
+        self.assertIn('사진으로 답함', self.given[-1][1])
+        # What went out is shown with its picture.
+        page.get_by_text('전달함', exact=True).click()
+        expect(page.locator('.sent-answer .handoff-thumbs img')).to_have_count(1)
+        expect(page.locator('.sent-answer')).to_contain_text('사진 1장')
+        self.assertEqual(self.errors, [])
+
     def test_a_draft_survives_a_reload_a_closed_tab_and_a_new_round(self):
         from playwright.sync_api import expect
 
@@ -5383,7 +5499,7 @@ class PreviewBrowser(HTTPFixture):
         rows, send_all = self.page.locator('#inbox-cards .queue-row'), self.page.locator('#inbox-send')
         expect(rows).to_have_count(2)
         expect(self.page.locator('#inbox-cards')).not_to_contain_text('Pictured')
-        save, send = form.locator('.actions button').nth(0), form.locator('.actions button').nth(1)
+        save, send = form.locator('.actions button:visible').nth(0), form.locator('.actions button:visible').nth(1)
         for node, name in ((save, '답 저장'), (send, '저장하고 바로 전달')):
             expect(node).to_have_accessible_name(name)
             expect(node.locator('svg')).to_have_count(1)
@@ -9529,6 +9645,111 @@ class QuestionTests(HTTPFixture):
             with self.subTest(fields=fields):
                 self.assertTrue(reply['result']['isError'])
         self.assertEqual(self.rows(), {})
+
+    def attach(self, name, shade=1, expected=201):
+        query = urlencode(dict(asset_id=f'question:{name}', kind='photo'))
+        return self.request(f'/api/save-markup?{query}', 'POST', png((shade, shade, shade)), {'Content-Type': 'image/png'}, expected=expected)[0]
+
+    def detach(self, name, path, expected=200):
+        query = urlencode(dict(asset_id=f'question:{name}', path=path))
+        return self.request(f'/api/review-attachment?{query}', 'DELETE', headers={'X-Asset-Hub': '1'}, expected=expected)[0]
+
+    def annotate(self, name, path, kind, note, expected=200):
+        body = dict(asset_id=f'question:{name}', path=path, kind=kind, note=note)
+        return self.request('/api/review-attachment', 'POST', body, expected=expected)[0]
+
+    def handle(self, name):
+        """The AI that got the answer says it is done with it."""
+        info = self.review(name)['round_state']
+        mcp_result(mcp_exchange(self.command, [mcp_call(
+            1, 'acknowledge_review', asset_id_or_path=f'question:{name}', round=info['round'], answer_version=info['answered_at'],
+            delivery=int(re.search(r'전달 번호: (\d+)', self.given[-1][1])[1]), state='handled', note='반영했습니다')])[0])
+
+    def test_a_question_takes_pictures_whose_kind_memo_and_number_can_change(self):
+        self.ask('steps')
+        first = self.attach('steps')['attachment']['path']
+        both = self.attach('steps', 2)['markups']
+        self.assertEqual((len(both), self.review('steps')['round_state']['state']), (2, 'waiting'))
+        changed = self.annotate('steps', first, 'reference', '이 모양')
+        self.assertEqual([(item['kind'], item['note']) for item in changed['markups']], [('reference', '이 모양'), ('photo', '')])
+        self.answer('steps', notes='#2 처럼 해 주세요')
+        removed = self.detach('steps', first)
+        self.assertEqual(([item['path'] for item in removed['markups']], removed['review']['notes']),
+                         ([both[1]['path']], '#1 처럼 해 주세요'))
+        self.assertFalse(self.server.hub.paths.media(first).exists())
+
+    def test_a_picture_alone_answers_a_question_and_the_ai_gets_it(self):
+        self.ask('steps')
+        self.answer('steps', expected=400)
+        ref = self.attach('steps')['attachment']['path']
+        self.annotate('steps', ref, 'photo', '손잡이 모양')
+        path = str(self.server.hub.paths.media(ref))
+        self.assertEqual(self.answer('steps')['status'], 'approved')
+        # What the user copies by hand before anything is sent.
+        handoff = self.get('/api/reviews/handoff', status='all', of='questions')
+        self.assertIn(f'- [#1 · 사진] {path} — 손잡이 모양', handoff['markdown'])
+        self.send('steps')
+        prompt = self.given[-1][1]
+        for text in (f'- [#1] 사진: {path} (손잡이 모양)', '보기를 고르지 않고 사진으로 답함', '붙인 사진을 먼저 보고'):
+            self.assertIn(text, prompt)
+        self.assertNotIn('이 보기들로는', prompt)
+        replies = mcp_exchange(self.command, [mcp_call(1, 'get_asset_review', asset_id_or_path='question:steps'),
+                                              mcp_call(2, 'list_pending_reviews', status='all')])
+        read, listed = (mcp_result(reply) for reply in replies)
+        for attachments in (read['attachments'], listed['reviews'][0]['attachments']):
+            self.assertEqual([(item['ref'], item['absolute_path']) for item in attachments], [('#1', path)])
+
+    def test_a_saved_answer_is_not_left_empty_by_removing_its_last_picture(self):
+        self.ask('steps')
+        path = self.attach('steps')['attachment']['path']
+        self.answer('steps')
+        self.assertEqual(self.detach('steps', path, expected=409)['error']['id'], 'a_saved_answer_cannot_be_left_empty')
+        self.attach('steps', 2)
+        self.assertEqual(len(self.detach('steps', path)['markups']), 1)
+
+    def test_a_picture_added_to_or_removed_from_a_sent_answer_makes_a_new_version_to_send(self):
+        self.ask('steps')
+        self.answer('steps', picked=['A'])
+        self.send('steps')
+        before = self.review('steps')['round_state']
+        path = self.attach('steps')['attachment']['path']
+        after = self.review('steps')['round_state']
+        self.assertEqual((before['state'], after['state'], after['round']), ('sent', 'corrected', before['round']))
+        self.assertNotEqual(after['answered_at'], before['answered_at'])
+        self.detach('steps', path)
+        self.assertNotEqual(self.review('steps')['round_state']['answered_at'], after['answered_at'])
+        sent = self.attach('steps', 2)['attachment']['path']
+        self.send('steps')
+        self.assertIn('[#1] 사진:', self.given[-1][1])
+        # As with an asset, the file the AI was told about is not deleted.
+        self.assertEqual(self.detach('steps', sent, expected=409)['error']['id'], 'this_attachment_is_used_by_another_or')
+
+    def test_a_question_that_is_unknown_taken_back_or_handled_takes_no_picture(self):
+        self.assertEqual(self.attach('nothing', expected=404)['error']['id'], 'question_not_found')
+        self.assertNotIn('question:nothing', self.server.hub.reviews())
+        self.ask('gone', 'done')
+        paths = {name: self.attach(name)['attachment']['path'] for name in ('gone', 'done')}
+        self.server.hub.withdraw_question('gone', '필요 없음')
+        self.answer('done', picked=['A'])
+        self.send('done')
+        self.handle('done')
+        for name, path in paths.items():
+            with self.subTest(name):
+                for refused in (self.attach(name, 2, expected=409), self.detach(name, path, expected=409),
+                                self.annotate(name, path, 'reference', '', expected=409)):
+                    self.assertEqual(refused['error']['id'], 'the_question_takes_no_pictures')
+                self.assertEqual([item['path'] for item in self.review(name)['markups']], [path])
+
+    def test_a_question_asked_again_starts_without_the_pictures_of_the_earlier_round(self):
+        self.ask('steps')
+        path = self.attach('steps')['attachment']['path']
+        self.answer('steps')
+        self.send('steps')
+        self.ask(question('steps', replaces=1))
+        review = self.review('steps')
+        self.assertEqual(review.get('markups', []), [])
+        self.assertEqual([item['path'] for item in review['history'][-1]['markups']], [path])
+        self.assertTrue(self.server.hub.paths.media(path).is_file())
 
 
 class TasteExport(HTTPFixture):

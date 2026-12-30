@@ -236,7 +236,7 @@ class Tools:
             record = self.hub.reviews().get(asset_id_or_path)
             if record is None:
                 raise HubError(404, msg('question_not_found'))
-            return dict(asset=None, review=self.review(record), attachments=[])
+            return dict(asset=None, review=self.review(record), attachments=self.hub.review_attachments(record))
         catalog = self.catalog()
         asset_id = self.asset_id(catalog, asset_id_or_path)
         record = self.hub.reviews().get(asset_id, {})

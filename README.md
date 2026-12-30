@@ -329,6 +329,7 @@ Without GameDevHub, open the page of the questions here: `http://127.0.0.1:8765/
 
 - **What you see.** The title, a few sentences, and options with one line for and one against each. The AI's recommendation is picked beforehand. How other games solved it, who asked and the earlier rounds are folded.
 - **Your answer.** Pick an option, write your own answer, or both. **None of these fits** is always there. **Save answer** keeps it: you can change it, save more of them and send them all at once with **Send to AI**. **Save and send now** sends this one right away.
+- **Pictures.** Each question takes pictures as an asset review does: pick a file, drop it, or paste it. `#1` in your text names the first one, and each has a kind and a one-line memo. A picture alone is an answer. A question that was taken back, or whose answer the AI has finished, takes no more.
 - **Asked together.** Questions asked together are one entry with one question unfolded. Saving an answer opens the next one, and **Send saved answers** does not wait for the rest.
 - **Where it goes.** Back to the AI session that asked, which the page names. If that session is closed or unknown, the answer stays saved and you choose.
 - **What you have not sent.** Your text is kept while you type, in this browser and in the hub, for questions and picture reviews alike, and you can go on with it on another device. When the AI asks again, it is shown as **What you were writing last time**. No AI gets to read it.

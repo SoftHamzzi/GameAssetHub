@@ -149,7 +149,8 @@ export function makeReviewQueue({
     if (row.members.some(item => item.request_active)) {
       actions.push(setIconButton(button('', () => dismissItem(row), 'quiet'), 'close', $t(word('remove_from_the_review_queue', 'remove_question'), {p1: row.name})));
     }
-    const answer = row.question ? () => questionAnswer(choice, row.note) : () => decisionText(row.status, choice.options ?? [], choice.picked ?? [], statuses);
+    const answer = row.question ? () => questionAnswer(choice, row.note, row.attachments)
+      : () => decisionText(row.status, choice.options ?? [], choice.picked ?? [], statuses);
     const state = row.group ? $t('questions_answered', {p1: row.group.answered, p2: row.group.count})
       : saved ? $t('saved_as', {p1: answer()})
       : row.inbox_state === 'withdrawn' ? $t('question_withdrawn') : row.question ? '' : roundLabel(row.round_state);

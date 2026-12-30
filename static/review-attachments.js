@@ -106,6 +106,20 @@ export function attachmentChip({el, button, fileURL, item, ref, view, insert, re
   return {chip, name};
 }
 
+// The pictures of a round that is over, each opening its file.
+export function attachmentLinks({el, fileURL}, entries) {
+  const files = el('div', 'attachment-chips');
+  for (const [index, item] of entries.entries()) {
+    const ref = `#${index + 1}`;
+    const link = el('a', 'attachment-thumb'), image = el('img');
+    link.href = fileURL(item.path); link.target = '_blank'; link.rel = 'noopener';
+    $prop(link, 'title', $live(() => `${ref} ${item.note || $t('open_attached_image')}`));
+    image.src = link.href; $prop(image, 'alt', link.title); image.loading = 'lazy';
+    link.append(image); files.append(link);
+  }
+  return files;
+}
+
 function asImage(item) {
   return {path: item.path, name: item.path.split('/').at(-1), kind: 'image',
     attachment: {kind: item.kind, note: item.note, source: item.source ?? item.path}};
@@ -115,16 +129,18 @@ function attachmentBadge(el, kind) {
   return badge;
 }
 
-export function makeReviewAttachments({el, button, fileURL, api, jsonPost, change, action, studio, notify, owner, dropZone, markupPrefix,
-  note, onAttached, onRemoved}) {
+// `nobody` is what to say when a picture comes and `owner` names no one to take it.
+export function makeReviewAttachments({el, button, fileURL, api, jsonPost, change, action, studio, notify, owner, nobody, dropZone,
+  markupPrefix, note, onAttached, onRemoved}) {
   const dialog = $('reference-dialog'), picker = $('review-image-picker'), kind = $('reference-kind');
   const attach = $('reference-attach'), sketch = $('reference-sketch'), close = $('reference-close');
   const state = $('reference-status');
-  let incoming = [], assetId, pickerOwner;
+  // `typing` is the text the user was in when the dialog came up, and where in it.
+  let incoming = [], assetId, pickerOwner, typing;
   function pick(id) { pickerOwner = id; picker.click(); }
   async function receive(files, id) {
     if (!files.length || dialog.open) return;
-    if (!id) { notify($t('select_an_asset_before_attaching_photos'), true); return; }
+    if (!id) { notify(nobody, true); return; }
     const {images, large, unopened} = await readImageFiles(files);
     if (dialog.open) return;
     const tooLarge = large && (images.length ? $t('unsupported_files_and_files_above_40_mib') : $t('choose_png_jpeg_or_webp_images_up'));
@@ -136,6 +152,8 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     $text(state, large || unopened ? skipped :
       incoming.length > 1 ? $t('you_can_attach_multiple_images_at_once') : '');
     attach.disabled = close.disabled = false; sketch.disabled = incoming.length !== 1;
+    const field = document.activeElement;
+    typing = field.matches('textarea') ? {field, ...caretOf(field)} : null;
     kind.value = 'reference'; dialog.showModal();
   }
   function upload(id, blob, {kind = 'photo', note, source} = {}) {
@@ -143,6 +161,22 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     if (note) query.set('note', note);
     if (source) query.set('source', source);
     return api(`/api/save-markup?${query}`, {method: 'POST', headers: {'X-Asset-Hub': '1', 'Content-Type': blob.type}, body: blob});
+  }
+  /* Pictures put straight into a text, without the question what they are: attached as photos one after the other, and
+     `insert(refs)` writes their numbers there. It returns false when that text is no longer on show. */
+  async function addPhotos(id, files, insert) {
+    const {images, large, unopened} = await readImageFiles(files);
+    const skipped = [large && $t('only_png_jpeg_or_webp_images_up'), unopened].filter(Boolean);
+    if (!images.length) { notify(joined(skipped, ' '), true); return; }
+    const refs = [];
+    let file;
+    try {
+      for (file of images) {
+        const result = await change(id, () => upload(id, file, {kind: 'photo'}));
+        refs.push(`#${result.markups.length}`);
+      }
+      if (insert(refs)) notify(joined([$t('photos_attached', {p1: refs.join(', ')}), ...skipped], ' · '), skipped.length > 0);
+    } catch (error) { notify(fileError(file, error), true); }
   }
   // Files outside the hub's own markup folder are only detached; the hub never unlinks them.
   function legacy(item) {
@@ -170,6 +204,8 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
         $('reference-files').firstElementChild.remove();
       }
       dialog.close();
+      // Closing gives the text its focus back with the caret at its start.
+      typing?.field.setSelectionRange(typing.start, typing.end);
       onAttached(target, refs);
       notify($t('images_attached_to_review', {p1: refs.join(', ')}));
     } catch (error) { $text(state, fileError(file, error)); }
@@ -195,8 +231,8 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     if (files[index]) studio.open(files, files[index], id);
   }
 
-  // strip: previews above the note. list: per-attachment kind/memo editing below it.
-  function render(list, data, strip) {
+  // strip: previews above the note. list: per-attachment kind/memo editing below it. `text` is that note.
+  function render(list, data, strip, text = note) {
     const entries = data.review.markups ?? [];
     const wasOpen = list.querySelector('details')?.open;
     list.replaceChildren(); strip.replaceChildren();
@@ -206,7 +242,7 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     for (const [index, item] of entries.entries()) {
       const ref = `#${index + 1}`;
       const file = files[index], row = el('article', 'attachment-card');
-      const insert = () => insertImageRef(note(), ref);
+      const insert = () => insertImageRef(text(), ref);
       async function discard(ask) {
         if (ask && !window.confirm(String(legacy(item) ? $t('remove_the_attachment_from_the_review_the') :
           $t('remove_this_attachment_and_its_saved_copy')))) return;
@@ -265,5 +301,5 @@ export function makeReviewAttachments({el, button, fileURL, api, jsonPost, chang
     dropZone(node, files => receive(files, id));
     return node;
   }
-  return {render, zone, upload, remove, openFiles};
+  return {render, zone, upload, addPhotos, remove, openFiles};
 }

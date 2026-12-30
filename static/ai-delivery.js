@@ -579,6 +579,22 @@ export function makeAIDelivery({
     return node;
   }
 
+  // The pictures that went out with an answer.
+  function sentPictures(row) {
+    if (!row.attachments.length) return null;
+    const list = el('div', 'handoff-thumbs');
+    for (const [index, item] of row.attachments.entries()) {
+      const ref = item.ref || `#${index + 1}`;
+      const chip = el('div', 'attachment-chip');
+      const image = el('img'); image.src = fileURL(item.path); image.loading = 'lazy'; $prop(image, 'alt', attachmentKinds[item.kind]);
+      $prop(image, 'title', $live(() => `${ref} ${attachmentKinds[item.kind]} · ${item.absolute_path}`));
+      const badge = el('span', 'attachment-ref is-static', ref);
+      chip.append(image, badge);
+      list.append(chip);
+    }
+    return list;
+  }
+
   function reviewCard(row) {
     const card = el('article', 'sent-answer'), head = el('div', 'sent-answer-head');
     const state = el('span', 'handoff-status');
@@ -596,10 +612,10 @@ export function makeAIDelivery({
     if (row.question) {
       state.replaceChildren(time);
       const answer = el('p', 'handoff-notes');
-      answer.append(el('strong', '', questionAnswer(choice, row.note)));
+      answer.append(el('strong', '', questionAnswer(choice, row.note, row.attachments)));
       card.append(answer);
       if (row.note) card.append(el('p', 'handoff-notes', row.note));
-      card.append(notes);
+      card.append(...[sentPictures(row), notes].filter(Boolean));
       if (row.request_summary) card.append(el('p', 'question-body', row.request_summary));
       if (row.resend) card.append(resendTarget(row));
       return card;
@@ -628,20 +644,7 @@ export function makeAIDelivery({
       if (answer.childElementCount) card.append(answer);
     }
     if (row.note) card.append(el('p', 'handoff-notes', noteText(row.status, row.note)));
-    if (row.attachments.length) {
-      const list = el('div', 'handoff-thumbs');
-      for (const [index, item] of row.attachments.entries()) {
-        const ref = item.ref || `#${index + 1}`;
-        const chip = el('div', 'attachment-chip');
-        const image = el('img'); image.src = fileURL(item.path); image.loading = 'lazy'; $prop(image, 'alt', attachmentKinds[item.kind]);
-        $prop(image, 'title', $live(() => `${ref} ${attachmentKinds[item.kind]} · ${item.absolute_path}`));
-        const badge = el('span', 'attachment-ref is-static', ref);
-        chip.append(image, badge);
-        list.append(chip);
-      }
-      card.append(list);
-    }
-    card.append(notes);
+    card.append(...[sentPictures(row), notes].filter(Boolean));
     if (row.resend) card.append(resendTarget(row));
     return card;
   }
@@ -694,7 +697,7 @@ export function makeAIDelivery({
     }
     const node = queueRow({el, button, pressed, fileURL}, {id: row.asset_id, name, path: row.path,
       picture: row.request_files[0]?.path, question: row.question, line: row.question?.category ?? (row.choice?.question || row.request_summary),
-      state: row.question ? questionAnswer(row.choice, row.note)
+      state: row.question ? questionAnswer(row.choice, row.note, row.attachments)
         : decisionText(row.status, row.choice?.options ?? [], row.choice?.picked ?? [], statuses), at: row.sent_at,
       receipt: $t(row.receipt.marked ? 'marked_delivered_by_you' : receiptText[row.receipt.state]), chosen: deliveryKey(row) === shownDelivery, choose: () => showDelivery(row), actions});
     node.dataset.delivery = deliveryKey(row);

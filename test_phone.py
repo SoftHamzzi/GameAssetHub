@@ -784,6 +784,33 @@ class TouchTests(PhoneCase, HTTPFixture):
         self.assertEqual((saved['status'], saved['choice']['picked']), ('approved', ['b']))
         self.assertEqual(self.problems, [])
 
+    def test_one_finger_moves_a_large_picture_after_a_pinch_that_ended_beside_it(self):
+        page = self.open(size='tablet on its side')
+        page.locator('.queue-open', has_text='Which one?').tap()
+        self.until(page, "document.querySelector('#stage-surface img')?.naturalWidth > 0")
+        page.locator('#stage-overlay [data-action=large]').tap()
+        page.locator('#image-studio').wait_for()
+        self.until(page, "document.querySelector('#studio-base').naturalWidth > 0")
+        box, tools = page.locator('#studio-viewport').bounding_box(), page.context.new_cdp_session(page)
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+
+        def touch(kind, *fingers):
+            tools.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [{'id': finger, 'x': a, 'y': b} for finger, a, b in fingers]})
+            page.wait_for_timeout(30)
+
+        touch('touchStart', (0, x - 40, y))
+        touch('touchStart', (0, x - 40, y), (1, x + 40, y))
+        touch('touchMove', (0, x - 40, box['y'] - 20), (1, x + 80, y))
+        touch('touchEnd', (1, x + 80, y))
+        touch('touchEnd')
+        sheet = page.locator('#studio-sheet')
+        before = sheet.bounding_box()
+        self.swipe(page, ((x, y), (x + 60, y + 30)))
+        after = sheet.bounding_box()
+        self.assertAlmostEqual(after['width'], before['width'], delta=.5)
+        self.assertAlmostEqual(after['x'] - before['x'], 60, delta=1)
+        self.assertEqual(self.problems, [])
+
     def test_the_save_button_stays_above_the_keyboard(self):
         page = self.open()
         page.locator('.queue-open', has_text='Which one?').tap()

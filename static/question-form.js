@@ -7,6 +7,7 @@ import {t as $t, text as $text, prop as $prop, attr as $attr, dateFormat} from '
 import {setIconButton, setIconLabel} from './actions-menu.js';
 import {optionRecommendation, requestFileLabel, reviewSaveButtons} from './review-round.js';
 import {questionAnswer} from './review-result.js';
+import {attachmentLinks, caretOf, clipboardImages, dropImageRef, insertImageRef} from './review-attachments.js';
 import {draftNote, draftNotes, draftWords} from './review-drafts.js';
 
 const $ = id => document.getElementById(id);
@@ -25,8 +26,8 @@ function source(address) {
 }
 
 /* `delivery()` is the delivery side of the page, `write(work)` runs one save after the other, `openPicture(files, path)`
-   shows a picture large. */
-export function makeQuestions({el, button, api, fileURL, drafts, delivery, write, busy, openPicture}) {
+   shows a picture large. `attachments` are the user's own pictures of an answer, `dropZone` takes files dropped on a node. */
+export function makeQuestions({el, button, api, fileURL, drafts, attachments, dropZone, delivery, write, busy, openPicture}) {
   const host = $('inspector-review');
   // The entry on show with its items, and which question of each group stays open.
   let screen = null, request = 0, count = 0;
@@ -76,10 +77,11 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     const past = (review.history ?? []).filter(entry => entry.kind === 'round' && entry.review_request);
     const body = el('div', 'question-cases');
     body.append(el('p', '', $t('question_asked_by', {p1: row.question.asker || $t('an_unnamed_ai'), p2: askedAt.format(new Date(row.requested_at))})));
-    for (const {review_request: asked, choice, notes} of past.reverse()) {
-      const round = el('div', 'question-case'), answer = questionAnswer({...choice, options: asked.options}, notes);
+    for (const {review_request: asked, choice, notes, markups} of past.reverse()) {
+      const round = el('div', 'question-case'), answer = questionAnswer({...choice, options: asked.options}, notes, choice && markups);
       round.append(el('strong', '', asked.question), el('p', '', answer ? $t('answered_with', {p1: answer}) : $t('question_unanswered')));
       if (notes && notes !== answer) round.append(el('p', '', notes));
+      if (markups?.length) round.append(attachmentLinks({el, fileURL}, markups));
       body.append(round);
     }
     return fold(past.length ? $t('question_about_rounds', {p1: past.length}) : $t('question_about'), body);
@@ -105,8 +107,9 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     return {row, id, node, waiting: false, unsent: false, dirty: () => false};
   }
 
-  // The form of one question: its nodes, what it says now, and whether that is saved.
-  function makeItem(row, review, grouped) {
+  // The form of one question: its nodes, what it says now, and whether that is saved. `list` manages its pictures and
+  // stays the same node while the question is on show, so that it stays open.
+  function makeItem(row, review, grouped, list = el('div', 'review-markups')) {
     const id = row.asset_id, {question, choice} = row;
     if (row.inbox_state === 'withdrawn') return withdrawn(row, grouped);
     const options = choice.options.filter(option => !option.hub), order = keys => options.map(({key}) => key).filter(key => keys.includes(key));
@@ -116,12 +119,14 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     const stored = answered ? {picked: order(choice.picked), other_checked: Boolean(choice.other_checked), notes: row.note, used_precheck: Boolean(choice.used_precheck)}
       : {picked: order(choice.recommended), other_checked: false, notes: '', used_precheck: choice.recommended.length > 0};
     const form = {};
-    const item = {row, id, form, waiting: row.inbox_state === 'waiting', unsent: row.round_state.deliverable, saved: null, node: el('div', 'question-item')};
+    let markups = review.markups ?? row.attachments;
+    const item = {row, id, form, list, waiting: row.inbox_state === 'waiting', unsent: row.round_state.deliverable, saved: null,
+      node: el('div', 'question-item')};
     const load = () => Object.assign(form, stored, drafts.now(id)?.answer);
     load();
     item.dirty = () => JSON.stringify([form.picked, form.other_checked, form.notes, form.used_precheck]) !==
       JSON.stringify([stored.picked, stored.other_checked, stored.notes, stored.used_precheck]);
-    item.empty = () => !form.picked.length && !form.other_checked && !form.notes.trim();
+    item.empty = () => !form.picked.length && !form.other_checked && !form.notes.trim() && !markups.length;
     item.guard = () => (item.saved?.round_state ?? row.round_state).guard;
     item.remember = () => {
       if (item.dirty()) drafts.write(id, {...form}, {label: String(questionAnswer({...form, options}))});
@@ -143,6 +148,20 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     const wordsBox = el('label', 'question-words'), input = el('textarea');
     input.rows = 2; input.maxLength = longestAnswer;
     wordsBox.append(el('span', 'question-label', $t('your_words')), input);
+    item.input = input;
+    // Pictures pasted or dropped into the words go straight in, as into the note of a picture review.
+    const attach = (files, caret) => attachments.addPhotos(id, files, refs => insertRefs(id, refs, caret));
+    input.dataset.pasteImages = '1';
+    input.onpaste = event => {
+      const files = clipboardImages(event);
+      if (files.length) { event.preventDefault(); attach(files, caretOf(input)); }
+    };
+    dropZone(input, files => attach(files, caretOf(input)));
+    const own = el('div', 'question-attachments'), strip = el('div', 'attachment-chips');
+    const showPictures = () => attachments.render(list, {id, review: {markups}}, strip, () => input);
+    // A question has no model or picture of its own to sketch on, so a sketch starts from a file the user picks.
+    own.append(strip, list, attachments.zone(id, () => false));
+    showPictures();
     const name = `question-${++count}`, choices = el('fieldset', 'question-options'), inputs = [];
     choices.append(el('legend', 'question-label', question.multiple ? $t('pick_several') : $t('pick_one')));
     function changed() {
@@ -173,6 +192,16 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
       if (input.value !== form.notes) input.value = form.notes;
     }
     input.oninput = () => { form.notes = input.value; changed(); };
+    // The words no longer name the picture that was #number, and later ones move down.
+    item.dropRef = number => { form.notes = dropImageRef(form.notes, number); changed(); };
+    // A picture made another version of what is stored: the next save and send start from there.
+    item.reviewChanged = result => {
+      if (updated === result.previous_updated_at) updated = result.review.updated_at;
+      item.saved = result.review;
+      stored.notes = result.review.notes;
+      markups = result.markups;
+      showPictures();
+    };
     const notes = draftNotes({el, button}, drafts, id, {
       insert(draft) {
         // Never cut without a word: what does not fit stays above the box.
@@ -185,7 +214,7 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
     item.notes = notes;
     fill();
 
-    parts.push(cases(question.cases), pictures(row.request_files), notes.node, choices, wordsBox, about(row, review));
+    parts.push(cases(question.cases), pictures(row.request_files), notes.node, choices, wordsBox, own, about(row, review));
     node.append(...parts.filter(Boolean));
     item.focus = () => (options.length ? choices : wordsBox).querySelector('input, textarea').focus();
     item.buttons = reviewSaveButtons({button, keys: 'Ctrl+Enter', saveWords: $t('save_answer'), unsaved: () => item.waiting || item.dirty(),
@@ -197,6 +226,14 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
   }
 
   const working = () => busy() || delivery().working();
+
+  const itemOf = id => screen?.items.find(item => item.id === id);
+  // Writes the numbers of new pictures into the words of this question, if it is on show.
+  function insertRefs(id, refs, caret = null) {
+    const input = itemOf(id)?.input;
+    if (input) insertImageRef(input, refs, caret);
+    return Boolean(input);
+  }
 
   function say(text, error = false) {
     if (screen) { screen.said = {text, error}; paint(); }
@@ -272,7 +309,7 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
   function build(entry, reviews) {
     const box = el('section', 'question-form');
     box.id = 'question-panel';
-    const items = entry.members.map((row, index) => makeItem(row, reviews[index], Boolean(entry.group)));
+    const items = entry.members.map((row, index) => makeItem(row, reviews[index], Boolean(entry.group), itemOf(row.asset_id)?.list));
     const open = items.filter(item => item.row.inbox_state !== 'withdrawn');
     screen = {entry, items, said: null, box};
     if (entry.group) {
@@ -284,7 +321,7 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
         row.name = 'questions-together';
         row.open = item.id === opened.get(entry.key);
         row.ontoggle = () => { if (row.open) { opened.set(entry.key, item.id); paint(); } };
-        if (item.unsent) $text(state, $t('answered_with', {p1: questionAnswer(item.row.choice, item.row.note)}));
+        if (item.unsent) $text(state, $t('answered_with', {p1: questionAnswer(item.row.choice, item.row.note, item.row.attachments)}));
         else if (!item.waiting) $text(state, $t('question_withdrawn'));
         head.append(el('strong', '', item.row.name), state);
         row.append(head, item.node);
@@ -306,7 +343,7 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
       const ticket = ++request, before = screen?.entry.key === entry.key ? screen : null;
       if (first) opened.set(entry.key, first);
       // Asked before the form turns inert, which takes the focus away; a second refresh meanwhile keeps the first one's word.
-      if (before) before.typing ||= before.box.contains(document.activeElement) && document.activeElement.matches('textarea');
+      if (before) before.typing ||= before.box.contains(document.activeElement) && document.activeElement.matches('textarea') && document.activeElement;
       if (before) before.box.inert = true;
       else { screen = null; host.replaceChildren(); }
       const reviews = await Promise.all(entry.members.map(async row => {
@@ -326,12 +363,22 @@ export function makeQuestions({el, button, api, fileURL, drafts, delivery, write
       if (before?.moved) box.querySelector('.question-row[open]>summary')?.focus();
       else if (before) {
         host.scrollTop = top;
-        if (before.typing) (box.querySelector('.question-row[open]') ?? box).querySelector('textarea')?.focus({preventScroll: true});
+        const input = before.typing && (box.querySelector('.question-row[open]') ?? box).querySelector('textarea');
+        if (input) {
+          input.focus({preventScroll: true});
+          input.setSelectionRange(before.typing.selectionStart, before.typing.selectionEnd);
+        }
       } else host.scrollTop = 0;
     },
     leave() { request++; screen = null; },
     paint,
+    // The question that a picture from nowhere in particular goes to: the one whose words are in sight.
+    current: () => screen?.items.find(item => item.input?.checkVisibility())?.id ?? null,
+    insertRefs,
+    dropRef: (id, number) => itemOf(id)?.dropRef?.(number),
+    // A picture was attached, changed or removed: what the hub says about the question after that.
+    reviewChanged(id, result) { itemOf(id)?.reviewChanged?.(result); paint(); },
     // The store has other drafts of this question now.
-    changed(id) { screen?.items.find(item => item.id === id)?.notes?.paint(); paint(); },
+    changed(id) { itemOf(id)?.notes?.paint(); paint(); },
   };
 }

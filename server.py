@@ -643,8 +643,9 @@ def choice_for(record):
     return choice
 
 
-def question_answer(req, data):
-    """The options picked in a form that answers a question. The text beside them is the note of the review."""
+def question_answer(req, data, attachments):
+    """The options picked in a form that answers a question. The text beside them is the note of the review, and a
+    picture alone is an answer too."""
     keys = [option['key'] for option in req['options']]
     picked, none_fits = data.get('picked', []), data.get('other_checked', False)
     if (not isinstance(picked, list) or any(key not in keys for key in picked) or len(set(picked)) != len(picked) or
@@ -653,7 +654,7 @@ def question_answer(req, data):
     untouched = data.get('used_precheck', False)
     if type(untouched) is not bool or untouched and set(picked) != set(req['recommended']):
         raise HubError(400, msg('check_whether_the_recommendation_was_accepted_as'))
-    if not (picked or none_fits or data['notes'].strip()):
+    if not (picked or none_fits or data['notes'].strip() or attachments):
         raise HubError(400, msg('answer_the_question_first'))
     answer = dict(picked=[key for key in keys if key in picked])
     if untouched:
@@ -1528,7 +1529,7 @@ class Hub:
                       (follows_choice or status in ANSWERED_STATUSES))
         old_choice = previous.get('choice')
         # Only an approval without a choice of its own accepts the recommendation.
-        answer = (question_answer(req, data) if is_question(previous) else
+        answer = (question_answer(req, data, previous.get('markups')) if is_question(previous) else
                   review_choice_answer(req, old_choice, data, completing and status == 'approved'))
         if follows_choice:
             status = review_result(answer_options(req['options']), answer or dict(picked=[], other=''))
@@ -1958,8 +1959,24 @@ class Hub:
             raise HubError(400, msg('enter_an_attachment_note_of_up_to'))
         return dict(kind=kind, note=note.strip())
 
+    def attachment_owner(self, asset_id):
+        """The name pictures are kept under: a question's own, or the asset's. Whether there is such a question, and
+        whether it takes one, only its record says (see `check_takes_pictures`)."""
+        return asset_id if names_question(asset_id) else self.catalog().asset(asset_id).id
+
+    @staticmethod
+    def check_takes_pictures(asset_id, record):
+        """A picture review takes one at any time. A question has to exist, and one that was taken back or whose answer
+        the AI has finished stays as it is."""
+        if not names_question(asset_id):
+            return
+        if not record:
+            raise HubError(404, msg('question_not_found'))
+        if record['review_request'].get('withdrawn_at') or (round_state(record) or {}).get('state') == 'handled':
+            raise HubError(409, msg('the_question_takes_no_pictures'))
+
     def save_attachment(self, query, body, length):
-        asset = self.catalog().asset(query.get('asset_id'))
+        owner = self.attachment_owner(query.get('asset_id'))
         fields = self.attachment_fields(query)
         source = query.get('source')
         if source is not None:
@@ -1972,19 +1989,20 @@ class Hub:
             if info is not None and not stat.S_ISDIR(info.st_mode):
                 raise HubError(403, msg('attachments_must_be_saved_in_a_real'))
             reviews = self.read_reviews()
-            previous = reviews.get(asset.id, {})
+            previous = reviews.get(owner, {})
+            self.check_takes_pictures(owner, previous)
             # A finished answer stays as it is: what is attached after it belongs to a new round.
             if (round_state(previous) or {}).get('state') == 'handled':
                 previous = start_review_round(previous)
             folder.mkdir(parents=True, exist_ok=True)
-            slug = safe_name(re.sub(r'[^\w-]+', '_', asset.id)[:80])
+            slug = safe_name(re.sub(r'[^\w-]+', '_', owner)[:80])
             stem = f'{slug}_{datetime.now():%Y%m%d_%H%M%S}'
             extension = ATTACHMENT_EXT[image_type(data)]
             names = (f'{stem}{extension}' if i == 1 else f'{stem}_{i:02d}{extension}' for i in range(1, 10000))
             with staged_image(folder, data) as temp:
                 path = numbered_file(temp, folder, names)
                 entry = dict(path=self.paths.markup_prefix + path.name, **fields, created_at=iso_time())
-                record = reviews[asset.id] = review_event(previous, review_fields(previous), answer_request_on_save=False)
+                record = reviews[owner] = review_event(previous, review_fields(previous), answer_request_on_save=False)
                 record['markups'] = [*previous.get('markups', []), entry]
                 drafts_follow(record, answer_time(previous))
                 try:
@@ -1994,10 +2012,10 @@ class Hub:
                     raise
             return dict(attachment=entry, markups=record['markups'], status=record['status'], review=page_review(record),
                         previous_updated_at=previous.get('updated_at'), previous_answered_at=answer_time(previous),
-                        **page_counts(reviews, (asset.id,)))
+                        **page_counts(reviews, (owner,)))
 
     def change_attachment(self, data, delete=False):
-        asset = self.catalog().asset(data.get('asset_id'))
+        owner = self.attachment_owner(data.get('asset_id'))
         ref = data.get('path')
         root = self.paths.attachment_root(ref)
         if root is None:
@@ -2009,7 +2027,8 @@ class Hub:
             fields = self.attachment_fields(data)
         with self.review_transaction(write=True):
             reviews = self.read_reviews()
-            original = reviews.get(asset.id, {})
+            original = reviews.get(owner, {})
+            self.check_takes_pictures(owner, original)
             previous = original.get('markups', [])
             entry = next((item for item in previous if item['path'] == ref), None)
             if entry is None:
@@ -2017,7 +2036,7 @@ class Hub:
             record = original
             if not (delete or detach):
                 if any(entry.get(key) != value for key, value in fields.items()):
-                    record = reviews[asset.id] = review_event(original, review_fields(original), answer_request_on_save=False)
+                    record = reviews[owner] = review_event(original, review_fields(original), answer_request_on_save=False)
                     record['markups'] = [{**item, **fields} if item is entry else item for item in previous]
                     drafts_follow(record, answer_time(original))
                     self.write_reviews(reviews)
@@ -2033,16 +2052,22 @@ class Hub:
                         raise HubError(403, msg('only_actual_attachment_files_can_be_deleted'))
                     if any(item['path'] == ref
                            for other_id, current in reviews.items()
-                           for other in attachment_snapshots(current, include_current=other_id != asset.id)
+                           for other in attachment_snapshots(current, include_current=other_id != owner)
                            for item in other.get('markups', [])):
                         raise HubError(409, msg('this_attachment_is_used_by_another_or'))
                 removed = previous.index(entry) + 1
                 fields = review_fields(original)
                 fields['notes'] = drop_image_ref(fields['notes'], removed)
-                record = reviews[asset.id] = review_event(original, fields, answer_request_on_save=False)
-                record['markups'] = [item for item in previous if item['path'] != ref]
+                remaining = [item for item in previous if item['path'] != ref]
+                # An answer to a question has no result beside what it holds, so a saved one never becomes empty.
+                if names_question(owner) and answer_time(original) and not (
+                        remaining or fields['notes'].strip() or original['choice']['picked'] or original['choice'].get('other_checked')):
+                    raise HubError(409, msg('a_saved_answer_cannot_be_left_empty'))
+                record = reviews[owner] = review_event(original, fields, answer_request_on_save=False)
+                record['markups'] = remaining
                 drafts_follow(record, answer_time(original))
-                if choice := original.get('choice'):
+                # Only the choice of a picture review has texts of its own.
+                if not names_question(owner) and (choice := original.get('choice')):
                     renumbered = dict(choice, reason=drop_image_ref(choice.get('reason', ''), removed),
                                       other=drop_image_ref(choice.get('other', ''), removed))
                     if 'option_notes' in choice:
@@ -2056,11 +2081,11 @@ class Hub:
                     try:
                         path.unlink()
                     except OSError:
-                        reviews[asset.id] = original
+                        reviews[owner] = original
                         self.write_reviews(reviews)
                         raise
             return dict(markups=record['markups'], review=page_review(record), previous_updated_at=original.get('updated_at'),
-                        previous_answered_at=answer_time(original), **page_counts(reviews, (asset.id,)))
+                        previous_answered_at=answer_time(original), **page_counts(reviews, (owner,)))
 
     def review_attachments(self, record):
         attachments = []
@@ -2401,20 +2426,22 @@ class Hub:
             revision = ' (고친 답변, 같은 판)' if lifecycle['state'] == 'corrected' else ''
             markdown.extend(('', f'## {key}', f'- 상태: {STATUS_LABELS.get(fields["status"], fields["status"])}',
                              f'- 판 {lifecycle["round"]}{revision}', f'- 답변 버전: {lifecycle["answered_at"]}'))
+            listed = [f'- [{item["ref"]} · {ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
+                      + (f' — {item["note"]}' if item.get('note') else '') for item in attachments]
             if is_question(record):
                 req, choice = record['review_request'], choice_for(record)
                 rows[-1].update(choice=choice, question=question_fields(key, req), request_summary=req['summary'])
-                markdown.extend(f'- {line}' for line in question_lines(rows[-1]['question'], req['summary'], choice, fields['notes']))
+                markdown.extend(f'- {line}' for line in question_lines(rows[-1]['question'], req['summary'], choice, fields['notes'],
+                                                                       attachments))
+                if listed:
+                    markdown.extend(('', '### 리뷰 첨부', *listed))
                 continue
             if choice := choice_for(record):
                 rows[-1]['choice'] = choice
                 markdown.extend(('', '### 리뷰 선택', *(f'- {line}' for line in choice_lines(choice, fields['status']))))
             markdown.extend(('', f'### {note_label(fields["status"])}', fields['notes'] or '(없음)', '', '### 주요 원본 파일'))
             markdown.extend((f'- {source}' for source in sources) if sources else ('- (없음)',))
-            markdown.extend(('', '### 리뷰 첨부'))
-            markdown.extend((f'- [{item["ref"]} · {ATTACHMENT_LABELS[item["kind"]]}] {item["absolute_path"]}'
-                             + (f' — {item["note"]}' if item.get('note') else '') for item in attachments)
-                            if attachments else ('- (없음)',))
+            markdown.extend(('', '### 리뷰 첨부', *(listed or ['- (없음)'])))
         return dict(reviews=rows, markdown='\n'.join(markdown) + '\n' if rows else '')
 
     def save_image(self, query, body, length, content_type):
